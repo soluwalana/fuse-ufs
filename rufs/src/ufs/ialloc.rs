@@ -210,6 +210,47 @@ impl<R: Backend> Ufs<R> {
 	/// Decrement the reference count of the Inode `inr`.
 	/// On final release, reclaim all storage before recycling its inode slot.
 	pub(super) fn inode_free(&mut self, inr: InodeNum) -> IoResult<()> {
+		self.inode_release(inr, false)
+	}
+
+	/// Hold an inode while a low-level FUSE lookup or open reference exists.
+	pub fn inode_pin(&mut self, inr: InodeNum, count: u64) {
+		if inr != InodeNum::ROOT && count != 0 {
+			let refs = self.pins.entry(inr).or_default();
+			*refs = refs.saturating_add(count);
+		}
+	}
+
+	/// Drop references and reclaim an unlinked inode only after the last one.
+	pub fn inode_unpin(&mut self, inr: InodeNum, count: u64) -> IoResult<()> {
+		if inr == InodeNum::ROOT || count == 0 {
+			return Ok(());
+		}
+		let refs = self.pins.get_mut(&inr).ok_or_else(|| err!(EIO))?;
+		*refs = refs.checked_sub(count).ok_or_else(|| err!(EIO))?;
+		if *refs == 0 {
+			if self.write_enabled() && self.read_inode(inr)?.nlink == 0 {
+				self.inode_release(inr, true)?;
+			}
+			self.pins.remove(&inr);
+		}
+		Ok(())
+	}
+
+	/// On unmount, the kernel may discard references without sending FORGET.
+	pub fn inode_drop_pins(&mut self) -> IoResult<()> {
+		let pins = std::mem::take(&mut self.pins);
+		if self.write_enabled() {
+			for (inr, _) in pins {
+				if self.read_inode(inr)?.nlink == 0 {
+					self.inode_release(inr, true)?;
+				}
+			}
+		}
+		Ok(())
+	}
+
+	fn inode_release(&mut self, inr: InodeNum, reap: bool) -> IoResult<()> {
 		self.assert_rw()?;
 		let mut ino = self.read_inode(inr)?;
 		let (cgi, local) = self.superblock.ino_in_cg(inr);
@@ -232,16 +273,20 @@ impl<R: Backend> Ufs<R> {
 		let bitmap_off = cga + u64::from(cg.iusedoff) + local / 8;
 		let byte: u8 = self.file.decode_at(bitmap_off)?;
 		let mask = 1 << (local % 8);
-		if byte & mask == 0 || ino.nlink == 0 {
+		if byte & mask == 0 || (ino.nlink == 0) != reap {
 			log::error!("inode_free({inr}): inode not allocated or already unlinked");
 			return Err(err!(EIO));
 		}
-		if ino.nlink > 1 {
+		if !reap && ino.nlink > 1 {
 			ino.nlink -= 1;
 			return self.write_inode(inr, &ino);
 		}
 		if inr.get() <= InodeNum::ROOT.get() {
 			return Err(err!(EIO));
+		}
+		if !reap && self.pins.get(&inr).copied().unwrap_or(0) != 0 {
+			ino.nlink = 0;
+			return self.write_inode(inr, &ino);
 		}
 
 		// Validate the final inode-count transition before reclaiming data.
@@ -634,6 +679,7 @@ fn pointer_block_bulk_io_preserves_layout() {
 		let bno = 64u64;
 		let start = bno as usize * fs;
 		let mut ufs = Ufs {
+			pins: Default::default(),
 			file:       Decoder::new(
 				BlockReader::new(Cursor::new(vec![0xa5; start + bs + fs]), fs, true),
 				config,
@@ -695,6 +741,7 @@ fn indirect_allocation_accounting_persists() {
 			.unwrap();
 	}
 	let mut ufs = Ufs {
+		pins: Default::default(),
 		file:       Decoder::new(
 			BlockReader::new(Cursor::new(img), fs, true),
 			Config::little(),
@@ -774,6 +821,7 @@ fn fragment_growth_relocation_and_reclamation() {
 	// Stale on-disk contents must never become visible when files grow.
 	img[(64 * fs) as usize..(96 * fs) as usize].fill(0xa5);
 	let mut ufs = Ufs {
+		pins: Default::default(),
 		file:       Decoder::new(
 			BlockReader::new(Cursor::new(img), fs as usize, true),
 			Config::little(),
@@ -888,6 +936,7 @@ fn unlink_reclaims_data_and_external_attributes() {
 			d.encode_at(bitmap_off + bno / 8, &0xffu8).unwrap();
 		}
 		let mut ufs = Ufs {
+			pins: Default::default(),
 			file:       Decoder::new(
 				BlockReader::new(Cursor::new(img), fs as usize, true),
 				config,
@@ -975,6 +1024,7 @@ fn truncate_sparse_indirect_boundaries() {
 				.unwrap();
 		}
 		let mut ufs = Ufs {
+			pins: Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 			superblock: sb,
 		};
@@ -1078,6 +1128,7 @@ fn sparse_growth_and_hole_writes_preserve_zeroes() {
 		// Fill free data with nonzero bytes to catch accidental disclosure.
 		img[64 * fs..].fill(0xa5);
 		let mut ufs = Ufs {
+			pins: Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 			superblock: sb,
 		};
@@ -1201,6 +1252,7 @@ mod lazy_inode_tests {
 		d.write_at(bitmap, &[0xff; 16]).unwrap();
 		(
 			Ufs {
+				pins: Default::default(),
 				file:       Decoder::new(
 					BlockReader::new(Cursor::new(img), fs as usize, true),
 					config,
@@ -1362,4 +1414,28 @@ mod lazy_inode_tests {
 			assert_eq!(cg.cs.nifree, 255);
 		}
 	}
+	#[test]
+	fn unlinked_pinned_inode_survives_until_last_reference() {
+		for config in [Config::little(), Config::big()] {
+			let (mut ufs, _, _, _) = fixture(config);
+			let bs = ufs.superblock.bsize as u32;
+			let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs);
+			let inr = ufs.inode_alloc(&mut ino).unwrap();
+			ufs.inode_pin(inr, 2);
+			ufs.inode_free(inr).unwrap();
+			assert_eq!(ufs.read_inode(inr).unwrap().nlink, 0);
+			assert_eq!(ufs.superblock.cstotal.nifree, 255);
+			let mut other = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs);
+			assert_ne!(ufs.inode_alloc(&mut other).unwrap(), inr);
+			ufs.inode_unpin(inr, 1).unwrap();
+			assert_eq!(ufs.read_inode(inr).unwrap().gen, ino.gen);
+			ufs.inode_unpin(inr, 1).unwrap();
+			assert!(ufs.read_inode(inr).is_err());
+			assert_eq!(ufs.superblock.cstotal.nifree, 255);
+			let mut reuse = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs);
+			assert_eq!(ufs.inode_alloc(&mut reuse).unwrap(), inr);
+			assert_ne!(reuse.gen, ino.gen);
+		}
+	}
+
 }

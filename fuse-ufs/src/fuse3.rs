@@ -37,6 +37,9 @@ impl Filesystem for Fs {
 	}
 
 	fn destroy(&mut self) {
+		if let Err(e) = self.ufs.inode_drop_pins() {
+			log::error!("final inode reclamation failed: {e}");
+		}
 		if let Err(e) = self.ufs.sync_all() {
 			log::error!("final filesystem sync failed: {e}");
 		}
@@ -98,13 +101,55 @@ impl Filesystem for Fs {
 	}
 
 	fn open(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: fuser::ReplyOpen) {
-		let _ino = transino(ino);
-		reply.opened(0, 0);
+		match run(|| {
+			let inr = transino(ino)?;
+			self.ufs.inode_attr(inr)?;
+			self.ufs.inode_pin(inr, 1);
+			Ok(())
+		}) {
+			Ok(()) => reply.opened(0, 0),
+			Err(e) => reply.error(e),
+		}
 	}
 
-	fn opendir(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: fuser::ReplyOpen) {
-		let _ino = transino(ino);
-		reply.opened(0, 0);
+	fn opendir(&mut self, req: &Request<'_>, ino: u64, flags: i32, reply: fuser::ReplyOpen) {
+		self.open(req, ino, flags, reply);
+	}
+
+	fn release(
+		&mut self,
+		_req: &Request<'_>,
+		ino: u64,
+		_fh: u64,
+		_flags: i32,
+		_lock_owner: Option<u64>,
+		_flush: bool,
+		reply: ReplyEmpty,
+	) {
+		match run(|| self.ufs.inode_unpin(transino(ino)?, 1)) {
+			Ok(()) => reply.ok(),
+			Err(e) => reply.error(e),
+		}
+	}
+
+	fn releasedir(
+		&mut self,
+		_req: &Request<'_>,
+		ino: u64,
+		_fh: u64,
+		_flags: i32,
+		reply: ReplyEmpty,
+	) {
+		match run(|| self.ufs.inode_unpin(transino(ino)?, 1)) {
+			Ok(()) => reply.ok(),
+			Err(e) => reply.error(e),
+		}
+	}
+
+	fn forget(&mut self, _req: &Request<'_>, ino: u64, nlookup: u64) {
+		if let Err(e) = transino(ino).and_then(|inr| self.ufs.inode_unpin(inr, nlookup)) {
+			log::error!("forget inode {ino}: {e}");
+		}
 	}
 
 	// Stateless enumeration: resume after the last returned entry cookie.
@@ -150,6 +195,7 @@ impl Filesystem for Fs {
 			let pinr = transino(pinr)?;
 			let inr = self.ufs.dir_lookup(pinr, name)?;
 			let st = self.ufs.inode_attr(inr)?;
+			self.ufs.inode_pin(inr, 1);
 			Ok::<_, IoError>((st.gen, st.into()))
 		};
 
@@ -514,6 +560,7 @@ impl Filesystem for Fs {
 				req.uid(),
 				req.gid(),
 			)?;
+			self.ufs.inode_pin(attr.inr, 1);
 			Ok((attr.gen, attr))
 		};
 
@@ -555,6 +602,7 @@ impl Filesystem for Fs {
 				req.uid(),
 				req.gid(),
 			)?;
+			self.ufs.inode_pin(attr.inr, 2);
 			Ok((attr.gen, attr))
 		};
 
@@ -577,6 +625,7 @@ impl Filesystem for Fs {
 			let attr =
 				self.ufs
 					.symlink(dinr, link_name, target.as_os_str(), req.uid(), req.gid())?;
+			self.ufs.inode_pin(attr.inr, 1);
 			Ok((attr.gen, attr))
 		};
 
@@ -601,6 +650,7 @@ impl Filesystem for Fs {
 			let attr = self
 				.ufs
 				.mkdir(dinr, name, perm as u16, req.uid(), req.gid())?;
+			self.ufs.inode_pin(attr.inr, 1);
 			Ok((attr.gen, attr))
 		};
 

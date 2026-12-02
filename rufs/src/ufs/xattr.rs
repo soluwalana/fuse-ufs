@@ -418,6 +418,7 @@ mod t {
 				.unwrap();
 		}
 		let mut ufs = Ufs {
+			pins: Default::default(),
 			file:       Decoder::new(
 				BlockReader::new(Cursor::new(img), fs, true),
 				Config::little(),

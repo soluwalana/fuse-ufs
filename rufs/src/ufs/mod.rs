@@ -80,6 +80,7 @@ pub struct Info {
 
 /// Berkley Unix (Fast) Filesystem v2
 pub struct Ufs<R: Backend> {
+	pins: std::collections::BTreeMap<InodeNum, u64>,
 	file:       Decoder<BlockReader<R>>,
 	superblock: Superblock,
 }
@@ -126,7 +127,7 @@ impl<R: Backend> Ufs<R> {
 				superblock.magic
 			);
 		}
-		let mut s = Self { file, superblock };
+		let mut s = Self { file, superblock, pins: Default::default() };
 		s.check()?;
 		Ok(s)
 	}

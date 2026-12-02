@@ -720,6 +720,32 @@ fn short_read_eof(#[case] harness: Harness) {
 	assert_eq!(file.read(&mut buf).unwrap(), 0);
 }
 
+#[cfg(feature = "fuse3")]
+#[apply(all_images_rw)]
+fn unlink_open_file(#[case] harness: Harness) {
+	let path = harness.d.path().join("open-unlinked");
+	let mut file = mkfile(&path);
+	file.write_all(b"original").unwrap();
+	let ino = file.metadata().unwrap().ino();
+	fs::remove_file(&path).unwrap();
+	assert!(!path.exists());
+	assert_eq!(file.metadata().unwrap().nlink(), 0);
+	let mut replacement = mkfile(&path);
+	replacement.write_all(b"replacement").unwrap();
+	assert_ne!(replacement.metadata().unwrap().ino(), ino);
+	file.seek(SeekFrom::Start(0)).unwrap();
+	let mut data = Vec::new();
+	file.read_to_end(&mut data).unwrap();
+	assert_eq!(data, b"original");
+	file.write_all(b"!").unwrap();
+	file.seek(SeekFrom::Start(0)).unwrap();
+	data.clear();
+	file.read_to_end(&mut data).unwrap();
+	assert_eq!(data, b"original!");
+	drop(file);
+	assert_eq!(fs::read(&path).unwrap(), b"replacement");
+}
+
 #[apply(all_images_rw)]
 fn fragment_growth(#[case] harness: Harness) {
 	let d = &harness.d;
