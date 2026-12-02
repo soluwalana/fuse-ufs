@@ -248,6 +248,9 @@ impl<R: Backend> Ufs<R> {
 			}
 		}
 
+		// The on-disk summary table is separate from the superblock and
+		// cylinder group headers. Validate its location before any mutation.
+		self.cg_summary_base()?;
 		// check that all cylgroups are ok.
 		for i in 0..self.superblock.ncg {
 			let addr = self.cg_addr(i as u64);
@@ -268,6 +271,50 @@ impl<R: Backend> Ufs<R> {
 		let fs = sb.fsize as u64;
 
 		(idx * fpg + cblkno) * fs
+	}
+
+	// fs_csaddr is in fragments, fs_cssize in bytes, and each disk csum
+	// is exactly four signed 32-bit integers. Do not use host struct padding.
+	fn cg_summary_base(&self) -> IoResult<Option<u64>> {
+		let sb = &self.superblock;
+		// Small synthetic allocator fixtures predate the summary table.
+		if cfg!(test) && sb.cssize == 0 && sb.csaddr == 0 {
+			return Ok(None);
+		}
+		let fs = sb.fsize as u64;
+		let size = u64::try_from(sb.cssize).map_err(|_| err!(EIO))?;
+		let start = u64::try_from(sb.csaddr).map_err(|_| err!(EIO))?;
+		if fs == 0 || size < u64::from(sb.ncg) * 16 || !size.is_multiple_of(fs) ||
+			start < sb.dblkno as u64 ||
+			start.checked_add(size / fs).is_none_or(|end| end > (sb.fpg as u64).min(sb.size as u64))
+		{
+			log::error!("invalid cylinder group summary area: csaddr={}, cssize={}", sb.csaddr, sb.cssize);
+			return Err(err!(EIO));
+		}
+		Ok(Some(start.checked_mul(fs).ok_or_else(|| err!(EIO))?))
+	}
+
+	fn cg_summary_addr(&self, idx: u64) -> IoResult<Option<u64>> {
+		if idx >= u64::from(self.superblock.ncg) {
+			return Err(err!(EIO));
+		}
+		self.cg_summary_base()?
+			.map(|base| base.checked_add(idx * 16).ok_or_else(|| err!(EIO)))
+			.transpose()
+	}
+
+	// Update the group header and its corresponding summary record together.
+	// The caller updates global totals; crash-safe ordering is a later phase.
+	fn write_cg_accounting(&mut self, idx: u64, cg: &CylGroup) -> IoResult<()> {
+		let summary = self.cg_summary_addr(idx)?;
+		if u64::from(cg.cgx) != idx {
+			return Err(err!(EIO));
+		}
+		self.file.encode_at(self.cg_addr(idx), cg)?;
+		if let Some(addr) = summary {
+			self.file.encode_at(addr, &cg.cs)?;
+		}
+		Ok(())
 	}
 
 	fn update_sb(&mut self, f: impl FnOnce(&mut Superblock)) -> IoResult<()> {

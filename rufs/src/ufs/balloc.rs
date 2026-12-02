@@ -265,7 +265,7 @@ impl<R: Backend> Ufs<R> {
 		// No on-disk changes until the entire transition has been validated.
 		// I/O failure rollback and durable ordering are separate roadmap items.
 		self.file.encode_at(off, &(byte | (mask << shift)))?;
-		self.file.encode_at(cgo, &cg)?;
+		self.write_cg_accounting(cgi, &cg)?;
 		self.update_sb(|sb| {
 			sb.cstotal.nbfree = nbfree;
 			sb.cstotal.nffree = nffree;
@@ -315,7 +315,7 @@ impl<R: Backend> Ufs<R> {
 				self.cg_setblock(cgo, &cg, bno, false)?;
 				cg.cs.nbfree -= 1;
 				cg.rotor = bno as u32;
-				self.file.encode_at(cgo, &cg)?;
+				self.write_cg_accounting(i, &cg)?;
 				self.update_sb(|sb| {
 					sb.cstotal.nbfree -= 1;
 					sb.cgrotor = i as i32;
@@ -402,7 +402,7 @@ impl<R: Backend> Ufs<R> {
 			self.cg_setfrag(cgo, &cg, local + off, false)?;
 		}
 		cg.cs.nffree -= count as i32;
-		self.file.encode_at(cgo, &cg)?;
+		self.write_cg_accounting(cgi, &cg)?;
 		self.update_sb(|sb| sb.cstotal.nffree -= count as i64)?;
 		Ok(true)
 	}

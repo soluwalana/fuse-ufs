@@ -146,7 +146,7 @@ impl<R: Backend> Ufs<R> {
 				self.inode_setup(inr, ino)?;
 				self.file.encode_at(off + i as u64, &(byte | (1 << j)))?;
 				cg.cs.nifree -= 1;
-				self.file.encode_at(cga, &cg)?;
+				self.write_cg_accounting(cgi, &cg)?;
 				self.update_sb(|sb| sb.cstotal.nifree -= 1)?;
 				return Ok(inr);
 			}
@@ -345,7 +345,7 @@ impl<R: Backend> Ufs<R> {
 		let mut cg: CylGroup = self.file.decode_at(cga)?;
 		cg.cs.nifree = nifree;
 		self.file.encode_at(bitmap_off, &(byte & !mask))?;
-		self.file.encode_at(cga, &cg)?;
+		self.write_cg_accounting(cgi, &cg)?;
 		self.update_sb(|sb| sb.cstotal.nifree = total_nifree)?;
 		Ok(())
 	}
@@ -1445,5 +1445,72 @@ mod lazy_inode_tests {
 			assert_eq!(ufs.inode_alloc(&mut reuse).unwrap(), inr);
 			assert_ne!(reuse.gen, ino.gen);
 		}
+	}
+}
+
+#[cfg(test)]
+#[test]
+fn cylinder_group_summary_follows_allocator() {
+	use crate::ufs::testfs::{image, superblock};
+	for config in [Config::little(), Config::big()] {
+		let mut sb = superblock();
+		let fs = sb.fsize as u64;
+		let bs = sb.bsize as u64;
+		sb.csaddr = sb.dblkno as i64;
+		sb.cssize = sb.fsize;
+		sb.cstotal.nbfree = 4;
+		sb.cstotal.nifree = 253;
+		let cga = sb.cblkno as u64 * fs;
+		let summary = sb.csaddr as u64 * fs;
+		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+		cg.magic = CG_MAGIC;
+		cg.ndblk = sb.fpg as u32;
+		cg.niblk = sb.ipg;
+		cg.initediblk = sb.ipg;
+		cg.iusedoff = 512;
+		cg.freeoff = 1024;
+		cg.cs.nbfree = 4;
+		cg.cs.nifree = 253;
+		let mut img = image(&sb);
+		let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
+		d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
+		d.encode_at(cga, &cg).unwrap();
+		d.encode_at(cga + u64::from(cg.iusedoff), &7u8).unwrap();
+		for bno in [64u64, 72, 80, 88] {
+			d.encode_at(cga + u64::from(cg.freeoff) + bno / 8, &0xffu8).unwrap();
+		}
+		d.write_at(summary, &vec![0xa5; fs as usize]).unwrap();
+		d.encode_at(summary, &cg.cs).unwrap();
+		let mut ufs = Ufs {
+			pins: Default::default(),
+			file: Decoder::new(BlockReader::new(Cursor::new(img), fs as usize, true), config),
+			superblock: sb,
+		};
+		let check = |ufs: &mut Ufs<Cursor<Vec<u8>>>, blocks, frags, inodes| {
+			let cg: CylGroup = ufs.file.decode_at(cga).unwrap();
+			let sum: Csum = ufs.file.decode_at(summary).unwrap();
+			assert_eq!((sum.nbfree, sum.nffree, sum.nifree), (blocks, frags, inodes));
+			assert_eq!((cg.cs.nbfree, cg.cs.nffree, cg.cs.nifree), (blocks, frags, inodes));
+			assert_eq!(ufs.superblock.cstotal.nbfree, i64::from(blocks));
+			assert_eq!(ufs.superblock.cstotal.nffree, i64::from(frags));
+			assert_eq!(ufs.superblock.cstotal.nifree, i64::from(inodes));
+			let mut guard = [0u8; 16];
+			ufs.file.read_at(summary + 16, &mut guard).unwrap();
+			assert_eq!(guard, [0xa5; 16]);
+		};
+		let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
+		let inr = ufs.inode_alloc(&mut ino).unwrap();
+		check(&mut ufs, 4, 0, 252);
+		ufs.inode_write(inr, 0, b"x").unwrap();
+		check(&mut ufs, 3, 7, 252);
+		ufs.inode_write(inr, fs, b"y").unwrap();
+		check(&mut ufs, 3, 6, 252);
+		ufs.inode_truncate(inr, 1).unwrap();
+		check(&mut ufs, 3, 7, 252);
+		ufs.inode_free(inr).unwrap();
+		check(&mut ufs, 4, 0, 253);
+		assert!(ufs.cg_summary_addr(1).is_err());
+		ufs.superblock.cssize = 1;
+		assert!(ufs.cg_summary_addr(0).is_err());
 	}
 }
