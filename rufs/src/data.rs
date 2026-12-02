@@ -486,7 +486,7 @@ impl Superblock {
 				0usize
 			} else {
 				self.contigsumsize as usize * size_of::<i32>() +
-					howmany(self.fpg as usize >> (self.fshift as usize), 8)
+					howmany(self.fpg as usize >> (self.fragshift as usize), 8)
 			})
 	}
 

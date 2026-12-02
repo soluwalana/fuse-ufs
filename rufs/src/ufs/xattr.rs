@@ -229,23 +229,6 @@ impl<R: Backend> Ufs<R> {
 				return Err(err!(EIO));
 			}
 			let bno = self.check_blkno(inr, ptr as u64, count)?;
-			let sb = &self.superblock;
-			let local = bno % sb.fpg as u64;
-			let reserved_start = if bno < sb.fpg as u64 {
-				0
-			} else {
-				sb.sblkno as u64
-			};
-			if local < sb.dblkno as u64 && local + count > reserved_start {
-				return Err(err!(EIO));
-			}
-			if sb.cssize > 0 && sb.csaddr > 0 {
-				let summary_start = sb.csaddr as u64;
-				let summary_count = (sb.cssize as u64).div_ceil(fs);
-				if bno < summary_start + summary_count && summary_start < bno + count {
-					return Err(err!(EIO));
-				}
-			}
 			// Reject overlaps with this inode's direct data or indirect roots.
 			// Device numbers and inline symlinks do not contain data pointers.
 			if ino.has_data() {

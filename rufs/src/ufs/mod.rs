@@ -324,6 +324,13 @@ impl<R: Backend> Ufs<R> {
 		sbassert!(Some(sb.bsize) == 1i32.checked_shl(sb.bshift as u32));
 		sbassert!(Some(sb.fsize) == 1i32.checked_shl(sb.fshift as u32));
 		sbassert!(Some(sb.frag) == 1i32.checked_shl(sb.fragshift as u32));
+		sbassert!(sb.fpg % sb.frag == 0);
+		sbassert!(sb.sblkno % sb.frag == 0);
+		sbassert!(sb.cblkno % sb.frag == 0);
+		sbassert!(sb.iblkno % sb.frag == 0);
+		sbassert!(sb.sblkno < sb.cblkno && sb.cblkno < sb.iblkno);
+		sbassert!(sb.nindir == sb.bsize / 8);
+		sbassert!(u64::from(sb.ipg) * u64::from(sb.ncg) <= u64::from(u32::MAX) + 1);
 		sbassert!(sb.bmask == !(sb.bsize - 1));
 		sbassert!(sb.fmask == !(sb.fsize - 1));
 		// The inode blocks of a cylinder group fit inside it, and its data follows them.
@@ -334,7 +341,10 @@ impl<R: Backend> Ufs<R> {
 		sbassert!(sb.dblkno as i64 == sb.iblkno as i64 + inode_frags);
 		// sizeof(struct fs)..=SBLOCKSIZE; newfs rounds sbsize up to a fragment.
 		sbassert!(sb.sbsize >= 1376 && sb.sbsize <= 8192);
-		sbassert!(sb.cgsize_struct() < sb.bsize as usize);
+		sbassert!(sb.contigsumsize >= 0 && sb.contigsumsize <= sb.bsize / 4);
+		sbassert!(sb.cgsize_struct() <= sb.bsize as usize);
+		sbassert!(sb.size - (i64::from(sb.ncg) - 1) * i64::from(sb.fpg) >= i64::from(sb.dblkno));
+		sbassert!(i64::from(sb.sblkno) * i64::from(sb.fsize) + i64::from(sb.sbsize) <= i64::from(sb.cblkno) * i64::from(sb.fsize));
 
 		log::info!("Summary:");
 		log::info!("Block Size: {}", sb.bsize);
@@ -414,6 +424,40 @@ impl<R: Backend> Ufs<R> {
 			self.cg_check_clusters(u64::from(i), &cg)?;
 		}
 		log::info!("OK");
+		Ok(())
+	}
+
+	// Native fsck_ffs pass1 reserves [cgbase,cgdmin) in group zero,
+	// [cgsblock,cgdmin) in later groups, and the global summary extent.
+	// Later groups may legitimately contain data before their superblock.
+	fn reserved_ranges(&self, idx: u64) -> [(u64, u64); 2] {
+		let sb = &self.superblock;
+		let base = idx * sb.fpg as u64;
+		let first = if idx == 0 { base } else { base + sb.sblkno as u64 };
+		let summary = sb.csaddr.max(0) as u64;
+		let summary_len = (sb.cssize.max(0) as u64).div_ceil(sb.fsize as u64);
+		[(first, base + sb.dblkno as u64), (summary, summary + summary_len)]
+	}
+
+	// Data extents must fit a single physical block and cylinder group.
+	// This is also used for indirect tables and external attribute storage.
+	fn check_data_extent(&self, bno: u64, count: u64) -> IoResult<()> {
+		let sb = &self.superblock;
+		let size = sb.size as u64;
+		let frag = sb.frag as u64;
+		let fpg = sb.fpg as u64;
+		if bno == 0 || count == 0 || frag == 0 || fpg == 0 ||
+			bno >= size || count > size - bno ||
+			count > frag - bno % frag || count > fpg - bno % fpg
+		{
+			return Err(err!(EIO));
+		}
+		if self.reserved_ranges(bno / fpg).iter().any(|&(start, end)| {
+			start < end && bno < end && start < bno + count
+		}) {
+			log::error!("data extent {bno}+{count} overlaps reserved UFS metadata");
+			return Err(err!(EIO));
+		}
 		Ok(())
 	}
 
@@ -769,6 +813,24 @@ mod t {
 			assert_eq!(disk.clean, 0);
 			ufs.session.set(WriteSession::Idle);
 			assert!(ufs.begin_write_session().is_err());
+		}
+	}
+
+	#[test]
+	fn reserved_extents_and_group_boundaries() {
+		let mut sb = superblock();
+		sb.ncg = 2;
+		sb.size = 512;
+		sb.csaddr = 56;
+		sb.cssize = sb.fsize * 2;
+		let mut ufs = open(image(&superblock())).unwrap();
+		ufs.superblock = sb;
+		for (start, len) in [(0, 1), (16, 1), (24, 8), (40, 1), (56, 1),
+			(57, 2), (255, 2), (280, 1), (311, 2), (511, 2), (64, 0), (65, 8)] {
+			assert!(ufs.check_data_extent(start, len).is_err(), "{start}+{len}");
+		}
+		for (start, len) in [(58, 6), (64, 8), (255, 1), (256, 8), (272, 8), (312, 8), (511, 1)] {
+			assert!(ufs.check_data_extent(start, len).is_ok(), "{start}+{len}");
 		}
 	}
 

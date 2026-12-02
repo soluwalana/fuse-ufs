@@ -322,6 +322,16 @@ impl<R: Backend> Ufs<R> {
 		let mut bitmap = vec![0; len as usize];
 		self.file
 			.read_at(self.cg_addr(idx) + u64::from(cg.freeoff), &mut bitmap)?;
+		let base = idx * fpg;
+		for (start, end) in self.reserved_ranges(idx) {
+			for bno in start.max(base)..end.min(base + ndblk) {
+				let local = (bno - base) as usize;
+				if bitmap[local / 8] & (1 << (local % 8)) != 0 {
+					log::error!("CG{idx}: reserved fragment {bno} marked free");
+					return Err(err!(EIO));
+				}
+			}
+		}
 		let (blocks, frags, runs) = fragment_summary(&bitmap, ndblk, frag);
 		if blocks != i64::from(cg.cs.nbfree) ||
 			frags != i64::from(cg.cs.nffree) ||
@@ -405,6 +415,7 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EIO));
 		}
 		let count = size / fs;
+		self.check_data_extent(bno, count)?;
 		if bno >= fs_size || count > fs_size - bno {
 			return Err(err!(EIO));
 		}
@@ -519,6 +530,7 @@ impl<R: Backend> Ufs<R> {
 				if global >= size || frag > size - global {
 					return Err(err!(EIO));
 				}
+				self.check_data_extent(global, frag)?;
 				if self.superblock.cstotal.nbfree <= 0 {
 					return Err(err!(EIO));
 				}
@@ -571,6 +583,7 @@ impl<R: Backend> Ufs<R> {
 		{
 			return Err(err!(EIO));
 		}
+		self.check_data_extent(bno, count)?;
 		let cgi = bno / fpg;
 		if cgi >= self.superblock.ncg as u64 {
 			return Err(err!(EIO));

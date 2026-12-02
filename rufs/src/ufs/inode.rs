@@ -375,7 +375,9 @@ impl<R: Backend> Ufs<R> {
 	// beyond it before altering the inode or allocator metadata.
 	pub(super) fn inode_check_size(&self, size: u64) -> IoResult<()> {
 		let (_, _, _, limit) = self.inode_data_zones();
-		if size.div_ceil(self.superblock.bsize as u64) > limit {
+		if size.div_ceil(self.superblock.bsize as u64) > limit ||
+			(self.superblock.maxfilesize != 0 && size > self.superblock.maxfilesize)
+		{
 			return Err(err!(EFBIG));
 		}
 		Ok(())
@@ -489,16 +491,11 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub(super) fn check_blkno(&self, inr: InodeNum, bno: u64, frags: u64) -> IoResult<u64> {
-		let size = self.superblock.size as u64;
-		if bno < size && frags <= size - bno {
-			Ok(bno)
-		} else {
-			log::error!(
-				"inode {inr}: {frags} fragments at block {bno} are outside the file system \
-				 ({size} fragments)"
-			);
-			Err(err!(EIO))
+		if let Err(e) = self.check_data_extent(bno, frags) {
+			log::error!("inode {inr}: invalid physical extent {bno}+{frags}");
+			return Err(e);
 		}
+		Ok(bno)
 	}
 
 	pub(super) fn inode_get_block_size(&mut self, ino: &Inode, blkidx: u64) -> IoResult<usize> {

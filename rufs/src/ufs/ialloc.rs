@@ -168,6 +168,7 @@ impl<R: Backend> Ufs<R> {
 		let pbp = bs / size_of::<u64>();
 
 		assert_eq!(block.len(), pbp);
+		self.check_data_extent(bno, self.superblock.frag as u64)?;
 
 		let little = matches!(self.file.config(), Config::Little(_));
 		let mut bytes = vec![0; bs];
@@ -188,6 +189,7 @@ impl<R: Backend> Ufs<R> {
 		let pbp = bs / size_of::<u64>();
 
 		assert_eq!(block.len(), pbp);
+		self.check_data_extent(bno, self.superblock.frag as u64)?;
 
 		// Serialize the complete pointer table before writing it. Encoding each
 		// u64 separately flushes an entire backend block for every pointer.
