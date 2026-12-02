@@ -701,6 +701,26 @@ fn new_file(#[case] harness: Harness) {
 }
 
 #[apply(all_images_rw)]
+fn short_read_eof(#[case] harness: Harness) {
+	let path = harness.d.path().join("short-read");
+	let mut file = mkfile(&path);
+	file.write_all(b"abc").unwrap();
+	file.seek(SeekFrom::Start(1)).unwrap();
+	let mut buf = [0xa5; 32];
+	assert_eq!(file.read(&mut buf).unwrap(), 2);
+	assert_eq!(&buf[..2], b"bc");
+	assert!(buf[2..].iter().all(|&v| v == 0xa5));
+	assert_eq!(file.read(&mut buf).unwrap(), 0);
+	file.seek(SeekFrom::Start(100)).unwrap();
+	assert_eq!(file.read(&mut buf).unwrap(), 0);
+	file.set_len(32769).unwrap();
+	file.seek(SeekFrom::Start(32767)).unwrap();
+	assert_eq!(file.read(&mut buf).unwrap(), 2);
+	assert_eq!(&buf[..2], &[0; 2]);
+	assert_eq!(file.read(&mut buf).unwrap(), 0);
+}
+
+#[apply(all_images_rw)]
 fn fragment_growth(#[case] harness: Harness) {
 	let d = &harness.d;
 	let path = d.path().join("fragment-first");

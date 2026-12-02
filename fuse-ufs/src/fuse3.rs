@@ -178,8 +178,9 @@ impl Filesystem for Fs {
 		let f = || {
 			let inr = transino(inr)?;
 			let mut buffer = vec![0u8; size as usize];
-			let n = self.ufs.inode_read(inr, offset as u64, &mut buffer)?;
-			buffer.shrink_to(n);
+			let offset = u64::try_from(offset).map_err(|_| err!(EINVAL))?;
+			let n = self.ufs.inode_read(inr, offset, &mut buffer)?;
+			buffer.truncate(n);
 			Ok(buffer)
 		};
 
@@ -203,7 +204,7 @@ impl Filesystem for Fs {
 	) {
 		let f = || {
 			let inr = transino(inr)?;
-			self.ufs.inode_write(inr, offset as u64, data)
+			self.ufs.inode_write(inr, u64::try_from(offset).map_err(|_| err!(EINVAL))?, data)
 		};
 
 		match run(f) {
