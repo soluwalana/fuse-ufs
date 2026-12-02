@@ -282,7 +282,24 @@ impl<R: Backend> Ufs<R> {
 		if self.session.get() == WriteSession::Failed {
 			return Err(err!(EIO));
 		}
+		if self.file.inner().requires_write_session() && self.session.get() != WriteSession::Active {
+			return Err(err!(EROFS));
+		}
 		Ok(())
+	}
+
+	// If a mutating operation failed after attempting a physical write,
+	// its state may be partly published. Ordinary ENOSPC has explicit
+	// rollback paths; all other errors require offline recovery.
+	fn mutation<T>(&mut self, op: impl FnOnce(&mut Self) -> IoResult<T>) -> IoResult<T> {
+		let before = self.file.inner().write_epoch();
+		let result = op(self);
+		if let Err(e) = &result {
+			if self.file.inner().write_epoch() != before && e.raw_os_error() != Some(libc::ENOSPC) {
+				self.fail_write_session();
+			}
+		}
+		result
 	}
 
 	// A failed fence makes subsequent pointer publication unsafe.

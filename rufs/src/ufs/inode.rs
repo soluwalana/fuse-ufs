@@ -51,12 +51,11 @@ impl<R: Backend> Ufs<R> {
 		Ok(boff)
 	}
 
-	pub fn inode_write(
-		&mut self,
-		inr: InodeNum,
-		mut offset: u64,
-		buffer: &[u8],
-	) -> IoResult<usize> {
+	pub fn inode_write(&mut self, inr: InodeNum, offset: u64, buffer: &[u8]) -> IoResult<usize> {
+		self.mutation(|fs| fs.inode_write_inner(inr, offset, buffer))
+	}
+
+	fn inode_write_inner(&mut self, inr: InodeNum, mut offset: u64, buffer: &[u8]) -> IoResult<usize> {
 		log::trace!("inode_write({inr}, {offset}, {})", buffer.len());
 		self.assert_rw()?;
 
@@ -153,6 +152,10 @@ impl<R: Backend> Ufs<R> {
 	/// Record an externally visible access, not internal metadata reads.
 	/// Default to relatime to avoid rewriting an inode for every read.
 	pub fn inode_touch_access(&mut self, inr: InodeNum, strict: bool) -> IoResult<()> {
+		self.mutation(|fs| fs.inode_touch_access_inner(inr, strict))
+	}
+
+	fn inode_touch_access_inner(&mut self, inr: InodeNum, strict: bool) -> IoResult<()> {
 		if !self.write_enabled() {
 			return Ok(());
 		}
@@ -283,11 +286,11 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
-	pub fn inode_modify(
-		&mut self,
-		inr: InodeNum,
-		f: impl FnOnce(InodeAttr) -> InodeAttr,
-	) -> IoResult<InodeAttr> {
+	pub fn inode_modify(&mut self, inr: InodeNum, f: impl FnOnce(InodeAttr) -> InodeAttr) -> IoResult<InodeAttr> {
+		self.mutation(|fs| fs.inode_modify_inner(inr, f))
+	}
+
+	fn inode_modify_inner(&mut self, inr: InodeNum, f: impl FnOnce(InodeAttr) -> InodeAttr) -> IoResult<InodeAttr> {
 		self.assert_rw()?;
 		let mut ino = self.read_inode(inr)?;
 		let old = ino.as_attr(inr);

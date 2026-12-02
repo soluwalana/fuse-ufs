@@ -237,6 +237,10 @@ impl<R: Backend> Ufs<R> {
 
 	/// Drop references and reclaim an unlinked inode only after the last one.
 	pub fn inode_unpin(&mut self, inr: InodeNum, count: u64) -> IoResult<()> {
+		self.mutation(|fs| fs.inode_unpin_inner(inr, count))
+	}
+
+	fn inode_unpin_inner(&mut self, inr: InodeNum, count: u64) -> IoResult<()> {
 		if inr == InodeNum::ROOT || count == 0 {
 			return Ok(());
 		}
@@ -597,6 +601,10 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub fn inode_truncate(&mut self, inr: InodeNum, new_size: u64) -> IoResult<()> {
+		self.mutation(|fs| fs.inode_truncate_inner(inr, new_size))
+	}
+
+	fn inode_truncate_inner(&mut self, inr: InodeNum, new_size: u64) -> IoResult<()> {
 		log::trace!("inode_truncate({inr}, {new_size});");
 		self.assert_rw()?;
 

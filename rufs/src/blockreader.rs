@@ -25,6 +25,7 @@ pub struct BlockReader<T: Backend> {
 	rw:           bool,
 	// After a failed backend write its cursor and on-disk contents are uncertain.
 	write_failed: bool,
+	write_epoch: u64,
 	// File-backed images require a real durability fence; memory fixtures
 	// have no volatile device cache.
 	fence:        Option<fn(&T) -> IoResult<()>>,
@@ -82,6 +83,7 @@ impl<T: Backend> BlockReader<T> {
 			dirty: false,
 			rw,
 			write_failed: false,
+			write_epoch: 0,
 			fence: None,
 		}
 	}
@@ -108,6 +110,14 @@ impl<T: Backend> BlockReader<T> {
 			}
 		}
 		Ok(())
+	}
+
+	pub(crate) fn write_epoch(&self) -> u64 {
+		self.write_epoch
+	}
+
+	pub(crate) fn requires_write_session(&self) -> bool {
+		self.fence.is_some()
 	}
 
 	pub fn write_enabled(&self) -> bool {
@@ -190,6 +200,7 @@ impl<T: Backend> Write for BlockReader<T> {
 			return Ok(());
 		}
 
+		self.write_epoch = self.write_epoch.wrapping_add(1);
 		let result = (|| -> IoResult<()> {
 			self.inner
 				.seek_relative(-(self.block.len() as i64))

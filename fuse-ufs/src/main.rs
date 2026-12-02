@@ -59,6 +59,10 @@ fn main() -> Result<()> {
 		.init();
 
 	let (opts, rw) = cli.options()?;
+	#[cfg(feature = "fuse2")]
+	if rw {
+		anyhow::bail!("FUSE2 writable lifecycle is not supported; use FUSE3 or a read-only mount");
+	}
 
 	let mut atime = Some(false);
 	for opt in &cli.options {

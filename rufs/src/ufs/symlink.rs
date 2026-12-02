@@ -29,14 +29,11 @@ impl<R: Backend> Ufs<R> {
 		}
 	}
 
-	pub fn symlink(
-		&mut self,
-		dinr: InodeNum,
-		name: &OsStr,
-		link: &OsStr,
-		uid: u32,
-		gid: u32,
-	) -> IoResult<InodeAttr> {
+	pub fn symlink(&mut self, dinr: InodeNum, name: &OsStr, link: &OsStr, uid: u32, gid: u32) -> IoResult<InodeAttr> {
+		self.mutation(|fs| fs.symlink_inner(dinr, name, link, uid, gid))
+	}
+
+	fn symlink_inner(&mut self, dinr: InodeNum, name: &OsStr, link: &OsStr, uid: u32, gid: u32) -> IoResult<InodeAttr> {
 		self.assert_rw()?;
 		self.dir_require_absent(dinr, name)?;
 		if link.len() >= UFS_SLLEN {
