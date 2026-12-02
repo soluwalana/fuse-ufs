@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::*;
 use crate::{err, InodeNum};
 
@@ -12,6 +14,9 @@ struct Attribute {
 
 fn decode_attributes(area: &[u8], config: Config) -> IoResult<Vec<Attribute>> {
 	let mut attrs = Vec::new();
+	// Borrow names from the input, so duplicate validation is linear in the
+	// number of records without allocating a second copy of every name.
+	let mut seen = HashSet::new();
 	let mut offset = 0;
 	while offset < area.len() {
 		let tail = &area[offset..];
@@ -32,17 +37,13 @@ fn decode_attributes(area: &[u8], config: Config) -> IoResult<Vec<Attribute>> {
 		{
 			return Err(err!(EIO));
 		}
-		let name = tail[7..7 + namesz].to_vec();
-		if name.contains(&0) ||
-			attrs
-				.iter()
-				.any(|a: &Attribute| a.namespace == hdr.namespace && a.name == name)
-		{
+		let name = &tail[7..7 + namesz];
+		if name.contains(&0) || !seen.insert((hdr.namespace, name)) {
 			return Err(err!(EIO));
 		}
 		attrs.push(Attribute {
 			namespace: hdr.namespace,
-			name,
+			name:      name.to_vec(),
 			value: tail[value_start..len - pad].to_vec(),
 		});
 		offset += len;
@@ -366,6 +367,33 @@ mod t {
 			assert_eq!(decode_attributes(&area, config).unwrap(), attrs);
 			assert!(decode_attributes(&area[..area.len() - 1], config).is_err());
 			assert!(encode_attributes(&attrs, config, 8).is_err());
+		}
+	}
+
+	#[test]
+	fn many_native_records_preserve_order_and_reject_duplicates() {
+		let mut attrs: Vec<_> = (1..=2297)
+			.map(|i| Attribute {
+				namespace: 1,
+				name:      format!("attr{i}").into_bytes(),
+				value:     format!("value{i}").into_bytes(),
+			})
+			.collect();
+		// Identical names in distinct namespaces are valid.
+		attrs.push(Attribute {
+			namespace: 2,
+			name:      b"attr1".to_vec(),
+			value:     b"system value".to_vec(),
+		});
+		for config in [Config::little(), Config::big()] {
+			let area = encode_attributes(&attrs, config, 131072).unwrap();
+			assert_eq!(decode_attributes(&area, config).unwrap(), attrs);
+			let mut duplicate = area;
+			duplicate.extend_from_slice(&encode_attributes(&attrs[..1], config, 131072).unwrap());
+			assert_eq!(
+				decode_attributes(&duplicate, config).unwrap_err().raw_os_error(),
+				Some(libc::EIO)
+			);
 		}
 	}
 
