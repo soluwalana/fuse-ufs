@@ -769,6 +769,85 @@ impl<R: Backend> Ufs<R> {
 		Ok((block, block_size))
 	}
 
+	// Fast path for sequential full-block writes into an existing indirect
+	// leaf. Reserve and initialize a bounded prefix of holes, persist
+	// accounting once, then fence before making any new pointer visible.
+	// Never cross a leaf boundary or overwrite an existing pointer.
+	pub(super) fn inode_alloc_batch(
+		&mut self, inr: InodeNum, ino: &mut Inode, blkidx: u64, data: &[u8],
+	) -> IoResult<usize> {
+		let bs = self.superblock.bsize as usize;
+		let fs = self.superblock.fsize as u64;
+		let n = self.superblock.nindir as usize;
+		let count = (data.len() / bs).min(32);
+		if count < 2 {
+			return Ok(0);
+		}
+		let InodeData::Blocks(blocks) = &ino.data else {
+			return Ok(0);
+		};
+		let (leaf, slot) = match self.decode_blkidx(blkidx)? {
+			InodeBlock::Direct(_) => return Ok(0),
+			InodeBlock::Indirect1(slot) => (blocks.indirect[0] as u64, slot),
+			InodeBlock::Indirect2(high, slot) => {
+				let root = blocks.indirect[1] as u64;
+				if root == 0 { return Ok(0); }
+				(self.read_pblock_entry(root, high)?, slot)
+			}
+			InodeBlock::Indirect3(high, mid, slot) => {
+				let root = blocks.indirect[2] as u64;
+				if root == 0 { return Ok(0); }
+				let middle = self.read_pblock_entry(root, high)?;
+				if middle == 0 { return Ok(0); }
+				(self.read_pblock_entry(middle, mid)?, slot)
+			}
+		};
+		if leaf == 0 {
+			return Ok(0);
+		}
+		let count = count.min(n - slot);
+		if count < 2 {
+			return Ok(0);
+		}
+		let offset = self.pblock_entry_offset(leaf, slot)?;
+		let mut old = vec![0; count * 8];
+		self.file.read_at(offset, &mut old)?;
+		let holes = old.as_chunks::<8>().0.iter().take_while(|entry| **entry == [0; 8]).count();
+		if holes < 2 {
+			return Ok(0);
+		}
+		ino.blocks.checked_add(holes as u64 * bs as u64 / STAT_BLKSIZE).ok_or_else(|| err!(EIO))?;
+		let little = matches!(self.file.config(), Config::Little(_));
+		let mut pointers = Vec::with_capacity(holes * 8);
+		let result = (|| -> IoResult<usize> {
+			for chunk in data[..holes * bs].chunks(bs) {
+				let block = match self.blk_alloc_full_inner(false) {
+					Ok(bno) => bno.get(),
+					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
+					Err(e) => return Err(e),
+				};
+				self.file.write_extent_at(block * fs, chunk)?;
+				let raw = if little { block.to_le_bytes() } else { block.to_be_bytes() };
+				pointers.extend_from_slice(&raw);
+			}
+			if pointers.is_empty() {
+				return Ok(0);
+			}
+			let written = pointers.len() / 8 * bs;
+			self.persist_superblock()?;
+			self.ordering_barrier()?;
+			self.file.write_at(offset, &pointers)?;
+			ino.blocks += written as u64 / STAT_BLKSIZE;
+			self.write_inode(inr, ino)?;
+			Ok(written)
+		})();
+		if result.is_err() {
+			// Some allocation metadata or pointers may have reached disk.
+			self.fail_write_session();
+		}
+		result
+	}
+
 	fn plan_free_block(
 		&self,
 		ino: &mut Inode,

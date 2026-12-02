@@ -218,3 +218,34 @@ fn injected_write_failures_poison_session_and_preserve_dirty_marker() {
 		}
 	}
 }
+
+#[test]
+fn batched_indirect_writes_preserve_data_and_enospc_prefix() {
+	for config in [Config::little(), Config::big()] {
+		let (sb, img, cgo) = fixture(config);
+		let bs = sb.bsize as usize;
+		let fs = sb.fsize as usize;
+		let inr = InodeNum::ROOT;
+		let mut ufs = Ufs {
+			session: Default::default(),
+			pins: Default::default(),
+			file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock: sb,
+		};
+		let offset = UFS_NDADDR as u64 * bs as u64;
+		// One indirect table leaves space for 23 full data blocks.
+		let input: Vec<u8> = (0..25 * bs).map(|i| (i / bs) as u8).collect();
+		assert_eq!(ufs.inode_write(inr, offset, &input).unwrap(), 23 * bs);
+		let ino = ufs.read_inode(inr).unwrap();
+		assert_eq!(ino.size, offset + 23 * bs as u64);
+		assert_eq!(ino.blocks, 24 * bs as u64 / 512);
+		let mut out = vec![0; 23 * bs];
+		assert_eq!(ufs.inode_read(inr, offset, &mut out).unwrap(), out.len());
+		assert_eq!(out, input[..23 * bs]);
+		let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+		ufs.cg_check_fragments(0, &cg).unwrap();
+		assert_eq!(ufs.superblock.cstotal.nbfree, 0);
+		ufs.inode_truncate(inr, 0).unwrap();
+		assert_eq!(ufs.superblock.cstotal.nbfree, 24);
+	}
+}

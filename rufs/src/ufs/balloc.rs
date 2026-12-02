@@ -553,6 +553,12 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub(super) fn blk_alloc_full(&mut self) -> IoResult<NonZeroU64> {
+		self.blk_alloc_full_inner(true)
+	}
+
+	// Only used while reserving a detached batch. The caller must persist
+	// the accumulated superblock counts before any pointers are published.
+	pub(super) fn blk_alloc_full_inner(&mut self, persist: bool) -> IoResult<NonZeroU64> {
 		self.assert_rw()?;
 		let sb = &self.superblock;
 		let frag = sb.frag as u64;
@@ -602,10 +608,11 @@ impl<R: Backend> Ufs<R> {
 				cg.cs.nbfree -= 1;
 				cg.rotor = bno as u32;
 				self.write_cg_accounting(i, &cg)?;
-				self.update_sb(|sb| {
-					sb.cstotal.nbfree -= 1;
-					sb.cgrotor = i as i32;
-				})?;
+				self.superblock.cstotal.nbfree -= 1;
+				self.superblock.cgrotor = i as i32;
+				if persist {
+					self.persist_superblock()?;
+				}
 				log::trace!("blk_alloc_full(): {blkno}");
 				return Ok(blkno);
 			}

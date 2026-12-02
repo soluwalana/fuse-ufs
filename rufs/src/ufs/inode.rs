@@ -93,6 +93,17 @@ impl<R: Backend> Ufs<R> {
 			let block = self.inode_find_block(inr, &ino, offset)?;
 			let num = (block.size - block.off).min(end - offset);
 
+			// Full indirect blocks can share the allocation dependency fence.
+			// Bound the batch by the requested bytes and EOF (not padding).
+			if block.off == 0 && num == self.superblock.bsize as u64 {
+				let n = self.inode_alloc_batch(inr, &mut ino, block.blkidx, &buffer[boff..])?;
+				if n != 0 {
+					offset += n as u64;
+					boff += n;
+					continue;
+				}
+			}
+
 			// A partial write preserves existing bytes, or starts from an
 			// all-zero buffer for a hole. A complete overwrite needs no read.
 			if block.off != 0 || num != block.size {
