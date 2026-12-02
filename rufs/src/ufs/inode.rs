@@ -20,34 +20,43 @@ impl<R: Backend> Ufs<R> {
 		buffer: &mut [u8],
 	) -> IoResult<usize> {
 		log::trace!("inode_read({inr}, {offset}, {})", buffer.len());
-		let mut blockbuf = vec![0u8; self.superblock.bsize as usize];
 		let ino = self.read_inode(inr)?;
 		if offset >= ino.size || !ino.has_data() {
 			return Ok(0);
 		}
 
-		let mut boff = 0;
+		let fs = self.superblock.fsize as u64;
+		let mut boff = 0usize;
 		let len = (buffer.len() as u64).min(ino.size - offset);
 		let end = offset + len;
-
+		// Accumulate adjacent physical spans within this request. Resolve
+		// every block separately so holes, reserved extents and indirect
+		// boundaries retain their existing validation and EOF semantics.
+		let mut run: Option<(u64, usize)> = None;
 		while offset < end {
 			let block = self.inode_find_block(inr, &ino, offset)?;
 			let num = (block.size - block.off).min(end - offset);
-
-			self.inode_read_block(
-				inr,
-				&ino,
-				block.blkidx,
-				&mut blockbuf[0..(block.size as usize)],
-			)?;
-			let off = block.off as usize;
-			buffer[boff..(boff + num as usize)]
-				.copy_from_slice(&blockbuf[off..(off + num as usize)]);
-
+			let physical = self.inode_resolve_block(inr, &ino, block.blkidx)?
+				.map(|bno| bno.get() * fs + block.off);
+			if let Some((start, out)) = run {
+				if physical != start.checked_add((boff - out) as u64) {
+					self.file.read_extent_at(start, &mut buffer[out..boff])?;
+					run = None;
+				}
+			}
+			if let Some(pos) = physical {
+				if run.is_none() {
+					run = Some((pos, boff));
+				}
+			} else {
+				buffer[boff..boff + num as usize].fill(0);
+			}
 			offset += num;
 			boff += num as usize;
 		}
-
+		if let Some((start, out)) = run {
+			self.file.read_extent_at(start, &mut buffer[out..boff])?;
+		}
 		Ok(boff)
 	}
 
@@ -364,7 +373,7 @@ impl<R: Backend> Ufs<R> {
 		let size = self.inode_get_block_size(ino, blkidx)?;
 		match self.inode_resolve_block(inr, ino, blkidx)? {
 			Some(blkno) => {
-				self.file.read_at(blkno.get() * fs, &mut buf[0..size])?;
+				self.file.read_extent_at(blkno.get() * fs, &mut buf[0..size])?;
 			}
 			None => buf.fill(0u8),
 		}

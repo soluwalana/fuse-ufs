@@ -1,5 +1,5 @@
 use std::{
-	collections::BTreeMap,
+	collections::{BTreeMap, VecDeque},
 	fs::File,
 	io::{self, BufRead, Read, Result as IoResult, Seek, SeekFrom, Write},
 	path::Path,
@@ -34,6 +34,8 @@ pub struct BlockReader<T: Backend> {
 	idx:          usize,
 	// Absolute start of a successfully filled, explicitly sought block.
 	cached_start: Option<u64>,
+	// Small LRU of indirect-pointer pages, separate from streaming data.
+	pointer_cache: VecDeque<(u64, Vec<u8>)>,
 	dirty:        bool,
 	rw:           bool,
 	// After a failed backend write its cursor and on-disk contents are uncertain.
@@ -99,6 +101,7 @@ impl<T: Backend> BlockReader<T> {
 			block,
 			idx: bs,
 			cached_start: None,
+			pointer_cache: VecDeque::new(),
 			dirty: false,
 			rw,
 			write_failed: false,
@@ -222,6 +225,7 @@ impl<T: Backend> BlockReader<T> {
 		if off != 0 || n != self.block.len() {
 			self.load_staged_page(start)?;
 		}
+		self.invalidate_pointer_cache(start, self.block.len());
 		self.block[off..off + n].copy_from_slice(&buf[..n]);
 		self.cached_start = Some(start);
 		let epoch = self.staged.as_mut().expect("no allocation epoch");
@@ -330,6 +334,65 @@ impl<T: Backend> BlockReader<T> {
 		Ok(())
 	}
 
+	// Every backing write (including a staged one) invalidates only the
+	// pointer pages it overlaps. This also covers freed/reused extents and
+	// writes through paths that do not know a block once held pointers.
+	fn invalidate_pointer_cache(&mut self, pos: u64, len: usize) {
+		let bs = self.block.len() as u64;
+		let end = pos.saturating_add(len as u64);
+		self.pointer_cache.retain(|(start, _)| {
+			*start >= end || start.saturating_add(bs) <= pos
+		});
+	}
+
+	/// Bulk aligned read without the per-page seek/refill path. When an
+	/// allocation epoch exists, read through its coherent overlay instead.
+	pub(crate) fn read_aligned_at(&mut self, pos: u64, data: &mut [u8]) -> IoResult<()> {
+		self.check_write_state()?;
+		assert!(pos.is_multiple_of(self.blksize() as u64));
+		assert!(data.len().is_multiple_of(self.blksize()));
+		if data.is_empty() {
+			return Ok(());
+		}
+		if self.staged.is_some() {
+			self.seek(SeekFrom::Start(pos))?;
+			return self.read_exact(data);
+		}
+		self.flush()?;
+		self.cached_start = None;
+		self.idx = self.block.len();
+		self.inner.seek(SeekFrom::Start(pos)).map_err(backend_err)?;
+		self.inner.read_exact(data).map_err(backend_err)
+	}
+
+	/// Read an indirect pointer using a bounded LRU of backing pages.
+	/// This is an absolute lookup; callers must not depend on the cursor
+	/// after it. Cache only the requested page, not an entire large table.
+	pub(crate) fn read_pointer_at(&mut self, pos: u64, data: &mut [u8; 8]) -> IoResult<()> {
+		self.check_write_state()?;
+		let bs = self.blksize();
+		let start = pos / bs as u64 * bs as u64;
+		let off = (pos - start) as usize;
+		if bs - off < data.len() {
+			self.seek(SeekFrom::Start(pos))?;
+			return self.read_exact(data);
+		}
+		if let Some(index) = self.pointer_cache.iter().position(|(addr, _)| *addr == start) {
+			let page = self.pointer_cache.remove(index).expect("valid cache index");
+			data.copy_from_slice(&page.1[off..off + 8]);
+			self.pointer_cache.push_back(page);
+		} else {
+			let mut page = vec![0; bs];
+			self.read_aligned_at(start, &mut page)?;
+			data.copy_from_slice(&page[off..off + 8]);
+			if self.pointer_cache.len() == 16 {
+				self.pointer_cache.pop_front();
+			}
+			self.pointer_cache.push_back((start, page));
+		}
+		Ok(())
+	}
+
 	// A complete, aligned overwrite needs no read-modify-write. Keep the
 	// write-through contract and poison the backend on an uncertain write.
 	pub(crate) fn write_aligned_at(&mut self, pos: u64, data: &[u8]) -> IoResult<()> {
@@ -347,6 +410,7 @@ impl<T: Backend> BlockReader<T> {
 			return self.write_all(data);
 		}
 		self.flush()?;
+		self.invalidate_pointer_cache(pos, data.len());
 		self.cached_start = None;
 		self.idx = self.block.len();
 		self.write_epoch = self.write_epoch.wrapping_add(1);
@@ -413,9 +477,10 @@ impl<T: Backend> Write for BlockReader<T> {
 
 		self.write_epoch = self.write_epoch.wrapping_add(1);
 		let result = (|| -> IoResult<()> {
-			self.inner
-				.seek_relative(-(self.block.len() as i64))
+			let start = self.inner
+				.seek(SeekFrom::Current(-(self.block.len() as i64)))
 				.map_err(backend_err)?;
+			self.invalidate_pointer_cache(start, self.block.len());
 			// write_all detects zero-progress/short writes and retries EINTR.
 			self.inner.write_all(&self.block).map_err(backend_err)
 		})();
@@ -494,16 +559,23 @@ impl<T: Backend> Seek for BlockReader<T> {
 			}
 			SeekFrom::Current(offset) => {
 				let real = self.inner.stream_position().map_err(backend_err)?;
-				let cur = real - self.block.len() as u64 + self.idx as u64;
-				let newidx = offset + self.idx as i64;
-				if newidx >= 0 && newidx < self.blksize() as i64 {
-					// The data is already buffered; just adjust the pointer
-					self.idx = newidx as usize;
-					Ok(real - self.block.len() as u64 + newidx as u64)
-				} else if cur as i64 + offset < 0 {
-					Err(io::Error::from_raw_os_error(libc::EINVAL))
+				let cur = real.checked_sub(self.buffered() as u64)
+					.ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+				let target = cur.checked_add_signed(offset)
+					.ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+				if self.idx < self.blksize() {
+					let start = cur - self.idx as u64;
+					if target >= start && target < real {
+						self.idx = (target - start) as usize;
+						return Ok(target);
+					}
+				}
+				// A direct transfer leaves no valid buffered page, even
+				// when seeking backwards into the preceding block.
+				if offset == 0 {
+					Ok(cur)
 				} else {
-					self.seek(SeekFrom::Start((cur as i64 + offset) as u64))
+					self.seek(SeekFrom::Start(target))
 				}
 			}
 			SeekFrom::End(_) => todo!("SeekFrom::End()"),
@@ -839,6 +911,50 @@ mod t {
 		assert_eq!(br.inner.fences.get(), 2);
 		assert!(br.write_failed);
 		assert!(br.write_aligned_at(1024, &[9; 512]).is_err());
+	}
+
+	#[test]
+	fn bulk_read_and_pointer_cache_follow_every_write_path() {
+		let mut br = BlockReader::new(Flaky {
+			data: io::Cursor::new(vec![0xa5; 4096]),
+			fail: false,
+		}, 512, true);
+		let mut pointer = [0; 8];
+		br.read_pointer_at(8, &mut pointer).unwrap();
+		assert_eq!(pointer, [0xa5; 8]);
+		br.inner.fail = true;
+		// A streaming write elsewhere does not evict this pointer page.
+		br.write_aligned_at(1024, &[0x77; 1024]).unwrap();
+		br.read_pointer_at(16, &mut pointer).unwrap();
+		assert_eq!(pointer, [0xa5; 8]);
+		br.inner.fail = false;
+		br.read_aligned_at(1024, &mut [0; 1024]).unwrap();
+		assert_eq!(br.stream_position().unwrap(), 2048);
+		br.seek_relative(-512).unwrap();
+		br.read_exact(&mut pointer).unwrap();
+		assert_eq!(pointer, [0x77; 8]);
+		br.seek(SeekFrom::Start(8)).unwrap();
+		br.write_all(&[0x33; 8]).unwrap();
+		br.read_pointer_at(8, &mut pointer).unwrap();
+		assert_eq!(pointer, [0x33; 8]);
+		br.stage_prepare().unwrap();
+		br.write_aligned_at(512, &[0x44; 1024]).unwrap();
+		br.stage_publish();
+		br.seek(SeekFrom::Start(8)).unwrap();
+		br.write_all(&[0x55; 8]).unwrap();
+		br.read_pointer_at(8, &mut pointer).unwrap();
+		assert_eq!(pointer, [0x55; 8]);
+		let mut data = [0; 1536];
+		br.read_aligned_at(0, &mut data).unwrap();
+		assert_eq!(&data[8..16], &[0x55; 8]);
+		assert_eq!(&data[512..], &[0x44; 1024]);
+		br.commit_staged().unwrap();
+		br.read_pointer_at(8, &mut pointer).unwrap();
+		assert_eq!(pointer, [0x55; 8]);
+		br.write_aligned_at(0, &[0x66; 512]).unwrap();
+		br.read_pointer_at(8, &mut pointer).unwrap();
+		assert_eq!(pointer, [0x66; 8]);
+		assert_eq!(br.read_aligned_at(4096, &mut [0; 512]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
 	}
 
 	/// A backend error keeps its kind and cause, but not its errno.

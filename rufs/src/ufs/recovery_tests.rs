@@ -381,3 +381,53 @@ fn contiguous_allocator_prefers_run_over_isolated_block() {
 		ufs.cg_check_fragments(0, &cg).unwrap();
 	}
 }
+
+#[test]
+fn coalesced_reads_preserve_holes_partial_eof_and_indirect_boundaries() {
+	for config in [Config::little(), Config::big()] {
+		let (sb, img, _) = fixture(config);
+		let fs = sb.fsize as usize;
+		let bs = sb.bsize as usize;
+		let inr = InodeNum::ROOT;
+		let direct_end = UFS_NDADDR as usize * bs;
+		let mut ufs = Ufs {
+			profile: Profile::Ufs2,
+			session: Default::default(),
+			pins: Default::default(),
+			file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock: sb,
+		};
+		ufs.set_writeback_limit(128 * 1024 * 1024).unwrap();
+		let start = direct_end - bs;
+		let first = vec![0x31; 3 * bs];
+		assert_eq!(ufs.inode_write(inr, start as u64, &first).unwrap(), first.len());
+		let append = vec![0x72; 2 * bs];
+		let end = start + first.len();
+		assert_eq!(ufs.inode_write(inr, end as u64, &append).unwrap(), append.len());
+		assert!(ufs.file.inner().has_staged_writes());
+		let mut expected = vec![0; end + append.len()];
+		expected[start..end].copy_from_slice(&first);
+		expected[end..].copy_from_slice(&append);
+		let mut out = vec![0xff; expected.len() + 13];
+		assert_eq!(ufs.inode_read(inr, 0, &mut out).unwrap(), expected.len());
+		assert_eq!(&out[..expected.len()], expected.as_slice());
+		assert_eq!(&out[expected.len()..], &[0xff; 13]);
+		ufs.commit_pending().unwrap();
+		let tail = expected.len() + bs;
+		ufs.inode_write(inr, tail as u64, b"partial").unwrap();
+		expected.resize(tail, 0);
+		expected.extend_from_slice(b"partial");
+		let off = start - 7;
+		let mut out = vec![0xff; expected.len() - off + 13];
+		assert_eq!(ufs.inode_read(inr, off as u64, &mut out).unwrap(), expected.len() - off);
+		assert_eq!(&out[..expected.len() - off], &expected[off..]);
+		assert_eq!(&out[expected.len() - off..], &[0xff; 13]);
+		// Read through cached pointers, then truncate and reuse extents.
+		ufs.inode_truncate(inr, direct_end as u64).unwrap();
+		let replacement = vec![0x91; 2 * bs];
+		ufs.inode_write(inr, direct_end as u64, &replacement).unwrap();
+		let mut out = vec![0; replacement.len()];
+		assert_eq!(ufs.inode_read(inr, direct_end as u64, &mut out).unwrap(), replacement.len());
+		assert_eq!(out, replacement);
+	}
+}

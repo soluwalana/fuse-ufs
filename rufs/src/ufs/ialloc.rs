@@ -177,7 +177,12 @@ impl<R: Backend> Ufs<R> {
 
 	pub(super) fn read_pblock_entry(&mut self, bno: u64, slot: usize) -> IoResult<u64> {
 		let offset = self.pblock_entry_offset(bno, slot)?;
-		self.file.decode_at(offset)
+		let mut bytes = [0; 8];
+		self.file.inner_mut().read_pointer_at(offset, &mut bytes)?;
+		Ok(match self.file.config() {
+			Config::Little(_) => u64::from_le_bytes(bytes),
+			Config::Big(_) => u64::from_be_bytes(bytes),
+		})
 	}
 
 	fn write_pblock_entry(&mut self, bno: u64, slot: usize, value: u64) -> IoResult<()> {
@@ -195,7 +200,7 @@ impl<R: Backend> Ufs<R> {
 
 		let little = matches!(self.file.config(), Config::Little(_));
 		let mut bytes = vec![0; bs];
-		self.file.read_at(bno * fs, &mut bytes)?;
+		self.file.read_extent_at(bno * fs, &mut bytes)?;
 		for (dst, &raw) in block.iter_mut().zip(bytes.as_chunks::<8>().0) {
 			*dst = if little {
 				u64::from_le_bytes(raw)

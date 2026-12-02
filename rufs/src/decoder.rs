@@ -144,6 +144,17 @@ impl<T: Read + Write + Seek> Decoder<T> {
 }
 
 impl<T: crate::Backend> Decoder<crate::BlockReader<T>> {
+	// Bypass the page buffer for full aligned data runs, but preserve the
+	// ordinary buffered path for partial fragments and unaligned reads.
+	pub(crate) fn read_extent_at(&mut self, pos: u64, buf: &mut [u8]) -> Result<()> {
+		let bs = self.inner.blksize();
+		if pos.is_multiple_of(bs as u64) && buf.len().is_multiple_of(bs) {
+			self.inner.read_aligned_at(pos, buf)
+		} else {
+			self.read_at(pos, buf)
+		}
+	}
+
 	// Preserve read-modify-write for unaligned metadata and fragments.
 	pub fn write_extent_at(&mut self, pos: u64, buf: &[u8]) -> Result<()> {
 		let bs = self.inner.blksize();
