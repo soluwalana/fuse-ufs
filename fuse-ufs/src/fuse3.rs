@@ -672,6 +672,27 @@ impl Filesystem for Fs {
 		}
 	}
 
+	fn link(
+		&mut self,
+		_req: &Request<'_>,
+		ino: u64,
+		newparent: u64,
+		newname: &OsStr,
+		reply: fuser::ReplyEntry,
+	) {
+		match run(|| {
+			let attr = self.ufs.link(transino(ino)?, transino(newparent)?, newname)?;
+			self.ufs.inode_pin(attr.inr, 1);
+			Ok(attr)
+		}) {
+			Ok(attr) => {
+				let gen = attr.gen;
+				reply.entry(&self.attr_ttl(), &attr.into(), gen.into());
+			}
+			Err(e) => reply.error(e),
+		}
+	}
+
 	fn rename(
 		&mut self,
 		_req: &Request<'_>,

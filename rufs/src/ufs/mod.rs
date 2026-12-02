@@ -278,7 +278,10 @@ impl<R: Backend> Ufs<R> {
 }
 
 fn check_name_is_legal(name: &[u8], allow_special: bool) -> IoResult<()> {
-	let x = name.contains(&b'/') ||
+	if name.len() > UFS_MAXNAMELEN {
+		return Err(err!(ENAMETOOLONG));
+	}
+	let x = name.is_empty() || name.contains(&b'/') ||
 		(name == b"." && !allow_special) ||
 		(name == b".." && !allow_special) ||
 		name.contains(&b'\0');

@@ -199,11 +199,13 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	/// Increment the reference count of the Inode `inr`.
-	#[cfg(test)]
 	pub(super) fn inode_bump(&mut self, inr: InodeNum) -> IoResult<()> {
 		self.assert_rw()?;
 		let mut ino = self.read_inode(inr)?;
-		ino.nlink += 1;
+		if ino.nlink == 0 {
+			return Err(err!(ENOENT));
+		}
+		ino.nlink = ino.nlink.checked_add(1).ok_or_else(|| err!(EMLINK))?;
 		self.write_inode(inr, &ino)?;
 		Ok(())
 	}

@@ -805,6 +805,41 @@ fn rename_directory_and_replace(#[case] harness: Harness) {
 	assert_eq!(contents, b"destination");
 }
 
+#[cfg(feature = "fuse3")]
+#[apply(all_images_rw)]
+fn hard_links_and_directory_counts(#[case] harness: Harness) {
+	let root = harness.d.path();
+	let original = root.join("hard-original");
+	let alias = root.join("hard-alias");
+	let mut file = mkfile(&original);
+	file.write_all(b"first").unwrap();
+	fs::hard_link(&original, &alias).unwrap();
+	assert_eq!(fs::metadata(&alias).unwrap().ino(), file.metadata().unwrap().ino());
+	assert_eq!(file.metadata().unwrap().nlink(), 2);
+	assert!(fs::hard_link(&original, &alias).is_err());
+	assert_eq!(file.metadata().unwrap().nlink(), 2);
+	fs::rename(&original, &alias).unwrap();
+	assert!(original.exists());
+	fs::remove_file(&original).unwrap();
+	assert_eq!(file.metadata().unwrap().nlink(), 1);
+	file.write_all(b"!").unwrap();
+	assert_eq!(fs::read(&alias).unwrap(), b"first!");
+	fs::remove_file(&alias).unwrap();
+	assert_eq!(file.metadata().unwrap().nlink(), 0);
+	drop(file);
+
+	let before = fs::metadata(root).unwrap().nlink();
+	let dir = root.join("hard-dir");
+	fs::create_dir(&dir).unwrap();
+	assert_eq!(fs::metadata(root).unwrap().nlink(), before + 1);
+	assert_eq!(fs::metadata(&dir).unwrap().nlink(), 2);
+	assert!(fs::hard_link(&dir, root.join("dir-alias")).is_err());
+	assert!(fs::create_dir(&dir).is_err());
+	assert_eq!(fs::metadata(root).unwrap().nlink(), before + 1);
+	fs::remove_dir(&dir).unwrap();
+	assert_eq!(fs::metadata(root).unwrap().nlink(), before);
+}
+
 #[apply(all_images_rw)]
 fn fragment_growth(#[case] harness: Harness) {
 	let d = &harness.d;

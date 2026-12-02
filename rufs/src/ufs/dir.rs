@@ -584,6 +584,40 @@ impl<R: Backend> Ufs<R> {
 		self.write_inode(inr, &ino)
 	}
 
+	// Validate a new name before allocating any inode or directory storage.
+	fn dir_require_absent(&mut self, dinr: InodeNum, name: &OsStr) -> IoResult<()> {
+		check_name_is_legal(name.as_encoded_bytes(), false)?;
+		let parent = self.read_inode(dinr)?;
+		parent.assert_dir()?;
+		if parent.nlink == 0 {
+			return Err(err!(ENOENT));
+		}
+		match self.dir_lookup(dinr, name) {
+			Ok(_) => Err(err!(EEXIST)),
+			Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+			Err(e) => Err(e),
+		}
+	}
+
+	/// Create another directory entry for an existing non-directory inode.
+	pub fn link(&mut self, inr: InodeNum, dinr: InodeNum, name: &OsStr) -> IoResult<InodeAttr> {
+		self.assert_rw()?;
+		self.dir_require_absent(dinr, name)?;
+		let ino = self.read_inode(inr)?;
+		if ino.kind() == InodeType::Directory {
+			return Err(err!(EPERM));
+		}
+		if ino.nlink == 0 {
+			return Err(err!(ENOENT));
+		}
+		if ino.nlink == u16::MAX {
+			return Err(err!(EMLINK));
+		}
+		self.dir_newlink(dinr, inr, name, ino.kind())?;
+		self.inode_bump(inr)?;
+		self.inode_attr(inr)
+	}
+
 	pub fn unlink(&mut self, dinr: InodeNum, name: &OsStr) -> IoResult<()> {
 		log::trace!("unlink({dinr}, {name:?});");
 		self.assert_rw()?;
@@ -610,6 +644,9 @@ impl<R: Backend> Ufs<R> {
 		let inr = self.dir_lookup(s_dinr, s_name)?;
 		let kind = self.read_inode(inr)?.kind();
 		let directory = kind == InodeType::Directory;
+		if self.read_inode(d_dinr)?.nlink == 0 {
+			return Err(err!(ENOENT));
+		}
 		let dest = match self.dir_lookup(d_dinr, d_name) {
 			Ok(target) => Some(target),
 			Err(e) if e.raw_os_error() == Some(libc::ENOENT) => None,
@@ -695,7 +732,7 @@ impl<R: Backend> Ufs<R> {
 		gid: u32,
 	) -> IoResult<InodeAttr> {
 		self.assert_rw()?;
-		check_name_is_legal(name.as_encoded_bytes(), false)?;
+		self.dir_require_absent(dinr, name)?;
 		let mut ino = Inode::new(kind, perm, uid, gid, self.superblock.bsize as u32);
 		let inr = self.inode_alloc(&mut ino)?;
 		self.dir_newlink(dinr, inr, name, kind)?;
@@ -710,22 +747,21 @@ impl<R: Backend> Ufs<R> {
 		uid: u32,
 		gid: u32,
 	) -> IoResult<InodeAttr> {
-		let inr = self
-			.mknod(dinr, name, InodeType::Directory, perm, uid, gid)?
-			.inr;
+		self.assert_rw()?;
+		self.dir_require_absent(dinr, name)?;
+		let parent = self.read_inode(dinr)?;
+		parent.nlink.checked_add(1).ok_or_else(|| err!(EMLINK))?;
 
-		let mut dino = self.read_inode(dinr)?;
-		dino.nlink += 1;
-		self.write_inode(dinr, &dino)?;
-
-		// update nlink
+		let mut ino = Inode::new(InodeType::Directory, perm, uid, gid, self.superblock.bsize as u32);
+		let inr = self.inode_alloc(&mut ino)?;
+		let block = newdir(dinr, inr, self.file.config())?;
+		self.inode_write(inr, 0, &block)?;
+		// Initialize "." and ".." before exposing the new directory.
 		let mut ino = self.read_inode(inr)?;
 		ino.nlink = 2;
 		self.write_inode(inr, &ino)?;
-
-		let block = newdir(dinr, inr, self.file.config())?;
-		self.inode_truncate(inr, block.len() as u64)?;
-		self.inode_write(inr, 0, &block)?;
+		self.dir_newlink(dinr, inr, name, InodeType::Directory)?;
+		self.dir_adjust_parent(dinr, 1)?;
 
 		let ino = self.read_inode(inr)?;
 		Ok(ino.as_attr(inr))
