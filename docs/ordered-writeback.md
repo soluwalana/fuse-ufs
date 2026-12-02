@@ -1,17 +1,26 @@
 # Experimental ordered append writeback (#29)
 
 This is a restricted prototype, not full FreeBSD soft updates or a
-journal. The default remains the synchronous implementation. Enable on a
-disposable image with:
+journal. Asynchronous writable CLI mounts default to a 128 MiB ordered
+append cache. Read-only and synchronous mounts default to zero. Use only
+a disposable image:
 
 ```sh
-fuse-ufs --profile ps5 --writeback-mib 32 -f -orw,noatime /dev/mapper/PS5_CLONE /mnt/ps5
+fuse-ufs --profile ps5 --writeback-mib 128 -f -orw,noatime /dev/mapper/PS5_CLONE /mnt/ps5
 ```
 
 Aligned regular-file EOF appends into an existing indirect leaf enter an
 in-memory epoch spanning multiple write requests. The overlay provides
 read-your-writes for data, inodes, indirect pointers and allocation maps.
 Pages in the prerequisite and publication sets must be disjoint.
+
+Both full-block batch paths prefer nearby contiguous runs, using the
+cluster bitmap when present and the fragment bitmap otherwise. Every
+candidate is validated against the fragment bitmap and reserved ranges.
+Each run updates CG counts and cluster summaries once. Short runs are
+accepted when space is fragmented; no physical contiguity on a CoW
+backing filesystem is assumed. Run selection is bounded to 32 blocks per
+request and a local rotor-directed bitmap search, not a global optimizer.
 
 Commit writes allocation maps, CG and superblock summaries and data in
 sorted/coalesced runs; fences them; then writes indirect pointers and
@@ -26,7 +35,8 @@ blocks plus associated metadata may overshoot; the coalescing buffer is
 bounded to approximately 1 MiB). Other mutations and fallback writes
 commit first. Sync, close/flush, synchronous writes and clean unmount
 commit outstanding work. No background timer. Mount options sync and
-dirsync are rejected with this feature enabled. Partial/unaligned
+dirsync disable the default; explicitly enabling writeback with those
+options is rejected. Use --writeback-mib 0 to select the old path. Partial/unaligned
 writes, direct blocks, creation of indirect trees, and all deallocation
 retain the existing ordered path. Those operations are not yet optimized.
 

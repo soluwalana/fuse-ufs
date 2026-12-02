@@ -79,12 +79,14 @@ fn main() -> Result<()> {
 		cli::Profile::Ufs2 => Profile::Ufs2,
 		cli::Profile::Ps5 => Profile::Ps5,
 	})?;
-	if cli.writeback_mib != 0 && cli.options.iter().any(|opt| opt == "sync" || opt == "dirsync") {
-		anyhow::bail!("ordered writeback is incompatible with synchronous mount options");
+	let synchronous = cli.options.iter().any(|opt| opt == "sync" || opt == "dirsync");
+	let writeback_mib = cli.writeback_mib.unwrap_or(if rw && !synchronous { 128 } else { 0 });
+	if writeback_mib != 0 && (!rw || synchronous) {
+		anyhow::bail!("ordered writeback requires an asynchronous writable mount");
 	}
-	ufs.set_writeback_limit(cli.writeback_mib as usize * 1024 * 1024)?;
-	if cli.writeback_mib != 0 {
-		log::warn!("experimental ordered append cache: {} MiB", cli.writeback_mib);
+	ufs.set_writeback_limit(writeback_mib as usize * 1024 * 1024)?;
+	if writeback_mib != 0 {
+		log::warn!("experimental ordered append cache: {writeback_mib} MiB");
 	}
 	let fs = Fs {
 		ufs,

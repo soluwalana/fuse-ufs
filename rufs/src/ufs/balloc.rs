@@ -54,6 +54,134 @@ fn find_free_block_windowed(
 	Ok(None)
 }
 
+// Search from the rotor in bounded windows; never join runs across
+// the end of a cylinder group. Carry a run across window boundaries.
+fn find_free_run_windowed(
+	nblocks: u64, width: u64, rotor: u64, wanted: usize, window: usize,
+	mut read: impl FnMut(u64, &mut [u8]) -> IoResult<()>,
+) -> IoResult<Option<(u64, usize)>> {
+	if !matches!(width, 1 | 2 | 4 | 8) || wanted == 0 || window == 0 {
+		return Err(err!(EINVAL));
+	}
+	if nblocks == 0 {
+		return Ok(None);
+	}
+	let start = rotor % nblocks;
+	let mut buf = vec![0; window];
+	for (mut idx, end) in [(start, nblocks), (0, start)] {
+		let mut best = None;
+		let mut run = 0usize;
+		while idx < end {
+			let byte = idx * width / 8;
+			let len = window.min(((end * width).div_ceil(8) - byte) as usize);
+			read(byte, &mut buf[..len])?;
+			let stop = end.min((byte + len as u64) * 8 / width);
+			while idx < stop {
+				let bit = idx * width;
+				let mask = (((1u16 << width) - 1) << (bit % 8)) as u8;
+				if buf[(bit / 8 - byte) as usize] & mask == mask {
+					run += 1;
+					if best.is_none_or(|(_, n)| run > n) {
+						best = Some((idx + 1 - run as u64, run));
+					}
+					if run == wanted {
+						return Ok(best);
+					}
+				} else {
+					run = 0;
+				}
+				idx += 1;
+			}
+			// Avoid scanning a whole fragmented CG to satisfy a small
+			// write request. Extend a candidate that crosses the window.
+			if best.is_some() && run == 0 {
+				return Ok(best);
+			}
+		}
+		if best.is_some() {
+			return Ok(best);
+		}
+	}
+	Ok(None)
+}
+
+// Removing a contiguous run splits one old free cluster into at most
+// two remaining clusters. Capped distances suffice for the histogram.
+fn cluster_remove_run(
+	map: &mut [u8], total: usize, cap: usize, first: usize, count: usize,
+) -> IoResult<Vec<i32>> {
+	if cap == 0 || count == 0 || first >= total || count > total - first {
+		return Err(err!(EIO));
+	}
+	let end = first + count;
+	let bit = |i: usize| map[i / 8] & (1 << (i % 8)) != 0;
+	if !(first..end).all(bit) {
+		return Err(err!(EIO));
+	}
+	let left = (0..first).rev().take(cap).take_while(|&i| bit(i)).count();
+	let right = (end..total).take(cap).take_while(|&i| bit(i)).count();
+	let mut delta = vec![0; cap + 1];
+	delta[(left + count + right).min(cap)] -= 1;
+	if left != 0 { delta[left] += 1; }
+	if right != 0 { delta[right] += 1; }
+	for i in first..end {
+		map[i / 8] &= !(1 << (i % 8));
+	}
+	Ok(delta)
+}
+
+#[cfg(test)]
+#[test]
+fn contiguous_run_search_prefers_extent_and_handles_wrap() {
+	for width in [1u64, 2, 4, 8] {
+		let mut bits = vec![0u8; 32];
+		for block in [1u64, 4, 5, 6, 7, 8, 15] {
+			let bit = block * width;
+			bits[(bit / 8) as usize] |= (((1u16 << width) - 1) << (bit % 8)) as u8;
+		}
+		let search = |rotor, wanted, window| find_free_run_windowed(16, width, rotor, wanted, window, |off, out| {
+			out.copy_from_slice(&bits[off as usize..off as usize + out.len()]);
+			Ok(())
+		}).unwrap();
+		assert_eq!(search(0, 5, 32), Some((4, 5)));
+		assert_eq!(search(4, 5, 1), Some((4, 5)));
+		assert_eq!(search(14, 5, 32), Some((15, 1)));
+		assert_eq!(search(9, 5, 32), Some((15, 1)));
+	}
+	let bits = [0b0000_1111u8];
+	assert_eq!(find_free_run_windowed(8, 1, 5, 4, 1, |_, out| {
+		out.copy_from_slice(&bits);
+		Ok(())
+	}).unwrap(), Some((0, 4)));
+}
+
+#[cfg(test)]
+#[test]
+fn bulk_cluster_removal_matches_recomputed_histogram() {
+	for raw in 0..=255u8 {
+		for cap in 1..=8 {
+			for first in 0..8 {
+				for count in 1..=8-first {
+					let mut map = [raw];
+					let before = cluster_runs(&map, 8, cap);
+					let expected_valid = (first..first+count).all(|i| raw & (1 << i) != 0);
+					let result = cluster_remove_run(&mut map, 8, cap, first, count);
+					if expected_valid {
+						let delta = result.unwrap();
+						let after = cluster_runs(&map, 8, cap);
+						for n in 1..=cap {
+							assert_eq!(i64::from(before[n]) + i64::from(delta[n]), i64::from(after[n]));
+						}
+					} else {
+						assert!(result.is_err());
+						assert_eq!(map, [raw]);
+					}
+				}
+			}
+		}
+	}
+}
+
 #[cfg(test)]
 #[test]
 fn windowed_bitmap_search_matches_reference() {
@@ -621,6 +749,120 @@ impl<R: Backend> Ufs<R> {
 		Err(err!(ENOSPC))
 	}
 
+	/// Reserve a nearby contiguous run, up to wanted blocks. Prefer a
+	/// complete run within the local search window; otherwise consume the
+	/// best partial run and let the caller continue. No pointer is published
+	/// and the caller must persist the accumulated superblock counts.
+	pub(super) fn blk_alloc_run(&mut self, wanted: usize) -> IoResult<(NonZeroU64, usize)> {
+		self.assert_rw()?;
+		let sb = &self.superblock;
+		let frag = sb.frag as u64;
+		let fpg = sb.fpg as u64;
+		let ncg = sb.ncg as u64;
+		let bsize = sb.bsize as u64;
+		if wanted == 0 || wanted > 32 || !matches!(frag, 1 | 2 | 4 | 8) {
+			return Err(err!(EINVAL));
+		}
+		let start = if sb.cgrotor >= 0 && (sb.cgrotor as u64) < ncg {
+			sb.cgrotor as u64
+		} else {
+			0
+		};
+		for i in (start..ncg).chain(0..start) {
+			let cgo = self.cg_addr(i);
+			let mut cg: CylGroup = self.file.decode_at(cgo)?;
+			let ndblk = u64::from(cg.ndblk);
+			let bitmap_len = ndblk.div_ceil(8);
+			if cg.magic != CG_MAGIC || ndblk > fpg ||
+				u64::from(cg.freeoff) + bitmap_len > bsize {
+				return Err(err!(EIO));
+			}
+			if cg.cs.nbfree <= 0 {
+				continue;
+			}
+			let nblocks = ndblk / frag;
+			let layout = self.cluster_layout(&cg)?;
+			// Cluster bits describe full blocks directly; otherwise use the
+			// authoritative fragment map with frag bits per candidate.
+			let (map, width) = match layout {
+				Some((_, _, _, map)) => (map, 1),
+				None => (u64::from(cg.freeoff), frag),
+			};
+			let rotor = u64::from(cg.rotor) / frag;
+			let Some((first, count)) = find_free_run_windowed(
+				nblocks, width, rotor, wanted, 512, |off, bytes| {
+					self.file.read_at(cgo + map + off, bytes)
+				},
+			)? else {
+				// A positive full-block count with no matching bitmap bit
+				// indicates inconsistent metadata, not ordinary ENOSPC.
+				return Err(err!(EIO));
+			};
+			let local = first * frag;
+			let global = i * fpg + local;
+			let result = NonZeroU64::new(global).ok_or_else(|| err!(EIO))?;
+			if i64::from(cg.cs.nbfree) < count as i64 ||
+				self.superblock.cstotal.nbfree < count as i64 {
+				return Err(err!(EIO));
+			}
+			// check_data_extent deliberately accepts at most one block.
+			for n in 0..count {
+				self.check_data_extent(global + n as u64 * frag, frag)?;
+			}
+			// Validate the authoritative fragment bitmap before mutation,
+			// even when the cluster map selected the run.
+			let first_byte = local / 8;
+			let last_byte = (local + count as u64 * frag).div_ceil(8);
+			let bitmap_off = cgo + u64::from(cg.freeoff) + first_byte;
+			let mut bytes = vec![0; (last_byte - first_byte) as usize];
+			self.file.read_at(bitmap_off, &mut bytes)?;
+			for n in 0..count {
+				let bit = local + n as u64 * frag - first_byte * 8;
+				let mask = (((1u16 << frag) - 1) << (bit % 8)) as u8;
+				let byte = &mut bytes[(bit / 8) as usize];
+				if *byte & mask != mask {
+					return Err(err!(EIO));
+				}
+				*byte &= !mask;
+			}
+			// One cluster-run split, one bitmap write and one CG header /
+			// summary update instead of repeating them for every block.
+			if let Some((cap, total, sum, map)) = layout {
+				let block = first as usize;
+				let begin = block.saturating_sub(cap) / 8;
+				let end = (block + count + cap).min(total).div_ceil(8);
+				let mut bits = vec![0; end - begin];
+				self.file.read_at(cgo + map + begin as u64, &mut bits)?;
+				let off = block - begin * 8;
+				let valid = (total - begin * 8).min(bits.len() * 8);
+				let delta = cluster_remove_run(&mut bits, valid, cap, off, count)?;
+				let mut changes = Vec::new();
+				for (len, change) in delta.into_iter().enumerate().skip(1) {
+					if change != 0 {
+						let addr = cgo + sum + len as u64 * 4;
+						let old: u32 = self.file.decode_at(addr)?;
+						changes.push((addr, old.checked_add_signed(change).ok_or_else(|| err!(EIO))?));
+					}
+				}
+				let lo = off / 8;
+				let hi = (off + count).div_ceil(8);
+				self.file.write_at(cgo + map + (begin + lo) as u64, &bits[lo..hi])?;
+				for (addr, value) in changes {
+					self.file.encode_at(addr, &value)?;
+				}
+			}
+			self.file.write_at(bitmap_off, &bytes)?;
+			cg.cs.nbfree -= count as i32;
+			cg.rotor = (local + (count as u64 - 1) * frag) as u32;
+			self.write_cg_accounting(i, &cg)?;
+			self.superblock.cstotal.nbfree -= count as i64;
+			self.superblock.cgrotor = i as i32;
+			log::trace!("blk_alloc_run: CG{i} fragment {global}, {count} blocks");
+			return Ok((result, count));
+		}
+		Err(err!(ENOSPC))
+	}
+
 	/// Allocate an exact fragment-rounded extent from a full free block.
 	/// Used by external attributes, whose final block may be a fragment.
 	pub(super) fn blk_alloc_extent(&mut self, size: u64) -> IoResult<NonZeroU64> {
@@ -1074,5 +1316,14 @@ fn cluster_metadata_tracks_full_block_transitions() {
 		check(&mut ufs, 3);
 		assert_eq!(ufs.file.decode_at::<u8>(map + 1).unwrap(), 7);
 		assert_eq!(ufs.file.decode_at::<u32>(sum + 12).unwrap(), 1);
+		let (start, count) = ufs.blk_alloc_run(4).unwrap();
+		assert_eq!((start.get(), count), (64, 3));
+		ufs.persist_superblock().unwrap();
+		check(&mut ufs, 0);
+		assert_eq!(ufs.superblock.cstotal.nbfree, 0);
+		for n in 0..count {
+			ufs.blk_free(start.get() + n as u64 * (bs / fs), bs).unwrap();
+		}
+		check(&mut ufs, 3);
 	}
 }

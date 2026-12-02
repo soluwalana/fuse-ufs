@@ -821,15 +821,20 @@ impl<R: Backend> Ufs<R> {
 		let little = matches!(self.file.config(), Config::Little(_));
 		let mut pointers = Vec::with_capacity(holes * 8);
 		let result = (|| -> IoResult<usize> {
-			for chunk in data[..holes * bs].chunks(bs) {
-				let block = match self.blk_alloc_full_inner(false) {
-					Ok(bno) => bno.get(),
+			let mut done = 0;
+			while done < holes {
+				let (block, run) = match self.blk_alloc_run(holes - done) {
+					Ok((block, run)) => (block.get(), run),
 					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
 					Err(e) => return Err(e),
 				};
-				self.file.write_extent_at(block * fs, chunk)?;
-				let raw = if little { block.to_le_bytes() } else { block.to_be_bytes() };
-				pointers.extend_from_slice(&raw);
+				self.file.write_extent_at(block * fs, &data[done * bs..(done + run) * bs])?;
+				for n in 0..run {
+					let ptr = block + n as u64 * (bs as u64 / fs);
+					let raw = if little { ptr.to_le_bytes() } else { ptr.to_be_bytes() };
+					pointers.extend_from_slice(&raw);
+				}
+				done += run;
 			}
 			if pointers.is_empty() {
 				return Ok(0);
@@ -901,15 +906,20 @@ impl<R: Backend> Ufs<R> {
 		let little = matches!(self.file.config(), Config::Little(_));
 		self.file.inner_mut().stage_prepare()?;
 		let mut pointers = Vec::with_capacity(count * 8);
-		for chunk in data.chunks(bs) {
-			let block = match self.blk_alloc_full_inner(false) {
-				Ok(block) => block.get(),
+		let mut done = 0;
+		while done < count {
+			let (block, run) = match self.blk_alloc_run(count - done) {
+				Ok((block, run)) => (block.get(), run),
 				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
 				Err(e) => return Err(e),
 			};
-			self.file.write_extent_at(block * fs, chunk)?;
-			let raw = if little { block.to_le_bytes() } else { block.to_be_bytes() };
-			pointers.extend_from_slice(&raw);
+			self.file.write_extent_at(block * fs, &data[done * bs..(done + run) * bs])?;
+			for n in 0..run {
+				let ptr = block + n as u64 * (bs as u64 / fs);
+				let raw = if little { ptr.to_le_bytes() } else { ptr.to_be_bytes() };
+				pointers.extend_from_slice(&raw);
+			}
+			done += run;
 		}
 		if pointers.is_empty() {
 			return Err(err!(ENOSPC));
