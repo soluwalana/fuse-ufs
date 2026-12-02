@@ -77,7 +77,7 @@ fn seeded_sparse_mutations_match_byte_model() {
 			let frag = sb.frag as i64;
 			let inr = InodeNum::ROOT;
 			let mut ufs = Ufs {
-				profile: Profile::Ufs2,
+				profile:    Profile::Ufs2,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -192,7 +192,7 @@ fn injected_write_failures_poison_session_and_preserve_dirty_marker() {
 				.decode_at(SBLOCK_UFS2 as u64)
 				.unwrap();
 			let mut ufs = Ufs {
-				profile: Profile::Ufs2,
+				profile:    Profile::Ufs2,
 				session:    Cell::new(WriteSession::Active),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(disk, fs, true), config),
@@ -229,10 +229,10 @@ fn batched_indirect_writes_preserve_data_and_enospc_prefix() {
 		let fs = sb.fsize as usize;
 		let inr = InodeNum::ROOT;
 		let mut ufs = Ufs {
-			profile: Profile::Ufs2,
-			session: Default::default(),
-			pins: Default::default(),
-			file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			profile:    Profile::Ufs2,
+			session:    Default::default(),
+			pins:       Default::default(),
+			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 			superblock: sb,
 		};
 		let offset = UFS_NDADDR as u64 * bs as u64;
@@ -262,12 +262,17 @@ fn ordered_append_spans_requests_and_is_visible_before_commit() {
 		let inr = InodeNum::ROOT;
 		let bytes = Rc::new(RefCell::new(img));
 		let writes = Rc::new(Cell::new(0));
-		let disk = FaultDisk { bytes: bytes.clone(), pos: 0, writes: writes.clone(), limit: usize::MAX };
+		let disk = FaultDisk {
+			bytes:  bytes.clone(),
+			pos:    0,
+			writes: writes.clone(),
+			limit:  usize::MAX,
+		};
 		let mut ufs = Ufs {
-			profile: Profile::Ufs2,
-			session: Default::default(),
-			pins: Default::default(),
-			file: Decoder::new(BlockReader::new(disk, fs, true), config),
+			profile:    Profile::Ufs2,
+			session:    Default::default(),
+			pins:       Default::default(),
+			file:       Decoder::new(BlockReader::new(disk, fs, true), config),
 			superblock: sb,
 		};
 		ufs.set_writeback_limit(32 * 1024 * 1024).unwrap();
@@ -299,7 +304,8 @@ fn ordered_append_spans_requests_and_is_visible_before_commit() {
 			assert!(chunk.iter().all(|&v| v == (idx + 1) as u8));
 		}
 		// A conflicting truncate commits any pending allocations first.
-		ufs.inode_write(inr, offset + 5 * bs as u64, &vec![6; bs]).unwrap();
+		ufs.inode_write(inr, offset + 5 * bs as u64, &vec![6; bs])
+			.unwrap();
 		assert!(ufs.file.inner().has_staged_writes());
 		ufs.inode_truncate(inr, 0).unwrap();
 		assert!(!ufs.file.inner().has_staged_writes());
@@ -321,11 +327,14 @@ fn ordered_append_threshold_and_explicit_sync() {
 		ufs.set_writeback_limit(2 * bs).unwrap();
 		ufs.begin_write_session().unwrap();
 		ufs.inode_write(inr, offset, &vec![1; bs]).unwrap();
-		ufs.inode_write(inr, offset + bs as u64, &vec![2; bs]).unwrap();
+		ufs.inode_write(inr, offset + bs as u64, &vec![2; bs])
+			.unwrap();
 		assert!(ufs.file.inner().has_staged_writes());
-		ufs.inode_write(inr, offset + 2 * bs as u64, &vec![3; bs]).unwrap();
+		ufs.inode_write(inr, offset + 2 * bs as u64, &vec![3; bs])
+			.unwrap();
 		assert!(!ufs.file.inner().has_staged_writes());
-		ufs.inode_write(inr, offset + 3 * bs as u64, &vec![4; bs]).unwrap();
+		ufs.inode_write(inr, offset + 3 * bs as u64, &vec![4; bs])
+			.unwrap();
 		assert!(ufs.file.inner().has_staged_writes());
 		ufs.sync_data().unwrap();
 		assert!(!ufs.file.inner().has_staged_writes());
@@ -355,12 +364,13 @@ fn contiguous_allocator_prefers_run_over_isolated_block() {
 		sb.cstotal.nbfree = 4;
 		d.encode_at(cgo, &cg).unwrap();
 		d.write_at(cgo + 1032, &[0; 24]).unwrap();
-		d.write_at(cgo + 1032, &[0xff, 0, 0xff, 0xff, 0xff]).unwrap();
+		d.write_at(cgo + 1032, &[0xff, 0, 0xff, 0xff, 0xff])
+			.unwrap();
 		let mut ufs = Ufs {
-			profile: Profile::Ufs2,
-			session: Default::default(),
-			pins: Default::default(),
-			file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			profile:    Profile::Ufs2,
+			session:    Default::default(),
+			pins:       Default::default(),
+			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 			superblock: sb,
 		};
 		let (start, count) = ufs.blk_alloc_run(3).unwrap();
@@ -371,7 +381,10 @@ fn contiguous_allocator_prefers_run_over_isolated_block() {
 		let (last, count) = ufs.blk_alloc_run(3).unwrap();
 		assert_eq!((last.get(), count), (64, 1));
 		assert_eq!(ufs.superblock.cstotal.nbfree, 0);
-		assert_eq!(ufs.blk_alloc_run(1).unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+		assert_eq!(
+			ufs.blk_alloc_run(1).unwrap_err().raw_os_error(),
+			Some(libc::ENOSPC)
+		);
 		for n in 0..3 {
 			ufs.blk_free(start.get() + n * frag, bs).unwrap();
 		}
@@ -389,21 +402,27 @@ fn coalesced_reads_preserve_holes_partial_eof_and_indirect_boundaries() {
 		let fs = sb.fsize as usize;
 		let bs = sb.bsize as usize;
 		let inr = InodeNum::ROOT;
-		let direct_end = UFS_NDADDR as usize * bs;
+		let direct_end = UFS_NDADDR * bs;
 		let mut ufs = Ufs {
-			profile: Profile::Ufs2,
-			session: Default::default(),
-			pins: Default::default(),
-			file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			profile:    Profile::Ufs2,
+			session:    Default::default(),
+			pins:       Default::default(),
+			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 			superblock: sb,
 		};
 		ufs.set_writeback_limit(128 * 1024 * 1024).unwrap();
 		let start = direct_end - bs;
 		let first = vec![0x31; 3 * bs];
-		assert_eq!(ufs.inode_write(inr, start as u64, &first).unwrap(), first.len());
+		assert_eq!(
+			ufs.inode_write(inr, start as u64, &first).unwrap(),
+			first.len()
+		);
 		let append = vec![0x72; 2 * bs];
 		let end = start + first.len();
-		assert_eq!(ufs.inode_write(inr, end as u64, &append).unwrap(), append.len());
+		assert_eq!(
+			ufs.inode_write(inr, end as u64, &append).unwrap(),
+			append.len()
+		);
 		assert!(ufs.file.inner().has_staged_writes());
 		let mut expected = vec![0; end + append.len()];
 		expected[start..end].copy_from_slice(&first);
@@ -419,15 +438,22 @@ fn coalesced_reads_preserve_holes_partial_eof_and_indirect_boundaries() {
 		expected.extend_from_slice(b"partial");
 		let off = start - 7;
 		let mut out = vec![0xff; expected.len() - off + 13];
-		assert_eq!(ufs.inode_read(inr, off as u64, &mut out).unwrap(), expected.len() - off);
+		assert_eq!(
+			ufs.inode_read(inr, off as u64, &mut out).unwrap(),
+			expected.len() - off
+		);
 		assert_eq!(&out[..expected.len() - off], &expected[off..]);
 		assert_eq!(&out[expected.len() - off..], &[0xff; 13]);
 		// Read through cached pointers, then truncate and reuse extents.
 		ufs.inode_truncate(inr, direct_end as u64).unwrap();
 		let replacement = vec![0x91; 2 * bs];
-		ufs.inode_write(inr, direct_end as u64, &replacement).unwrap();
+		ufs.inode_write(inr, direct_end as u64, &replacement)
+			.unwrap();
 		let mut out = vec![0; replacement.len()];
-		assert_eq!(ufs.inode_read(inr, direct_end as u64, &mut out).unwrap(), replacement.len());
+		assert_eq!(
+			ufs.inode_read(inr, direct_end as u64, &mut out).unwrap(),
+			replacement.len()
+		);
 		assert_eq!(out, replacement);
 	}
 }

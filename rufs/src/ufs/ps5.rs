@@ -35,11 +35,11 @@ fn region_maps(bitmap: &[u8]) -> (u32, u32) {
 }
 
 fn table_records(bytes: &[u8], ncg: u32, marker: u64) -> IoResult<&[u8]> {
-	let len = (ncg as usize).checked_mul(RECORD_SIZE).ok_or_else(|| err!(EIO))?;
+	let len = (ncg as usize)
+		.checked_mul(RECORD_SIZE)
+		.ok_or_else(|| err!(EIO))?;
 	let end = HEADER_SIZE.checked_add(len).ok_or_else(|| err!(EIO))?;
-	if bytes.len() < end || word(bytes, 4) as usize != len ||
-		u64::from(word(bytes, 8)) != marker
-	{
+	if bytes.len() < end || word(bytes, 4) as usize != len || u64::from(word(bytes, 8)) != marker {
 		return Err(err!(EIO));
 	}
 	Ok(&bytes[HEADER_SIZE..end])
@@ -52,7 +52,9 @@ impl<R: Backend> Ufs<R> {
 	pub(super) fn ps5_extension_marker(&mut self) -> IoResult<Option<u64>> {
 		let sb = &self.superblock;
 		if !matches!(self.file.config(), Config::Little(_)) ||
-			sb.bsize != 65536 || sb.fsize != 8192 || sb.frag != 8 ||
+			sb.bsize != 65536 ||
+			sb.fsize != 8192 ||
+			sb.frag != 8 ||
 			sb.fpg != (REGION_COUNT * REGION_BLOCKS * 8) as i32
 		{
 			return Ok(None);
@@ -63,7 +65,10 @@ impl<R: Backend> Ufs<R> {
 		// The upper half contains additional Sony metadata (0x00140000
 		// in the S0 capture), not part of the inode-number marker.
 		let third: u32 = self.file.decode_at(off + 0x2a0)?;
-		Ok((marker != 0 && marker <= u64::from(u32::MAX) && second == 2 && third == 3).then_some(marker))
+		Ok(
+			(marker != 0 && marker <= u64::from(u32::MAX) && second == 2 && third == 3)
+				.then_some(marker),
+		)
 	}
 
 	/// Inspect the observed Sony allocation table without changing disk data.
@@ -79,8 +84,10 @@ impl<R: Backend> Ufs<R> {
 		let InodeData::Blocks(blocks) = &ino.data else {
 			return Err(err!(EIO));
 		};
-		if ino.kind() != InodeType::RegularFile || ino.mode & 0o777 != 0 ||
-			ino.nlink != 1 || ino.size != 65536 ||
+		if ino.kind() != InodeType::RegularFile ||
+			ino.mode & 0o777 != 0 ||
+			ino.nlink != 1 ||
+			ino.size != 65536 ||
 			blocks.direct[0] <= 0 ||
 			blocks.direct[1..].iter().any(|&n| n != 0) ||
 			blocks.indirect.iter().any(|&n| n != 0)
@@ -109,27 +116,29 @@ impl<R: Backend> Ufs<R> {
 			let cgo = self.cg_addr(idx as u64);
 			let cg: CylGroup = self.file.decode_at(cgo)?;
 			let ndblk = u64::from(cg.ndblk);
-			if cg.magic != CG_MAGIC || cg.cgx as usize != idx ||
-				ndblk > fpg || ndblk > (self.superblock.size as u64).saturating_sub(idx as u64 * fpg) ||
+			if cg.magic != CG_MAGIC ||
+				cg.cgx as usize != idx ||
+				ndblk > fpg ||
+				ndblk > (self.superblock.size as u64).saturating_sub(idx as u64 * fpg) ||
 				u64::from(cg.freeoff) + ndblk.div_ceil(8) > self.superblock.bsize as u64
 			{
 				return Err(err!(EIO));
 			}
 			let mut bitmap = vec![0; (ndblk / 8) as usize];
-			self.file.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
+			self.file
+				.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
 			if idx == 0 {
 				let mut inode_byte = [0];
 				if cg.iusedoff >= cg.freeoff {
 					return Err(err!(EIO));
 				}
-				self.file.read_at(cgo + u64::from(cg.iusedoff), &mut inode_byte)?;
+				self.file
+					.read_at(cgo + u64::from(cg.iusedoff), &mut inode_byte)?;
 				if inode_byte[0] & (1 << TABLE_INODE) == 0 {
 					return Err(err!(EIO));
 				}
 			}
-			if idx as u64 == table_group &&
-				bitmap.get(local_table as usize).copied() != Some(0)
-			{
+			if idx as u64 == table_group && bitmap.get(local_table as usize).copied() != Some(0) {
 				log::error!("PS5 allocation table block is not fully allocated");
 				return Err(err!(EIO));
 			}
@@ -138,8 +147,10 @@ impl<R: Backend> Ufs<R> {
 			let disk_partial = word(record, 0x30);
 			free_matches += usize::from(free == disk_free & REGION_MASK);
 			partial_matches += usize::from(partial == disk_partial & REGION_MASK);
-			unknown_upper += usize::from(disk_free & !REGION_MASK != 0x8000_0000 ||
-				disk_partial & !REGION_MASK != 0x8000_0000);
+			unknown_upper += usize::from(
+				disk_free & !REGION_MASK != 0x8000_0000 ||
+					disk_partial & !REGION_MASK != 0x8000_0000,
+			);
 			if free != disk_free & REGION_MASK || partial != disk_partial & REGION_MASK {
 				log::warn!("PS5 CG{idx}: region maps differ: stored {disk_free:#010x}/{disk_partial:#010x}, reconstructed {free:#010x}/{partial:#010x}");
 			}

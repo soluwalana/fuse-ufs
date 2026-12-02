@@ -780,7 +780,11 @@ impl<R: Backend> Ufs<R> {
 	// accounting once, then fence before making any new pointer visible.
 	// Never cross a leaf boundary or overwrite an existing pointer.
 	pub(super) fn inode_alloc_batch(
-		&mut self, inr: InodeNum, ino: &mut Inode, blkidx: u64, data: &[u8],
+		&mut self,
+		inr: InodeNum,
+		ino: &mut Inode,
+		blkidx: u64,
+		data: &[u8],
 	) -> IoResult<usize> {
 		let bs = self.superblock.bsize as usize;
 		let fs = self.superblock.fsize as u64;
@@ -797,14 +801,20 @@ impl<R: Backend> Ufs<R> {
 			InodeBlock::Indirect1(slot) => (blocks.indirect[0] as u64, slot),
 			InodeBlock::Indirect2(high, slot) => {
 				let root = blocks.indirect[1] as u64;
-				if root == 0 { return Ok(0); }
+				if root == 0 {
+					return Ok(0);
+				}
 				(self.read_pblock_entry(root, high)?, slot)
 			}
 			InodeBlock::Indirect3(high, mid, slot) => {
 				let root = blocks.indirect[2] as u64;
-				if root == 0 { return Ok(0); }
+				if root == 0 {
+					return Ok(0);
+				}
 				let middle = self.read_pblock_entry(root, high)?;
-				if middle == 0 { return Ok(0); }
+				if middle == 0 {
+					return Ok(0);
+				}
 				(self.read_pblock_entry(middle, mid)?, slot)
 			}
 		};
@@ -818,11 +828,18 @@ impl<R: Backend> Ufs<R> {
 		let offset = self.pblock_entry_offset(leaf, slot)?;
 		let mut old = vec![0; count * 8];
 		self.file.read_at(offset, &mut old)?;
-		let holes = old.as_chunks::<8>().0.iter().take_while(|entry| **entry == [0; 8]).count();
+		let holes = old
+			.as_chunks::<8>()
+			.0
+			.iter()
+			.take_while(|entry| **entry == [0; 8])
+			.count();
 		if holes < 2 {
 			return Ok(0);
 		}
-		ino.blocks.checked_add(holes as u64 * bs as u64 / STAT_BLKSIZE).ok_or_else(|| err!(EIO))?;
+		ino.blocks
+			.checked_add(holes as u64 * bs as u64 / STAT_BLKSIZE)
+			.ok_or_else(|| err!(EIO))?;
 		let little = matches!(self.file.config(), Config::Little(_));
 		let mut pointers = Vec::with_capacity(holes * 8);
 		let result = (|| -> IoResult<usize> {
@@ -833,10 +850,15 @@ impl<R: Backend> Ufs<R> {
 					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
 					Err(e) => return Err(e),
 				};
-				self.file.write_extent_at(block * fs, &data[done * bs..(done + run) * bs])?;
+				self.file
+					.write_extent_at(block * fs, &data[done * bs..(done + run) * bs])?;
 				for n in 0..run {
 					let ptr = block + n as u64 * (bs as u64 / fs);
-					let raw = if little { ptr.to_le_bytes() } else { ptr.to_be_bytes() };
+					let raw = if little {
+						ptr.to_le_bytes()
+					} else {
+						ptr.to_be_bytes()
+					};
 					pointers.extend_from_slice(&raw);
 				}
 				done += run;
@@ -864,37 +886,53 @@ impl<R: Backend> Ufs<R> {
 	// pointer-tree creation is allowed in this path. Reads observe all
 	// staged pages, but the backing disk sees none until commit.
 	pub(super) fn try_ordered_append(
-		&mut self, inr: InodeNum, offset: u64, data: &[u8],
+		&mut self,
+		inr: InodeNum,
+		offset: u64,
+		data: &[u8],
 	) -> IoResult<Option<usize>> {
 		self.assert_rw()?;
 		let bs = self.superblock.bsize as usize;
 		let fs = self.superblock.fsize as u64;
 		let n = self.superblock.nindir as usize;
 		let count = data.len() / bs;
-		if count == 0 || count > 32 || !data.len().is_multiple_of(bs) ||
-			!offset.is_multiple_of(bs as u64) {
+		if count == 0 ||
+			count > 32 ||
+			!data.len().is_multiple_of(bs) ||
+			!offset.is_multiple_of(bs as u64)
+		{
 			return Ok(None);
 		}
 		let mut ino = self.read_inode(inr)?;
 		if ino.kind() != InodeType::RegularFile || offset != ino.size {
 			return Ok(None);
 		}
-		let end = offset.checked_add(data.len() as u64).ok_or_else(|| err!(EFBIG))?;
+		let end = offset
+			.checked_add(data.len() as u64)
+			.ok_or_else(|| err!(EFBIG))?;
 		self.inode_check_size(end)?;
-		let InodeData::Blocks(blocks) = &ino.data else { return Ok(None); };
+		let InodeData::Blocks(blocks) = &ino.data else {
+			return Ok(None);
+		};
 		let (leaf, slot) = match self.decode_blkidx(offset / bs as u64)? {
 			InodeBlock::Direct(_) => return Ok(None),
 			InodeBlock::Indirect1(slot) => (blocks.indirect[0] as u64, slot),
 			InodeBlock::Indirect2(high, slot) => {
 				let root = blocks.indirect[1] as u64;
-				if root == 0 { return Ok(None); }
+				if root == 0 {
+					return Ok(None);
+				}
 				(self.read_pblock_entry(root, high)?, slot)
 			}
 			InodeBlock::Indirect3(high, mid, slot) => {
 				let root = blocks.indirect[2] as u64;
-				if root == 0 { return Ok(None); }
+				if root == 0 {
+					return Ok(None);
+				}
 				let middle = self.read_pblock_entry(root, high)?;
-				if middle == 0 { return Ok(None); }
+				if middle == 0 {
+					return Ok(None);
+				}
 				(self.read_pblock_entry(middle, mid)?, slot)
 			}
 		};
@@ -907,7 +945,9 @@ impl<R: Backend> Ufs<R> {
 		if old.iter().any(|&byte| byte != 0) {
 			return Ok(None);
 		}
-		ino.blocks.checked_add(data.len() as u64 / STAT_BLKSIZE).ok_or_else(|| err!(EIO))?;
+		ino.blocks
+			.checked_add(data.len() as u64 / STAT_BLKSIZE)
+			.ok_or_else(|| err!(EIO))?;
 		let little = matches!(self.file.config(), Config::Little(_));
 		self.file.inner_mut().stage_prepare()?;
 		let mut pointers = Vec::with_capacity(count * 8);
@@ -918,10 +958,15 @@ impl<R: Backend> Ufs<R> {
 				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
 				Err(e) => return Err(e),
 			};
-			self.file.write_extent_at(block * fs, &data[done * bs..(done + run) * bs])?;
+			self.file
+				.write_extent_at(block * fs, &data[done * bs..(done + run) * bs])?;
 			for n in 0..run {
 				let ptr = block + n as u64 * (bs as u64 / fs);
-				let raw = if little { ptr.to_le_bytes() } else { ptr.to_be_bytes() };
+				let raw = if little {
+					ptr.to_le_bytes()
+				} else {
+					ptr.to_be_bytes()
+				};
 				pointers.extend_from_slice(&raw);
 			}
 			done += run;
@@ -973,7 +1018,7 @@ fn pointer_block_bulk_io_preserves_layout() {
 		let bno = 64u64;
 		let start = bno as usize * fs;
 		let mut ufs = Ufs {
-			profile: Profile::Ufs2,
+			profile:    Profile::Ufs2,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(
@@ -1037,7 +1082,7 @@ fn indirect_allocation_accounting_persists() {
 			.unwrap();
 	}
 	let mut ufs = Ufs {
-		profile: Profile::Ufs2,
+		profile:    Profile::Ufs2,
 		session:    Default::default(),
 		pins:       Default::default(),
 		file:       Decoder::new(
@@ -1119,7 +1164,7 @@ fn fragment_growth_relocation_and_reclamation() {
 	// Stale on-disk contents must never become visible when files grow.
 	img[(64 * fs) as usize..(96 * fs) as usize].fill(0xa5);
 	let mut ufs = Ufs {
-		profile: Profile::Ufs2,
+		profile:    Profile::Ufs2,
 		session:    Default::default(),
 		pins:       Default::default(),
 		file:       Decoder::new(
@@ -1236,7 +1281,7 @@ fn unlink_reclaims_data_and_external_attributes() {
 			d.encode_at(bitmap_off + bno / 8, &0xffu8).unwrap();
 		}
 		let mut ufs = Ufs {
-			profile: Profile::Ufs2,
+			profile:    Profile::Ufs2,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(
@@ -1326,7 +1371,7 @@ fn truncate_sparse_indirect_boundaries() {
 				.unwrap();
 		}
 		let mut ufs = Ufs {
-			profile: Profile::Ufs2,
+			profile:    Profile::Ufs2,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -1432,7 +1477,7 @@ fn sparse_growth_and_hole_writes_preserve_zeroes() {
 		// Fill free data with nonzero bytes to catch accidental disclosure.
 		img[64 * fs..].fill(0xa5);
 		let mut ufs = Ufs {
-			profile: Profile::Ufs2,
+			profile:    Profile::Ufs2,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -1558,7 +1603,7 @@ mod lazy_inode_tests {
 		d.write_at(bitmap, &[0xff; 16]).unwrap();
 		(
 			Ufs {
-				profile: Profile::Ufs2,
+				profile:    Profile::Ufs2,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(
@@ -1784,7 +1829,7 @@ fn cylinder_group_summary_follows_allocator() {
 		d.write_at(summary, &vec![0xa5; fs as usize]).unwrap();
 		d.encode_at(summary, &cg.cs).unwrap();
 		let mut ufs = Ufs {
-			profile: Profile::Ufs2,
+			profile:    Profile::Ufs2,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(
@@ -1897,7 +1942,7 @@ fn detached_indirect_allocation_rolls_back_on_enospc() {
 			d.encode_at(cgo, &cg).unwrap();
 			d.write_at(bitmap_off, &original).unwrap();
 			let mut ufs = Ufs {
-				profile: Profile::Ufs2,
+				profile:    Profile::Ufs2,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -1986,7 +2031,7 @@ fn enospc_preserves_eof_and_reports_completed_prefix() {
 		d.encode_at(cgo, &cg).unwrap();
 		d.encode_at(cgo + 1032, &0xffu8).unwrap();
 		let mut ufs = Ufs {
-			profile: Profile::Ufs2,
+			profile:    Profile::Ufs2,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -2033,12 +2078,13 @@ fn indirect_entry_update_preserves_table_neighbors() {
 		let mut img = image(&sb);
 		let bno = 64;
 		let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
-		d.write_at(bno * fs as u64, &vec![0xa5; sb.bsize as usize]).unwrap();
+		d.write_at(bno * fs as u64, &vec![0xa5; sb.bsize as usize])
+			.unwrap();
 		let mut ufs = Ufs {
-			profile: Profile::Ufs2,
-			session: Default::default(),
-			pins: Default::default(),
-			file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			profile:    Profile::Ufs2,
+			session:    Default::default(),
+			pins:       Default::default(),
+			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 			superblock: sb,
 		};
 		let before = ufs.file.inner().write_epoch();
@@ -2046,8 +2092,14 @@ fn indirect_entry_update_preserves_table_neighbors() {
 		ufs.write_pblock_entry(bno, slot, 80).unwrap();
 		assert_eq!(ufs.file.inner().write_epoch() - before, 1);
 		assert_eq!(ufs.read_pblock_entry(bno, slot).unwrap(), 80);
-		assert_eq!(ufs.read_pblock_entry(bno, slot - 1).unwrap(), 0xa5a5_a5a5_a5a5_a5a5);
-		assert_eq!(ufs.read_pblock_entry(bno, slot + 1).unwrap(), 0xa5a5_a5a5_a5a5_a5a5);
+		assert_eq!(
+			ufs.read_pblock_entry(bno, slot - 1).unwrap(),
+			0xa5a5_a5a5_a5a5_a5a5
+		);
+		assert_eq!(
+			ufs.read_pblock_entry(bno, slot + 1).unwrap(),
+			0xa5a5_a5a5_a5a5_a5a5
+		);
 		assert!(ufs.read_pblock_entry(bno, n).is_err());
 		assert!(ufs.write_pblock_entry(0, slot, 80).is_err());
 	}

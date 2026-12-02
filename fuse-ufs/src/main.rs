@@ -75,12 +75,21 @@ fn main() -> Result<()> {
 	}
 	#[cfg(feature = "fuse3")]
 	let clean_shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let mut ufs = Ufs::open_with_profile(&cli.device, rw, match cli.profile {
-		cli::Profile::Ufs2 => Profile::Ufs2,
-		cli::Profile::Ps5 => Profile::Ps5,
-	})?;
-	let synchronous = cli.options.iter().any(|opt| opt == "sync" || opt == "dirsync");
-	let writeback_mib = cli.writeback_mib.unwrap_or(if rw && !synchronous { 128 } else { 0 });
+	let mut ufs = Ufs::open_with_profile(
+		&cli.device,
+		rw,
+		match cli.profile {
+			cli::Profile::Ufs2 => Profile::Ufs2,
+			cli::Profile::Ps5 => Profile::Ps5,
+		},
+	)?;
+	let synchronous = cli
+		.options
+		.iter()
+		.any(|opt| opt == "sync" || opt == "dirsync");
+	let writeback_mib = cli
+		.writeback_mib
+		.unwrap_or(if rw && !synchronous { 128 } else { 0 });
 	if writeback_mib != 0 && (!rw || synchronous) {
 		anyhow::bail!("ordered writeback requires an asynchronous writable mount");
 	}

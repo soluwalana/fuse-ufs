@@ -36,7 +36,8 @@ impl<R: Backend> Ufs<R> {
 		while offset < end {
 			let block = self.inode_find_block(inr, &ino, offset)?;
 			let num = (block.size - block.off).min(end - offset);
-			let physical = self.inode_resolve_block(inr, &ino, block.blkidx)?
+			let physical = self
+				.inode_resolve_block(inr, &ino, block.blkidx)?
 				.map(|bno| bno.get() * fs + block.off);
 			if let Some((start, out)) = run {
 				if physical != start.checked_add((boff - out) as u64) {
@@ -373,7 +374,8 @@ impl<R: Backend> Ufs<R> {
 		let size = self.inode_get_block_size(ino, blkidx)?;
 		match self.inode_resolve_block(inr, ino, blkidx)? {
 			Some(blkno) => {
-				self.file.read_extent_at(blkno.get() * fs, &mut buf[0..size])?;
+				self.file
+					.read_extent_at(blkno.get() * fs, &mut buf[0..size])?;
 			}
 			None => buf.fill(0u8),
 		}

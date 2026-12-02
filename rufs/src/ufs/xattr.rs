@@ -677,7 +677,7 @@ mod t {
 				d.encode_at(sb.ino_to_fso(inr), &ino).unwrap();
 			}
 			let mut ufs = Ufs {
-				profile: Profile::Ufs2,
+				profile:    Profile::Ufs2,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -791,7 +791,7 @@ mod t {
 				.unwrap();
 		}
 		let mut ufs = Ufs {
-			profile: Profile::Ufs2,
+			profile:    Profile::Ufs2,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(

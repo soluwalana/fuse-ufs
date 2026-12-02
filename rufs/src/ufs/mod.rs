@@ -109,7 +109,7 @@ pub enum Profile {
 
 /// Berkley Unix (Fast) Filesystem v2
 pub struct Ufs<R: Backend> {
-	profile: Profile,
+	profile:    Profile,
 	session:    std::cell::Cell<WriteSession>,
 	pins:       std::collections::BTreeMap<InodeNum, u64>,
 	file:       Decoder<BlockReader<R>>,
@@ -217,7 +217,9 @@ impl Ufs<File> {
 		// Audit standard UFS2 accounting before publishing a clean marker.
 		self.check()?;
 		if self.profile == Profile::Ps5 {
-			log::warn!("standard UFS2 accounting audited; Sony allocation extension remains unmaintained");
+			log::warn!(
+				"standard UFS2 accounting audited; Sony allocation extension remains unmaintained"
+			);
 		}
 		self.update_sb(|sb| sb.clean = 1)?;
 		self.sync_all()
@@ -239,11 +241,14 @@ impl Ufs<File> {
 		}
 		// Do not pretend that our write order implements soft dependencies,
 		// journal replay, or snapshot copy-on-write.
-		let unsupported = FS_SUJ | FS_GJOURNAL |
-			if self.profile == Profile::Ps5 { 0 } else { FS_DOSOFTDEP };
-		if sb.flags & unsupported != 0 ||
-			sb.snapinum.iter().any(|&n| n != 0)
-		{
+		let unsupported = FS_SUJ |
+			FS_GJOURNAL |
+			if self.profile == Profile::Ps5 {
+				0
+			} else {
+				FS_DOSOFTDEP
+			};
+		if sb.flags & unsupported != 0 || sb.snapinum.iter().any(|&n| n != 0) {
 			log::error!(
 				"soft updates, journals and snapshots require native write support: flags={:#x}, snapshots={:?}",
 				sb.flags, sb.snapinum
@@ -335,8 +340,10 @@ impl<R: Backend> Ufs<R> {
 	/// Enable the experimental ordered append cache. Zero selects the
 	/// existing synchronous path; the ceiling is a soft page-byte limit.
 	pub fn set_writeback_limit(&mut self, bytes: usize) -> IoResult<()> {
-		if self.session.get() != WriteSession::Idle || bytes > 128 * 1024 * 1024 ||
-			(bytes != 0 && !self.write_enabled()) {
+		if self.session.get() != WriteSession::Idle ||
+			bytes > 128 * 1024 * 1024 ||
+			(bytes != 0 && !self.write_enabled())
+		{
 			return Err(err!(EINVAL));
 		}
 		self.file.inner_mut().set_writeback_limit(bytes);
@@ -887,7 +894,7 @@ mod t {
 			d.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0xa5; 8])
 				.unwrap();
 			let mut ufs = Ufs {
-				profile: Profile::Ufs2,
+				profile:    Profile::Ufs2,
 				session:    Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 				superblock: sb,
@@ -931,7 +938,7 @@ mod t {
 			d.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0x55; 4])
 				.unwrap();
 			let mut ufs = Ufs {
-				profile: Profile::Ufs2,
+				profile:    Profile::Ufs2,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -1005,7 +1012,7 @@ mod t {
 			file.write_all(&img).unwrap();
 			file.rewind().unwrap();
 			let mut ufs = Ufs {
-				profile: Profile::Ufs2,
+				profile:    Profile::Ufs2,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(file, fs, true), config),
@@ -1063,7 +1070,7 @@ mod t {
 			d.encode_at(cgo + 512, &7u8).unwrap();
 			d.encode_at(summary, &cg.cs).unwrap();
 			let mut ufs = Ufs {
-				profile: Profile::Ufs2,
+				profile:    Profile::Ufs2,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(

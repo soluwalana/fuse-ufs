@@ -180,18 +180,28 @@ mod t {
 
 	#[test]
 	fn encode_at_coalesces_fields_and_preserves_neighbors() {
-		use crate::BlockReader;
 		use std::io::Cursor;
+
+		use crate::BlockReader;
 		for config in [Config::little(), Config::big()] {
 			let mut image = vec![0xa5; 1024];
-			let mut d = Decoder::new(BlockReader::new(Cursor::new(&mut image[..]), 512, true), config);
+			let mut d = Decoder::new(
+				BlockReader::new(Cursor::new(&mut image[..]), 512, true),
+				config,
+			);
 			let record = (1u32, 2u64, 3u16, [4u32; 8]);
 			d.encode_at(20, &record).unwrap();
 			assert_eq!(d.inner().write_epoch(), 1);
-			assert_eq!(d.decode_at::<(u32, u64, u16, [u32; 8])>(20).unwrap(), record);
+			assert_eq!(
+				d.decode_at::<(u32, u64, u16, [u32; 8])>(20).unwrap(),
+				record
+			);
 			d.encode_at(500, &record).unwrap();
 			assert_eq!(d.inner().write_epoch(), 3);
-			assert_eq!(d.decode_at::<(u32, u64, u16, [u32; 8])>(500).unwrap(), record);
+			assert_eq!(
+				d.decode_at::<(u32, u64, u16, [u32; 8])>(500).unwrap(),
+				record
+			);
 			d.seek(100).unwrap();
 			d.fill(0, 12).unwrap();
 			assert_eq!(d.inner().write_epoch(), 4);

@@ -19,33 +19,33 @@ fn backend_err(e: io::Error) -> io::Error {
 // a publication page must never be sent to the backend in phase one.
 #[derive(Default)]
 struct WriteEpoch {
-	pos: u64,
+	pos:        u64,
 	publishing: bool,
-	prepare: BTreeMap<u64, Vec<u8>>,
-	publish: BTreeMap<u64, Vec<u8>>,
+	prepare:    BTreeMap<u64, Vec<u8>>,
+	publish:    BTreeMap<u64, Vec<u8>>,
 }
 
 /// Block-level Abstraction Layer.
 ///
 /// `BlockReader` maps random access reads and writes onto block operations.
 pub struct BlockReader<T: Backend> {
-	inner:        T,
-	block:        Vec<u8>,
-	idx:          usize,
+	inner:           T,
+	block:           Vec<u8>,
+	idx:             usize,
 	// Absolute start of a successfully filled, explicitly sought block.
-	cached_start: Option<u64>,
+	cached_start:    Option<u64>,
 	// Small LRU of indirect-pointer pages, separate from streaming data.
-	pointer_cache: VecDeque<(u64, Vec<u8>)>,
-	dirty:        bool,
-	rw:           bool,
+	pointer_cache:   VecDeque<(u64, Vec<u8>)>,
+	dirty:           bool,
+	rw:              bool,
 	// After a failed backend write its cursor and on-disk contents are uncertain.
-	write_failed: bool,
-	write_epoch:  u64,
-	staged: Option<WriteEpoch>,
+	write_failed:    bool,
+	write_epoch:     u64,
+	staged:          Option<WriteEpoch>,
 	writeback_limit: usize,
 	// File-backed images require a real durability fence; memory fixtures
 	// have no volatile device cache.
-	fence:        Option<fn(&T) -> IoResult<()>>,
+	fence:           Option<fn(&T) -> IoResult<()>>,
 }
 
 impl BlockReader<File> {
@@ -126,7 +126,9 @@ impl<T: Backend> BlockReader<T> {
 	pub(crate) fn ordering_barrier(&self) -> IoResult<()> {
 		self.check_write_state()?;
 		if self.staged.is_some() {
-			return Err(io::Error::other("ordering barrier inside an allocation epoch"));
+			return Err(io::Error::other(
+				"ordering barrier inside an allocation epoch",
+			));
 		}
 		if self.dirty {
 			return Err(io::Error::other("unsaved filesystem block"));
@@ -172,17 +174,26 @@ impl<T: Backend> BlockReader<T> {
 			return Ok(());
 		}
 		self.flush()?;
-		let pos = self.inner.stream_position().map_err(backend_err)?
+		let pos = self
+			.inner
+			.stream_position()
+			.map_err(backend_err)?
 			.checked_sub(self.buffered() as u64)
 			.ok_or_else(|| io::Error::other("invalid backing cursor"))?;
 		self.cached_start = None;
 		self.idx = self.block.len();
-		self.staged = Some(WriteEpoch { pos, ..Default::default() });
+		self.staged = Some(WriteEpoch {
+			pos,
+			..Default::default()
+		});
 		Ok(())
 	}
 
 	pub(crate) fn stage_publish(&mut self) {
-		self.staged.as_mut().expect("no allocation epoch").publishing = true;
+		self.staged
+			.as_mut()
+			.expect("no allocation epoch")
+			.publishing = true;
 	}
 
 	fn load_staged_page(&mut self, start: u64) -> IoResult<()> {
@@ -191,12 +202,20 @@ impl<T: Backend> BlockReader<T> {
 		}
 		self.cached_start = None;
 		let epoch = self.staged.as_ref().expect("no allocation epoch");
-		if let Some(page) = epoch.publish.get(&start).or_else(|| epoch.prepare.get(&start)) {
+		if let Some(page) = epoch
+			.publish
+			.get(&start)
+			.or_else(|| epoch.prepare.get(&start))
+		{
 			self.block.copy_from_slice(page);
 		} else {
-			self.inner.seek(SeekFrom::Start(start)).map_err(backend_err)?;
+			self.inner
+				.seek(SeekFrom::Start(start))
+				.map_err(backend_err)?;
 			// Never manufacture missing metadata while preparing a commit.
-			self.inner.read_exact(&mut self.block).map_err(backend_err)?;
+			self.inner
+				.read_exact(&mut self.block)
+				.map_err(backend_err)?;
 		}
 		self.cached_start = Some(start);
 		Ok(())
@@ -229,9 +248,15 @@ impl<T: Backend> BlockReader<T> {
 		self.block[off..off + n].copy_from_slice(&buf[..n]);
 		self.cached_start = Some(start);
 		let epoch = self.staged.as_mut().expect("no allocation epoch");
-		let pages = if epoch.publishing { &mut epoch.publish } else { &mut epoch.prepare };
+		let pages = if epoch.publishing {
+			&mut epoch.publish
+		} else {
+			&mut epoch.prepare
+		};
 		pages.insert(start, self.block.clone());
-		epoch.pos = pos.checked_add(n as u64).ok_or_else(|| io::Error::other("cursor overflow"))?;
+		epoch.pos = pos
+			.checked_add(n as u64)
+			.ok_or_else(|| io::Error::other("cursor overflow"))?;
 		self.write_epoch = self.write_epoch.wrapping_add(1);
 		Ok(n)
 	}
@@ -261,7 +286,9 @@ impl<T: Backend> BlockReader<T> {
 	/// permanently poisons this backend; no later retry may publish pages.
 	pub(crate) fn commit_staged(&mut self) -> IoResult<()> {
 		self.check_write_state()?;
-		let Some(epoch) = self.staged.take() else { return Ok(()); };
+		let Some(epoch) = self.staged.take() else {
+			return Ok(());
+		};
 		self.cached_start = None;
 		self.idx = self.block.len();
 		let prepared = epoch.prepare.len();
@@ -340,9 +367,8 @@ impl<T: Backend> BlockReader<T> {
 	fn invalidate_pointer_cache(&mut self, pos: u64, len: usize) {
 		let bs = self.block.len() as u64;
 		let end = pos.saturating_add(len as u64);
-		self.pointer_cache.retain(|(start, _)| {
-			*start >= end || start.saturating_add(bs) <= pos
-		});
+		self.pointer_cache
+			.retain(|(start, _)| *start >= end || start.saturating_add(bs) <= pos);
 	}
 
 	/// Bulk aligned read without the per-page seek/refill path. When an
@@ -377,7 +403,11 @@ impl<T: Backend> BlockReader<T> {
 			self.seek(SeekFrom::Start(pos))?;
 			return self.read_exact(data);
 		}
-		if let Some(index) = self.pointer_cache.iter().position(|(addr, _)| *addr == start) {
+		if let Some(index) = self
+			.pointer_cache
+			.iter()
+			.position(|(addr, _)| *addr == start)
+		{
 			let page = self.pointer_cache.remove(index).expect("valid cache index");
 			data.copy_from_slice(&page.1[off..off + 8]);
 			self.pointer_cache.push_back(page);
@@ -477,7 +507,8 @@ impl<T: Backend> Write for BlockReader<T> {
 
 		self.write_epoch = self.write_epoch.wrapping_add(1);
 		let result = (|| -> IoResult<()> {
-			let start = self.inner
+			let start = self
+				.inner
 				.seek(SeekFrom::Current(-(self.block.len() as i64)))
 				.map_err(backend_err)?;
 			self.invalidate_pointer_cache(start, self.block.len());
@@ -529,7 +560,8 @@ impl<T: Backend> Seek for BlockReader<T> {
 				SeekFrom::Start(pos) => Some(pos),
 				SeekFrom::Current(delta) => epoch.pos.checked_add_signed(delta),
 				SeekFrom::End(_) => None,
-			}.ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+			}
+			.ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
 			epoch.pos = next;
 			return Ok(next);
 		}
@@ -559,9 +591,11 @@ impl<T: Backend> Seek for BlockReader<T> {
 			}
 			SeekFrom::Current(offset) => {
 				let real = self.inner.stream_position().map_err(backend_err)?;
-				let cur = real.checked_sub(self.buffered() as u64)
+				let cur = real
+					.checked_sub(self.buffered() as u64)
 					.ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-				let target = cur.checked_add_signed(offset)
+				let target = cur
+					.checked_add_signed(offset)
 					.ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
 				if self.idx < self.blksize() {
 					let start = cur - self.idx as u64;
@@ -781,10 +815,14 @@ mod t {
 
 	#[test]
 	fn aligned_overwrite_needs_no_read_and_invalidates_cache() {
-		let mut br = BlockReader::new(Flaky {
-			data: io::Cursor::new(vec![0xa5; 2048]),
-			fail: false,
-		}, 512, true);
+		let mut br = BlockReader::new(
+			Flaky {
+				data: io::Cursor::new(vec![0xa5; 2048]),
+				fail: false,
+			},
+			512,
+			true,
+		);
 		br.seek(SeekFrom::Start(512)).unwrap();
 		br.inner.fail = true;
 		br.write_aligned_at(512, &[0x55; 1024]).unwrap();
@@ -797,10 +835,14 @@ mod t {
 		assert_eq!(&br.inner.data.get_ref()[..512], &[0xa5; 512]);
 		assert_eq!(&br.inner.data.get_ref()[1536..], &[0xa5; 512]);
 
-		let mut br = BlockReader::new(ShortWriter {
-			data: io::Cursor::new(vec![0; 1024]),
-			remaining: 128,
-		}, 512, true);
+		let mut br = BlockReader::new(
+			ShortWriter {
+				data:      io::Cursor::new(vec![0; 1024]),
+				remaining: 128,
+			},
+			512,
+			true,
+		);
 		assert!(br.write_aligned_at(0, &[7; 512]).is_err());
 		assert!(br.write_failed);
 		assert!(br.seek(SeekFrom::Start(0)).is_err());
@@ -810,26 +852,37 @@ mod t {
 	fn staged_pages_are_coherent_and_never_publish_before_fence() {
 		use std::cell::RefCell;
 		struct Disk {
-			data: io::Cursor<Vec<u8>>,
+			data:   io::Cursor<Vec<u8>>,
 			events: RefCell<Vec<u64>>,
 		}
 		impl Read for Disk {
-			fn read(&mut self, out: &mut [u8]) -> IoResult<usize> { self.data.read(out) }
+			fn read(&mut self, out: &mut [u8]) -> IoResult<usize> {
+				self.data.read(out)
+			}
 		}
 		impl Write for Disk {
 			fn write(&mut self, data: &[u8]) -> IoResult<usize> {
 				self.events.borrow_mut().push(self.data.position());
 				self.data.write(data)
 			}
-			fn flush(&mut self) -> IoResult<()> { Ok(()) }
+
+			fn flush(&mut self) -> IoResult<()> {
+				Ok(())
+			}
 		}
 		impl Seek for Disk {
-			fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> { self.data.seek(pos) }
+			fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> {
+				self.data.seek(pos)
+			}
 		}
-		let mut br = BlockReader::new(Disk {
-			data: io::Cursor::new(vec![0xa5; 4096]),
-			events: RefCell::new(Vec::new()),
-		}, 512, true);
+		let mut br = BlockReader::new(
+			Disk {
+				data:   io::Cursor::new(vec![0xa5; 4096]),
+				events: RefCell::new(Vec::new()),
+			},
+			512,
+			true,
+		);
 		br.fence = Some(|d| {
 			d.events.borrow_mut().push(u64::MAX);
 			Ok(())
@@ -880,27 +933,44 @@ mod t {
 	fn publication_fence_failure_poisoned_after_prepare() {
 		use std::cell::Cell;
 		struct Disk {
-			data: io::Cursor<Vec<u8>>,
+			data:   io::Cursor<Vec<u8>>,
 			fences: Cell<usize>,
 		}
 		impl Read for Disk {
-			fn read(&mut self, out: &mut [u8]) -> IoResult<usize> { self.data.read(out) }
+			fn read(&mut self, out: &mut [u8]) -> IoResult<usize> {
+				self.data.read(out)
+			}
 		}
 		impl Write for Disk {
-			fn write(&mut self, data: &[u8]) -> IoResult<usize> { self.data.write(data) }
-			fn flush(&mut self) -> IoResult<()> { Ok(()) }
+			fn write(&mut self, data: &[u8]) -> IoResult<usize> {
+				self.data.write(data)
+			}
+
+			fn flush(&mut self) -> IoResult<()> {
+				Ok(())
+			}
 		}
 		impl Seek for Disk {
-			fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> { self.data.seek(pos) }
+			fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> {
+				self.data.seek(pos)
+			}
 		}
-		let mut br = BlockReader::new(Disk {
-			data: io::Cursor::new(vec![0xa5; 2048]),
-			fences: Cell::new(0),
-		}, 512, true);
+		let mut br = BlockReader::new(
+			Disk {
+				data:   io::Cursor::new(vec![0xa5; 2048]),
+				fences: Cell::new(0),
+			},
+			512,
+			true,
+		);
 		br.fence = Some(|d| {
 			let n = d.fences.get() + 1;
 			d.fences.set(n);
-			if n == 2 { Err(io::Error::other("publication fence failed")) } else { Ok(()) }
+			if n == 2 {
+				Err(io::Error::other("publication fence failed"))
+			} else {
+				Ok(())
+			}
 		});
 		br.stage_prepare().unwrap();
 		br.write_aligned_at(512, &[7; 512]).unwrap();
@@ -915,10 +985,14 @@ mod t {
 
 	#[test]
 	fn bulk_read_and_pointer_cache_follow_every_write_path() {
-		let mut br = BlockReader::new(Flaky {
-			data: io::Cursor::new(vec![0xa5; 4096]),
-			fail: false,
-		}, 512, true);
+		let mut br = BlockReader::new(
+			Flaky {
+				data: io::Cursor::new(vec![0xa5; 4096]),
+				fail: false,
+			},
+			512,
+			true,
+		);
 		let mut pointer = [0; 8];
 		br.read_pointer_at(8, &mut pointer).unwrap();
 		assert_eq!(pointer, [0xa5; 8]);
@@ -954,7 +1028,10 @@ mod t {
 		br.write_aligned_at(0, &[0x66; 512]).unwrap();
 		br.read_pointer_at(8, &mut pointer).unwrap();
 		assert_eq!(pointer, [0x66; 8]);
-		assert_eq!(br.read_aligned_at(4096, &mut [0; 512]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+		assert_eq!(
+			br.read_aligned_at(4096, &mut [0; 512]).unwrap_err().kind(),
+			io::ErrorKind::UnexpectedEof
+		);
 	}
 
 	/// A backend error keeps its kind and cause, but not its errno.

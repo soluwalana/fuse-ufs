@@ -23,7 +23,10 @@ fn find_free_block(bitmap: &[u8], ndblk: u64, frag: u64, rotor: u64) -> Option<u
 // Read only the bitmap windows actually needed by the rotor scan.
 // Preserve candidate order, including a wrap in the middle of a byte.
 fn find_free_block_windowed(
-	ndblk: u64, frag: u64, rotor: u64, window: usize,
+	ndblk: u64,
+	frag: u64,
+	rotor: u64,
+	window: usize,
 	mut read: impl FnMut(u64, &mut [u8]) -> IoResult<()>,
 ) -> IoResult<Option<u64>> {
 	if !matches!(frag, 1 | 2 | 4 | 8) || window == 0 {
@@ -57,7 +60,11 @@ fn find_free_block_windowed(
 // Search from the rotor in bounded windows; never join runs across
 // the end of a cylinder group. Carry a run across window boundaries.
 fn find_free_run_windowed(
-	nblocks: u64, width: u64, rotor: u64, wanted: usize, window: usize,
+	nblocks: u64,
+	width: u64,
+	rotor: u64,
+	wanted: usize,
+	window: usize,
 	mut read: impl FnMut(u64, &mut [u8]) -> IoResult<()>,
 ) -> IoResult<Option<(u64, usize)>> {
 	if !matches!(width, 1 | 2 | 4 | 8) || wanted == 0 || window == 0 {
@@ -108,7 +115,11 @@ fn find_free_run_windowed(
 // Removing a contiguous run splits one old free cluster into at most
 // two remaining clusters. Capped distances suffice for the histogram.
 fn cluster_remove_run(
-	map: &mut [u8], total: usize, cap: usize, first: usize, count: usize,
+	map: &mut [u8],
+	total: usize,
+	cap: usize,
+	first: usize,
+	count: usize,
 ) -> IoResult<Vec<i32>> {
 	if cap == 0 || count == 0 || first >= total || count > total - first {
 		return Err(err!(EIO));
@@ -122,8 +133,12 @@ fn cluster_remove_run(
 	let right = (end..total).take(cap).take_while(|&i| bit(i)).count();
 	let mut delta = vec![0; cap + 1];
 	delta[(left + count + right).min(cap)] -= 1;
-	if left != 0 { delta[left] += 1; }
-	if right != 0 { delta[right] += 1; }
+	if left != 0 {
+		delta[left] += 1;
+	}
+	if right != 0 {
+		delta[right] += 1;
+	}
 	for i in first..end {
 		map[i / 8] &= !(1 << (i % 8));
 	}
@@ -139,20 +154,27 @@ fn contiguous_run_search_prefers_extent_and_handles_wrap() {
 			let bit = block * width;
 			bits[(bit / 8) as usize] |= (((1u16 << width) - 1) << (bit % 8)) as u8;
 		}
-		let search = |rotor, wanted, window| find_free_run_windowed(16, width, rotor, wanted, window, |off, out| {
-			out.copy_from_slice(&bits[off as usize..off as usize + out.len()]);
-			Ok(())
-		}).unwrap();
+		let search = |rotor, wanted, window| {
+			find_free_run_windowed(16, width, rotor, wanted, window, |off, out| {
+				out.copy_from_slice(&bits[off as usize..off as usize + out.len()]);
+				Ok(())
+			})
+			.unwrap()
+		};
 		assert_eq!(search(0, 5, 32), Some((4, 5)));
 		assert_eq!(search(4, 5, 1), Some((4, 5)));
 		assert_eq!(search(14, 5, 32), Some((15, 1)));
 		assert_eq!(search(9, 5, 32), Some((15, 1)));
 	}
 	let bits = [0b0000_1111u8];
-	assert_eq!(find_free_run_windowed(8, 1, 5, 4, 1, |_, out| {
-		out.copy_from_slice(&bits);
-		Ok(())
-	}).unwrap(), Some((0, 4)));
+	assert_eq!(
+		find_free_run_windowed(8, 1, 5, 4, 1, |_, out| {
+			out.copy_from_slice(&bits);
+			Ok(())
+		})
+		.unwrap(),
+		Some((0, 4))
+	);
 }
 
 #[cfg(test)]
@@ -161,16 +183,19 @@ fn bulk_cluster_removal_matches_recomputed_histogram() {
 	for raw in 0..=255u8 {
 		for cap in 1..=8 {
 			for first in 0..8 {
-				for count in 1..=8-first {
+				for count in 1..=8 - first {
 					let mut map = [raw];
 					let before = cluster_runs(&map, 8, cap);
-					let expected_valid = (first..first+count).all(|i| raw & (1 << i) != 0);
+					let expected_valid = (first..first + count).all(|i| raw & (1 << i) != 0);
 					let result = cluster_remove_run(&mut map, 8, cap, first, count);
 					if expected_valid {
 						let delta = result.unwrap();
 						let after = cluster_runs(&map, 8, cap);
 						for n in 1..=cap {
-							assert_eq!(i64::from(before[n]) + i64::from(delta[n]), i64::from(after[n]));
+							assert_eq!(
+								i64::from(before[n]) + i64::from(delta[n]),
+								i64::from(after[n])
+							);
 						}
 					} else {
 						assert!(result.is_err());
@@ -188,11 +213,17 @@ fn windowed_bitmap_search_matches_reference() {
 	for frag in [1, 2, 4, 8] {
 		for ndblk in 1..=32 {
 			for rotor in 0..40 {
-				for bitmap in [[0, 0, 0, 0], [0x19, 0xff, 0x81, 0x70], [0xff, 0, 0, 0xff], [0xff; 4]] {
+				for bitmap in [
+					[0, 0, 0, 0],
+					[0x19, 0xff, 0x81, 0x70],
+					[0xff, 0, 0, 0xff],
+					[0xff; 4],
+				] {
 					let actual = find_free_block_windowed(ndblk, frag, rotor, 2, |off, out| {
 						out.copy_from_slice(&bitmap[off as usize..off as usize + out.len()]);
 						Ok(())
-					}).unwrap();
+					})
+					.unwrap();
 					assert_eq!(actual, find_free_block(&bitmap, ndblk, frag, rotor));
 				}
 			}
@@ -203,7 +234,8 @@ fn windowed_bitmap_search_matches_reference() {
 		reads += 1;
 		out.fill(0xff);
 		Ok(())
-	}).unwrap();
+	})
+	.unwrap();
 	assert_eq!(found, Some(4096));
 	assert_eq!(reads, 1);
 }
@@ -719,9 +751,13 @@ impl<R: Backend> Ufs<R> {
 			// the rotor. Do not read the entire CG bitmap for each block.
 			let bitmap_off = cgo + u64::from(cg.freeoff);
 			let window = self.file.inner().blksize().min(bitmap_len as usize);
-			if let Some(bno) = find_free_block_windowed(ndblk, frag, u64::from(cg.rotor), window.max(1), |off, out| {
-				self.file.read_at(bitmap_off + off, out)
-			})? {
+			if let Some(bno) = find_free_block_windowed(
+				ndblk,
+				frag,
+				u64::from(cg.rotor),
+				window.max(1),
+				|off, out| self.file.read_at(bitmap_off + off, out),
+			)? {
 				let global = i * fpg + bno;
 				let blkno = NonZeroU64::new(global).ok_or_else(|| err!(EIO))?;
 				if global >= size || frag > size - global {
@@ -773,8 +809,7 @@ impl<R: Backend> Ufs<R> {
 			let mut cg: CylGroup = self.file.decode_at(cgo)?;
 			let ndblk = u64::from(cg.ndblk);
 			let bitmap_len = ndblk.div_ceil(8);
-			if cg.magic != CG_MAGIC || ndblk > fpg ||
-				u64::from(cg.freeoff) + bitmap_len > bsize {
+			if cg.magic != CG_MAGIC || ndblk > fpg || u64::from(cg.freeoff) + bitmap_len > bsize {
 				return Err(err!(EIO));
 			}
 			if cg.cs.nbfree <= 0 {
@@ -789,11 +824,11 @@ impl<R: Backend> Ufs<R> {
 				None => (u64::from(cg.freeoff), frag),
 			};
 			let rotor = u64::from(cg.rotor) / frag;
-			let Some((first, count)) = find_free_run_windowed(
-				nblocks, width, rotor, wanted, 512, |off, bytes| {
+			let Some((first, count)) =
+				find_free_run_windowed(nblocks, width, rotor, wanted, 512, |off, bytes| {
 					self.file.read_at(cgo + map + off, bytes)
-				},
-			)? else {
+				})?
+			else {
 				// A positive full-block count with no matching bitmap bit
 				// indicates inconsistent metadata, not ordinary ENOSPC.
 				return Err(err!(EIO));
@@ -802,7 +837,8 @@ impl<R: Backend> Ufs<R> {
 			let global = i * fpg + local;
 			let result = NonZeroU64::new(global).ok_or_else(|| err!(EIO))?;
 			if i64::from(cg.cs.nbfree) < count as i64 ||
-				self.superblock.cstotal.nbfree < count as i64 {
+				self.superblock.cstotal.nbfree < count as i64
+			{
 				return Err(err!(EIO));
 			}
 			// check_data_extent deliberately accepts at most one block.
@@ -841,12 +877,16 @@ impl<R: Backend> Ufs<R> {
 					if change != 0 {
 						let addr = cgo + sum + len as u64 * 4;
 						let old: u32 = self.file.decode_at(addr)?;
-						changes.push((addr, old.checked_add_signed(change).ok_or_else(|| err!(EIO))?));
+						changes.push((
+							addr,
+							old.checked_add_signed(change).ok_or_else(|| err!(EIO))?,
+						));
 					}
 				}
 				let lo = off / 8;
 				let hi = (off + count).div_ceil(8);
-				self.file.write_at(cgo + map + (begin + lo) as u64, &bits[lo..hi])?;
+				self.file
+					.write_at(cgo + map + (begin + lo) as u64, &bits[lo..hi])?;
 				for (addr, value) in changes {
 					self.file.encode_at(addr, &value)?;
 				}
@@ -1033,7 +1073,7 @@ fn zeroed_indirect_block_has_no_length_prefix() {
 	// Exercise the allocator itself on a small in-memory fixture. Skip
 	// mount-time checks, which require unrelated cylinder-group metadata.
 	let mut ufs = Ufs {
-		profile: Profile::Ufs2,
+		profile:    Profile::Ufs2,
 		session:    Default::default(),
 		pins:       Default::default(),
 		file:       Decoder::new(
@@ -1100,7 +1140,7 @@ mod reclamation_tests {
 		d.encode_at(off, &byte).unwrap();
 		(
 			Ufs {
-				profile: Profile::Ufs2,
+				profile:    Profile::Ufs2,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(
@@ -1291,7 +1331,7 @@ fn cluster_metadata_tracks_full_block_transitions() {
 		d.write_at(map + 1, &[7]).unwrap();
 		d.encode_at(sum + 12, &1u32).unwrap();
 		let mut ufs = Ufs {
-			profile: Profile::Ufs2,
+			profile:    Profile::Ufs2,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(
@@ -1322,7 +1362,8 @@ fn cluster_metadata_tracks_full_block_transitions() {
 		check(&mut ufs, 0);
 		assert_eq!(ufs.superblock.cstotal.nbfree, 0);
 		for n in 0..count {
-			ufs.blk_free(start.get() + n as u64 * (bs / fs), bs).unwrap();
+			ufs.blk_free(start.get() + n as u64 * (bs / fs), bs)
+				.unwrap();
 		}
 		check(&mut ufs, 3);
 	}
