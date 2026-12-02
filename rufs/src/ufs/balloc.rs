@@ -63,6 +63,42 @@ fn fragment_runs(bits: u8, width: usize) -> [u32; MAXFRAG] {
 	out
 }
 
+// Recompute independently from the fragment bitmap, masking padding in
+// a short final physical block. Full free blocks contribute only nbfree.
+fn fragment_summary(bitmap: &[u8], ndblk: u64, frag: u64) -> (i64, i64, [u32; MAXFRAG]) {
+	let mut nbfree = 0;
+	let mut nffree = 0;
+	let mut frsum = [0u32; MAXFRAG];
+	for start in (0..ndblk).step_by(frag as usize) {
+		let width = frag.min(ndblk - start);
+		let bits = (bitmap[(start / 8) as usize] >> (start % 8)) & ((1u16 << width) - 1) as u8;
+		if width == frag && bits == ((1u16 << frag) - 1) as u8 {
+			nbfree += 1;
+		} else {
+			nffree += i64::from(bits.count_ones());
+			for (sum, count) in frsum.iter_mut().zip(fragment_runs(bits, frag as usize)) {
+				*sum += count;
+			}
+		}
+	}
+	(nbfree, nffree, frsum)
+}
+
+// Validate the whole histogram delta in memory before publishing a bitmap
+// change. Native frsum records maximal runs, not overlapping sub-runs.
+fn apply_fragment_delta(cg: &mut CylGroup, before: u8, after: u8, frag: u64) -> IoResult<()> {
+	let old = fragment_runs(before, frag as usize);
+	let new = fragment_runs(after, frag as usize);
+	let mut next = cg.frsum;
+	for n in 1..frag as usize {
+		next[n] = next[n].checked_sub(old[n])
+			.and_then(|v| v.checked_add(new[n]))
+			.ok_or_else(|| err!(EIO))?;
+	}
+	cg.frsum = next;
+	Ok(())
+}
+
 #[cfg(test)]
 #[test]
 fn partial_fragment_runs() {
@@ -122,6 +158,32 @@ fn fragment_runs_do_not_cross_block_boundaries() {
 }
 
 impl<R: Backend> Ufs<R> {
+	// Audit rather than silently repair pre-existing inconsistencies.
+	// This is called once at writable mount, not on every allocation.
+	pub(super) fn cg_check_fragments(&mut self, idx: u64, cg: &CylGroup) -> IoResult<()> {
+		let frag = self.superblock.frag as u64;
+		let ndblk = u64::from(cg.ndblk);
+		let fpg = self.superblock.fpg as u64;
+		let size = self.superblock.size as u64;
+		let len = ndblk.div_ceil(8);
+		if !matches!(frag, 1 | 2 | 4 | 8) || !fpg.is_multiple_of(frag) ||
+			ndblk > fpg || ndblk > size.saturating_sub(idx * fpg) ||
+			u64::from(cg.freeoff) + len > self.superblock.bsize as u64
+		{
+			return Err(err!(EIO));
+		}
+		let mut bitmap = vec![0; len as usize];
+		self.file.read_at(self.cg_addr(idx) + u64::from(cg.freeoff), &mut bitmap)?;
+		let (blocks, frags, runs) = fragment_summary(&bitmap, ndblk, frag);
+		if blocks != i64::from(cg.cs.nbfree) || frags != i64::from(cg.cs.nffree) ||
+			runs[1..frag as usize] != cg.frsum[1..frag as usize]
+		{
+			log::error!("CG{idx}: fragment accounting differs from bitmap; native fsck required");
+			return Err(err!(EIO));
+		}
+		Ok(())
+	}
+
 	fn cg_isfreefrag(&mut self, cgo: u64, cg: &CylGroup, bno: u64) -> IoResult<bool> {
 		let freeoff = cg.freeoff as u64;
 		let off = cgo + freeoff + bno / 8;
@@ -231,14 +293,7 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EIO));
 		}
 		let after = before | mask;
-		let old_runs = fragment_runs(before, frag as usize);
-		let new_runs = fragment_runs(after, frag as usize);
-		for n in 1..frag as usize {
-			cg.frsum[n] = cg.frsum[n]
-				.checked_sub(old_runs[n])
-				.and_then(|v| v.checked_add(new_runs[n]))
-				.ok_or_else(|| err!(EIO))?;
-		}
+		apply_fragment_delta(&mut cg, before, after, frag)?;
 
 		// A full block contributes one nbfree and no nffree. A short
 		// final block can never be promoted, even if all valid bits are free.
@@ -387,14 +442,7 @@ impl<R: Backend> Ufs<R> {
 			return Ok(false);
 		}
 		let after = before & !mask;
-		let old_runs = fragment_runs(before, frag as usize);
-		let new_runs = fragment_runs(after, frag as usize);
-		for n in 1..frag as usize {
-			cg.frsum[n] = cg.frsum[n]
-				.checked_sub(old_runs[n])
-				.and_then(|v| v.checked_add(new_runs[n]))
-				.ok_or_else(|| err!(EIO))?;
-		}
+		apply_fragment_delta(&mut cg, before, after, frag)?;
 		if cg.cs.nffree < count as i32 || self.superblock.cstotal.nffree < count as i64 {
 			return Err(err!(EIO));
 		}
@@ -670,5 +718,29 @@ mod reclamation_tests {
 		assert_eq!(cg.frsum[7], 1);
 		assert_eq!(ufs.superblock.cstotal.nbfree, 0);
 		assert_eq!(ufs.superblock.cstotal.nffree, 0);
+	}
+}
+
+#[cfg(test)]
+#[test]
+fn exhaustive_fragment_histogram_transitions() {
+	let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), Config::little()).decode().unwrap();
+	for frag in [1u64, 2, 4, 8] {
+		let full = ((1u16 << frag) - 1) as u8;
+		for width in 1..=frag {
+			let valid = ((1u16 << width) - 1) as u8;
+			for before in 0..=valid {
+				for after in 0..=valid {
+					cg.frsum = fragment_runs(before, frag as usize);
+					apply_fragment_delta(&mut cg, before, after, frag).unwrap();
+					let (blocks, frags, summary) = fragment_summary(&[after | !valid], width, frag);
+					assert_eq!(cg.frsum, summary);
+					let complete = width == frag && after == full;
+					assert_eq!(blocks, i64::from(complete));
+					assert_eq!(frags, if complete { 0 } else { i64::from(after.count_ones()) });
+					assert_eq!(summary.iter().enumerate().map(|(i, &n)| i as i64 * i64::from(n)).sum::<i64>(), frags);
+				}
+			}
+		}
 	}
 }

@@ -259,6 +259,7 @@ impl<R: Backend> Ufs<R> {
 				log::error!("CG{i} has invalid cg magic: {:x}", cg.magic);
 				return Err(err!(EIO));
 			}
+			self.cg_check_fragments(u64::from(i), &cg)?;
 		}
 		log::info!("OK");
 		Ok(())
