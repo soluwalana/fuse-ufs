@@ -139,6 +139,18 @@ impl<T: Read + Write + Seek> Decoder<T> {
 	}
 }
 
+impl<T: crate::Backend> Decoder<crate::BlockReader<T>> {
+	// Preserve read-modify-write for unaligned metadata and fragments.
+	pub fn write_extent_at(&mut self, pos: u64, buf: &[u8]) -> Result<()> {
+		let bs = self.inner.blksize();
+		if pos.is_multiple_of(bs as u64) && buf.len().is_multiple_of(bs) {
+			self.inner.write_aligned_at(pos, buf)
+		} else {
+			self.write_at(pos, buf)
+		}
+	}
+}
+
 #[cfg(test)]
 mod t {
 	use super::*;

@@ -166,6 +166,34 @@ impl<T: Backend> BlockReader<T> {
 		Ok(())
 	}
 
+	// A complete, aligned overwrite needs no read-modify-write. Keep the
+	// write-through contract and poison the backend on an uncertain write.
+	pub(crate) fn write_aligned_at(&mut self, pos: u64, data: &[u8]) -> IoResult<()> {
+		self.check_write_state()?;
+		if !self.rw {
+			return Err(io::Error::from_raw_os_error(libc::EROFS));
+		}
+		assert!(pos.is_multiple_of(self.blksize() as u64));
+		assert!(data.len().is_multiple_of(self.blksize()));
+		if data.is_empty() {
+			return Ok(());
+		}
+		self.flush()?;
+		self.cached_start = None;
+		self.idx = self.block.len();
+		self.write_epoch = self.write_epoch.wrapping_add(1);
+		let result = (|| {
+			self.inner.seek(SeekFrom::Start(pos)).map_err(backend_err)?;
+			self.inner.write_all(data).map_err(backend_err)
+		})();
+		if let Err(e) = result {
+			self.write_failed = true;
+			log::error!("aligned backend write failed: {e}");
+			return Err(e);
+		}
+		Ok(())
+	}
+
 	/// Get the underlying block size.
 	pub fn blksize(&self) -> usize {
 		self.block.len()
@@ -477,6 +505,33 @@ mod t {
 		assert!(br.seek(SeekFrom::Start(512)).is_err());
 		assert!(br.write(&[1]).is_err());
 		assert!(br.read(&mut [0; 1]).is_err());
+	}
+
+	#[test]
+	fn aligned_overwrite_needs_no_read_and_invalidates_cache() {
+		let mut br = BlockReader::new(Flaky {
+			data: io::Cursor::new(vec![0xa5; 2048]),
+			fail: false,
+		}, 512, true);
+		br.seek(SeekFrom::Start(512)).unwrap();
+		br.inner.fail = true;
+		br.write_aligned_at(512, &[0x55; 1024]).unwrap();
+		assert_eq!(br.write_epoch(), 1);
+		br.inner.fail = false;
+		br.seek(SeekFrom::Start(512)).unwrap();
+		let mut data = [0; 1024];
+		br.read_exact(&mut data).unwrap();
+		assert_eq!(data, [0x55; 1024]);
+		assert_eq!(&br.inner.data.get_ref()[..512], &[0xa5; 512]);
+		assert_eq!(&br.inner.data.get_ref()[1536..], &[0xa5; 512]);
+
+		let mut br = BlockReader::new(ShortWriter {
+			data: io::Cursor::new(vec![0; 1024]),
+			remaining: 128,
+		}, 512, true);
+		assert!(br.write_aligned_at(0, &[7; 512]).is_err());
+		assert!(br.write_failed);
+		assert!(br.seek(SeekFrom::Start(0)).is_err());
 	}
 
 	/// A backend error keeps its kind and cause, but not its errno.

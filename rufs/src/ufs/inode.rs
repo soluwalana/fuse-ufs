@@ -365,7 +365,7 @@ impl<R: Backend> Ufs<R> {
 		let size = self.inode_get_block_size(ino, blkidx)?;
 
 		match self.inode_resolve_block(inr, ino, blkidx)? {
-			Some(blkno) => self.file.write_at(blkno.get() * fs, &buf[..size])?,
+			Some(blkno) => self.file.write_extent_at(blkno.get() * fs, &buf[..size])?,
 			None => {
 				self.inode_alloc_block(inr, ino, blkidx, &buf[..size])?;
 			}

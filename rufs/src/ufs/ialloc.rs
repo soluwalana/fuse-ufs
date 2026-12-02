@@ -226,7 +226,7 @@ impl<R: Backend> Ufs<R> {
 			};
 			bytes.extend_from_slice(&raw);
 		}
-		self.file.write_at(bno * fs, &bytes)
+		self.file.write_extent_at(bno * fs, &bytes)
 	}
 
 	/// Increment the reference count of the Inode `inr`.
@@ -738,7 +738,7 @@ impl<R: Backend> Ufs<R> {
 		// Initialize the complete new subtree, from data up to its root.
 		// Only then publish the root or modify an existing parent table.
 		let result = (|| -> IoResult<()> {
-			self.file.write_at(block.get() * fs, data)?;
+			self.file.write_extent_at(block.get() * fs, data)?;
 			let mut child = block.get();
 			for (&(ptr, _), &slot) in allocated[1..].iter().zip(&slots[existing..]).rev() {
 				let mut table = vec![0; pbp];

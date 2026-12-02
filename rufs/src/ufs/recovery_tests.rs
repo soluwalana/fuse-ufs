@@ -212,11 +212,8 @@ fn injected_write_failures_poison_session_and_preserve_dirty_marker() {
 			writes.get()
 		};
 		let total = run(usize::MAX);
-		assert!(total > 12);
-		for cut in (0..12)
-			.chain((1..12).map(|n| total * n / 12))
-			.chain([total - 1])
-		{
+		assert!(total > 0);
+		for cut in 0..total {
 			assert_eq!(run(cut), cut);
 		}
 	}
