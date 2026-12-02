@@ -701,7 +701,9 @@ impl Filesystem for Fs {
 		reply: fuser::ReplyEntry,
 	) {
 		match run(|| {
-			let attr = self.ufs.link(transino(ino)?, transino(newparent)?, newname)?;
+			let attr = self
+				.ufs
+				.link(transino(ino)?, transino(newparent)?, newname)?;
 			self.ufs.inode_pin(attr.inr, 1);
 			Ok(attr)
 		}) {

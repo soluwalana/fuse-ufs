@@ -35,7 +35,7 @@ mod fuse3;
 mod fuse2;
 
 struct Fs {
-	ufs: Ufs<File>,
+	ufs:   Ufs<File>,
 	// None = noatime, Some(false) = relatime, Some(true) = strict atime.
 	atime: Option<bool>,
 }

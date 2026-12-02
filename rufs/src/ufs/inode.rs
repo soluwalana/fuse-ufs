@@ -123,8 +123,11 @@ impl<R: Backend> Ufs<R> {
 		let mut ino = self.read_inode(inr)?;
 		let now = std::time::SystemTime::now();
 		let atime = ino.atime();
-		if strict || atime <= ino.mtime() || atime <= ino.ctime() ||
-			now.duration_since(atime).is_ok_and(|age| age >= std::time::Duration::from_secs(86400))
+		if strict ||
+			atime <= ino.mtime() ||
+			atime <= ino.ctime() ||
+			now.duration_since(atime)
+				.is_ok_and(|age| age >= std::time::Duration::from_secs(86400))
 		{
 			ino.set_atime(now);
 			self.write_inode(inr, &ino)?;
@@ -235,9 +238,13 @@ impl<R: Backend> Ufs<R> {
 		let mut ino = self.read_inode(inr)?;
 		let old = ino.as_attr(inr);
 		let attr = f(ino.as_attr(inr));
-		let changed = attr.perm != old.perm || attr.uid != old.uid ||
-			attr.gid != old.gid || attr.atime != old.atime ||
-			attr.mtime != old.mtime || attr.btime != old.btime || attr.flags != old.flags;
+		let changed = attr.perm != old.perm ||
+			attr.uid != old.uid ||
+			attr.gid != old.gid ||
+			attr.atime != old.atime ||
+			attr.mtime != old.mtime ||
+			attr.btime != old.btime ||
+			attr.flags != old.flags;
 
 		ino.mode = (ino.mode & S_IFMT) | (attr.perm & !S_IFMT);
 		ino.uid = attr.uid;

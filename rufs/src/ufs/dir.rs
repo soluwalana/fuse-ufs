@@ -754,7 +754,13 @@ impl<R: Backend> Ufs<R> {
 		let parent = self.read_inode(dinr)?;
 		parent.nlink.checked_add(1).ok_or_else(|| err!(EMLINK))?;
 
-		let mut ino = Inode::new(InodeType::Directory, perm, uid, gid, self.superblock.bsize as u32);
+		let mut ino = Inode::new(
+			InodeType::Directory,
+			perm,
+			uid,
+			gid,
+			self.superblock.bsize as u32,
+		);
 		let inr = self.inode_alloc(&mut ino)?;
 		let block = newdir(dinr, inr, self.file.config())?;
 		self.inode_write(inr, 0, &block)?;
