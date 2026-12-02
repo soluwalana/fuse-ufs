@@ -537,13 +537,20 @@ impl Drop for Harness {
 		}
 
 		if !std::thread::panicking() {
-			assert!(status.as_ref().is_ok_and(|s| s.success()),
-				"fuse-ufs failed during shutdown; image retained at {}", self.img.display());
+			assert!(
+				status.as_ref().is_ok_and(|s| s.success()),
+				"fuse-ufs failed during shutdown; image retained at {}",
+				self.img.display()
+			);
 			if self.delete {
 				#[cfg(feature = "fuse3")]
 				{
 					let disk = rufs::Ufs::open(&self.img, false).unwrap();
-					assert!(disk.info().clean, "unclean unmount; image retained at {}", self.img.display());
+					assert!(
+						disk.info().clean,
+						"unclean unmount; image retained at {}",
+						self.img.display()
+					);
 				}
 				if let Err(e) = native_fsck(&self.img, "after writable unmount") {
 					panic!("{e}");
@@ -1155,7 +1162,9 @@ fn durable_sync_and_clean_shutdown(#[case] harness: Harness) {
 	{
 		let mut disk = rufs::Ufs::open(&harness.img, false).unwrap();
 		assert!(!disk.info().clean);
-		let inr = disk.dir_lookup(rufs::InodeNum::ROOT, OsStr::new("sync-file")).unwrap();
+		let inr = disk
+			.dir_lookup(rufs::InodeNum::ROOT, OsStr::new("sync-file"))
+			.unwrap();
 		let mut data = [0; 5];
 		assert_eq!(disk.inode_read(inr, 0, &mut data).unwrap(), 5);
 		assert_eq!(&data, b"first");
@@ -1164,7 +1173,9 @@ fn durable_sync_and_clean_shutdown(#[case] harness: Harness) {
 	file.sync_all().unwrap();
 	File::open(harness.d.path()).unwrap().sync_all().unwrap();
 	let mut disk = rufs::Ufs::open(&harness.img, false).unwrap();
-	let inr = disk.dir_lookup(rufs::InodeNum::ROOT, OsStr::new("sync-file")).unwrap();
+	let inr = disk
+		.dir_lookup(rufs::InodeNum::ROOT, OsStr::new("sync-file"))
+		.unwrap();
 	let mut data = [0; 12];
 	assert_eq!(disk.inode_read(inr, 0, &mut data).unwrap(), 12);
 	assert_eq!(&data, b"first-second");

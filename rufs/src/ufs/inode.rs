@@ -117,7 +117,11 @@ impl<R: Backend> Ufs<R> {
 				// Keep the original EOF or the last successfully written
 				// byte, whichever is larger. Detached indirect allocations
 				// have already been unwound by inode_alloc_block (#27).
-				let retained = if boff == 0 { old_size } else { old_size.max(offset) };
+				let retained = if boff == 0 {
+					old_size
+				} else {
+					old_size.max(offset)
+				};
 				let rollback = (|| -> IoResult<()> {
 					if retained < ino.size {
 						self.inode_truncate(inr, retained)?;

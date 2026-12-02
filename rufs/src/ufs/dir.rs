@@ -739,7 +739,12 @@ impl<R: Backend> Ufs<R> {
 
 	// No directory entry was published on an ordinary ENOSPC. Reclaim
 	// the new inode; for uncertain I/O failures do not guess at ownership.
-	pub(super) fn rollback_new_inode<T>(&mut self, inr: InodeNum, links: u16, e: IoError) -> IoResult<T> {
+	pub(super) fn rollback_new_inode<T>(
+		&mut self,
+		inr: InodeNum,
+		links: u16,
+		e: IoError,
+	) -> IoResult<T> {
 		if e.raw_os_error() == Some(libc::ENOSPC) {
 			for _ in 0..links {
 				if let Err(rollback) = self.inode_free(inr) {

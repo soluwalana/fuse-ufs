@@ -27,7 +27,7 @@ pub struct BlockReader<T: Backend> {
 	write_failed: bool,
 	// File-backed images require a real durability fence; memory fixtures
 	// have no volatile device cache.
-	fence: Option<fn(&T) -> IoResult<()>>,
+	fence:        Option<fn(&T) -> IoResult<()>>,
 }
 
 impl BlockReader<File> {

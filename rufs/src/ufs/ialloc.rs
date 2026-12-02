@@ -355,7 +355,10 @@ impl<R: Backend> Ufs<R> {
 				return Err(e);
 			}
 		}
-		let sectors = extents.iter().map(|&(_, size)| size / STAT_BLKSIZE).sum::<u64>();
+		let sectors = extents
+			.iter()
+			.map(|&(_, size)| size / STAT_BLKSIZE)
+			.sum::<u64>();
 		ino.blocks = ino.blocks.checked_sub(sectors).ok_or_else(|| err!(EIO))?;
 		if ino.blocks != 0 {
 			log::error!("inode_free({inr}): {} unaccounted sectors", ino.blocks);
@@ -551,7 +554,12 @@ impl<R: Backend> Ufs<R> {
 				)?;
 			}
 			if new_alloc < old_alloc {
-				self.plan_free_block(ino, bno.get() + new_alloc / fs, old_alloc - new_alloc, &mut release)?;
+				self.plan_free_block(
+					ino,
+					bno.get() + new_alloc / fs,
+					old_alloc - new_alloc,
+					&mut release,
+				)?;
 			}
 		}
 
@@ -743,7 +751,10 @@ impl<R: Backend> Ufs<R> {
 		release: &mut Vec<(u64, u64)>,
 	) -> IoResult<()> {
 		self.check_data_extent(bno, size / self.superblock.fsize as u64)?;
-		ino.blocks = ino.blocks.checked_sub(size / STAT_BLKSIZE).ok_or_else(|| err!(EIO))?;
+		ino.blocks = ino
+			.blocks
+			.checked_sub(size / STAT_BLKSIZE)
+			.ok_or_else(|| err!(EIO))?;
 		release.push((bno, size));
 		Ok(())
 	}
@@ -1750,7 +1761,9 @@ fn enospc_preserves_eof_and_reports_completed_prefix() {
 		ino.nlink = 1;
 		sb.cstotal.nbfree = 1;
 		let cgo = sb.cblkno as u64 * fs as u64;
-		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
+			.decode()
+			.unwrap();
 		cg.magic = CG_MAGIC;
 		cg.ndblk = sb.fpg as u32;
 		cg.cs.nbfree = 1;
@@ -1762,13 +1775,18 @@ fn enospc_preserves_eof_and_reports_completed_prefix() {
 		d.encode_at(cgo, &cg).unwrap();
 		d.encode_at(cgo + 1032, &0xffu8).unwrap();
 		let mut ufs = Ufs {
-			session: Default::default(),
-			pins: Default::default(),
-			file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			session:    Default::default(),
+			pins:       Default::default(),
+			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 			superblock: sb,
 		};
 		let single = UFS_NDADDR as u64 * bs;
-		assert_eq!(ufs.inode_write(inr, single, b"x").unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+		assert_eq!(
+			ufs.inode_write(inr, single, b"x")
+				.unwrap_err()
+				.raw_os_error(),
+			Some(libc::ENOSPC)
+		);
 		assert_eq!(ufs.read_inode(inr).unwrap().size, 0);
 		assert_eq!(ufs.read_inode(inr).unwrap().blocks, 0);
 		assert_eq!(ufs.superblock.cstotal.nbfree, 1);
@@ -1777,7 +1795,12 @@ fn enospc_preserves_eof_and_reports_completed_prefix() {
 		assert_eq!(ufs.read_inode(inr).unwrap().size, bs);
 		assert_eq!(ufs.read_inode(inr).unwrap().blocks, bs / STAT_BLKSIZE);
 		assert_eq!(ufs.superblock.cstotal.nbfree, 0);
-		assert_eq!(ufs.inode_write(inr, bs * 2, b"x").unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+		assert_eq!(
+			ufs.inode_write(inr, bs * 2, b"x")
+				.unwrap_err()
+				.raw_os_error(),
+			Some(libc::ENOSPC)
+		);
 		assert_eq!(ufs.read_inode(inr).unwrap().size, bs);
 		let mut actual = vec![0; bs as usize];
 		ufs.inode_read(inr, 0, &mut actual).unwrap();

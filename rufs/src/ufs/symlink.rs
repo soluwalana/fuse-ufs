@@ -44,7 +44,13 @@ impl<R: Backend> Ufs<R> {
 			// empty symlink or panic after creating its directory entry.
 			return Err(err!(EOPNOTSUPP));
 		}
-		let mut ino = Inode::new(InodeType::Symlink, 0o777, uid, gid, self.superblock.bsize as u32);
+		let mut ino = Inode::new(
+			InodeType::Symlink,
+			0o777,
+			uid,
+			gid,
+			self.superblock.bsize as u32,
+		);
 		let mut data = [0; UFS_SLLEN];
 		data[..link.len()].copy_from_slice(link.as_encoded_bytes());
 		ino.data = InodeData::Shortlink(data);

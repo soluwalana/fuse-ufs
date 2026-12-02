@@ -35,11 +35,11 @@ mod fuse3;
 mod fuse2;
 
 struct Fs {
-	ufs:   Ufs<File>,
+	ufs:            Ufs<File>,
 	#[cfg(feature = "fuse3")]
 	clean_shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	// None = noatime, Some(false) = relatime, Some(true) = strict atime.
-	atime: Option<bool>,
+	atime:          Option<bool>,
 }
 
 impl Fs {
