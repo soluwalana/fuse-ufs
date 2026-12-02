@@ -122,37 +122,6 @@ fn fragment_runs_do_not_cross_block_boundaries() {
 }
 
 impl<R: Backend> Ufs<R> {
-	/// See /sys/ufs/ffs/ffs_subr.c: ffs_isblock()
-	fn cg_isfreeblock(&mut self, cgo: u64, cg: &CylGroup, bno: u64) -> IoResult<bool> {
-		let sb = &self.superblock;
-		let frag = sb.frag as u64;
-		let freeoff = cg.freeoff as u64;
-		let h = bno / frag;
-
-		assert!(bno < cg.ndblk as u64);
-
-		let mut cp = |h| self.file.decode_at::<u8>(cgo + freeoff + h);
-
-		let st = match frag {
-			8 => cp(h)? == 0xff,
-			4 => {
-				let mask = 0x0f << ((h & 0x01) << 2);
-				cp(h >> 1)? & mask == mask
-			}
-			2 => {
-				let mask = 0x03 << ((h & 0x03) << 1);
-				cp(h >> 2)? & mask == mask
-			}
-			1 => {
-				let mask = 0x01 << (h & 0x07);
-				cp(h >> 3)? & mask == mask
-			}
-			_ => unreachable!("invalid fragment size: {frag}"),
-		};
-
-		Ok(st)
-	}
-
 	fn cg_isfreefrag(&mut self, cgo: u64, cg: &CylGroup, bno: u64) -> IoResult<bool> {
 		let freeoff = cg.freeoff as u64;
 		let off = cgo + freeoff + bno / 8;
@@ -203,114 +172,100 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
-	/// See /sys/ufs/ffs/ffs_subr.c: ffs_isfreeblock()
-	fn cg_isfullblock(&mut self, cgo: u64, cg: &CylGroup, bno: u64) -> IoResult<bool> {
-		let sb = &self.superblock;
-		let frag = sb.frag as u64;
-		let freeoff = cg.freeoff as u64;
-		let h = bno / frag;
-
-		let mut cp = |h| self.file.decode_at::<u8>(cgo + freeoff + h);
-
-		let st = match frag {
-			8 => cp(h)? == 0,
-			4 => (cp(h >> 1)? & (0x0f << ((h & 0x01) << 2))) == 0,
-			2 => (cp(h >> 2)? & (0x03 << ((h & 0x03) << 1))) == 0,
-			1 => (cp(h >> 3)? & (0x01 << (h & 0x07))) == 0,
-			_ => unreachable!("invalid fragment size: {frag}"),
-		};
-
-		Ok(st)
-	}
-
 	/// See: /sys/ufs/ffs/ffs_alloc.c: ffs_blkfree()
 	pub(super) fn blk_free(&mut self, bno: u64, size: u64) -> IoResult<()> {
 		log::trace!("blk_free(bno={bno}, size={size});");
 		self.assert_rw()?;
-
 		if bno == 0 {
 			return Ok(());
 		}
 
 		let sb = &self.superblock;
-		let fsize = sb.fsize as u64;
-		let bsize = sb.bsize as u64;
-		let nfrag = size / fsize;
+		let fs = sb.fsize as u64;
+		let bs = sb.bsize as u64;
+		let frag = sb.frag as u64;
 		let fpg = sb.fpg as u64;
-		let frag = sb.frag;
-
-		if !valid_free_extent(bno, size, fsize, bsize, frag as u64) {
-			log::error!("invalid free extent: bno={bno}, size={size}");
+		let fs_size = sb.size as u64;
+		if !matches!(frag, 1 | 2 | 4 | 8) || fpg == 0 || !fpg.is_multiple_of(frag) ||
+			!valid_free_extent(bno, size, fs, bs, frag)
+		{
 			return Err(err!(EIO));
 		}
-
+		let count = size / fs;
+		if bno >= fs_size || count > fs_size - bno {
+			return Err(err!(EIO));
+		}
 		let cgi = bno / fpg;
 		if cgi >= sb.ncg as u64 {
-			log::error!("free extent outside filesystem: bno={bno}");
 			return Err(err!(EIO));
 		}
+
 		let cgo = self.cg_addr(cgi);
 		let mut cg: CylGroup = self.file.decode_at(cgo)?;
-
-		let bno = bno % fpg;
-		if cg.magic != CG_MAGIC || bno + nfrag > cg.ndblk as u64 {
-			log::error!("invalid cylinder group or free extent: cgi={cgi}, bno={bno}");
+		let local = bno % fpg;
+		let ndblk = cg.ndblk as u64;
+		if cg.magic != CG_MAGIC || ndblk > fpg ||
+			ndblk > fs_size - cgi * fpg || local + count > ndblk ||
+			u64::from(cg.freeoff) + ndblk.div_ceil(8) > bs
+		{
 			return Err(err!(EIO));
 		}
 
-		if size == bsize {
-			if !self.cg_isfullblock(cgo, &cg, bno)? {
-				log::error!("freeing free block: cgi={cgi}, bno={bno}");
-				return Err(err!(EIO));
-			}
-
-			self.cg_setblock(cgo, &cg, bno, true)?;
-
-			cg.cs.nbfree += 1;
-			self.update_sb(|sb| sb.cstotal.nbfree += 1)?;
-		} else {
-			// Update the fragment-run histogram from the old and new bitmaps.
-			let width = frag as u64;
-			let start = bno / width * width;
-			let mut before = 0u8;
-			for i in 0..width {
-				if start + i < cg.ndblk as u64 && self.cg_isfreefrag(cgo, &cg, start + i)? {
-					before |= 1 << i;
-				}
-			}
-			let mask = (((1u16 << nfrag) - 1) << (bno % width)) as u8;
-			if before & mask != 0 {
-				return Err(err!(EIO));
-			}
-			let after = before | mask;
-			let old_runs = fragment_runs(before, width as usize);
-			let new_runs = fragment_runs(after, width as usize);
-			for i in 1..width as usize {
-				cg.frsum[i] = cg.frsum[i]
-					.checked_sub(old_runs[i])
-					.and_then(|n| n.checked_add(new_runs[i]))
-					.ok_or_else(|| err!(EIO))?;
-			}
-			for i in 0..nfrag {
-				self.cg_setfrag(cgo, &cg, bno + i, true)?;
-			}
-
-			cg.cs.nffree += nfrag as i32;
-			self.update_sb(|sb| sb.cstotal.nffree += nfrag as i64)?;
-
-			// if a complete block has been reassembled, account for it
-			if self.cg_isfreeblock(cgo, &cg, bno)? {
-				cg.cs.nffree -= frag;
-				cg.cs.nbfree += 1;
-				self.update_sb(|sb| {
-					sb.cstotal.nffree -= frag as i64;
-					sb.cstotal.nbfree += 1;
-				})?;
-			}
+		// Every supported fragment ratio divides a bitmap byte. Read and
+		// update only the bits of this physical block, preserving its neighbors
+		// and ignoring padding past the end of a short cylinder group.
+		let start = local / frag * frag;
+		let shift = start % 8;
+		let width = frag.min(ndblk - start);
+		let valid = ((1u16 << width) - 1) as u8;
+		let off = cgo + u64::from(cg.freeoff) + start / 8;
+		let byte: u8 = self.file.decode_at(off)?;
+		let before = (byte >> shift) & valid;
+		let mask = (((1u16 << count) - 1) << (local - start)) as u8;
+		if before & mask != 0 {
+			log::error!("attempt to free already free fragments: bno={bno}, size={size}");
+			return Err(err!(EIO));
+		}
+		let after = before | mask;
+		let old_runs = fragment_runs(before, frag as usize);
+		let new_runs = fragment_runs(after, frag as usize);
+		for n in 1..frag as usize {
+			cg.frsum[n] = cg.frsum[n]
+				.checked_sub(old_runs[n])
+				.and_then(|v| v.checked_add(new_runs[n]))
+				.ok_or_else(|| err!(EIO))?;
 		}
 
-		self.file.encode_at(cgo, &cg)?;
+		// A full block contributes one nbfree and no nffree. A short
+		// final block can never be promoted, even if all valid bits are free.
+		let (db, df) = if width == frag && after == valid {
+			(1i32, -(before.count_ones() as i32))
+		} else {
+			(0, count as i32)
+		};
+		let add32 = |old: i32, delta: i32| {
+			old.checked_add(delta)
+				.filter(|&v| old >= 0 && v >= 0)
+				.ok_or_else(|| err!(EIO))
+		};
+		let add64 = |old: i64, delta: i32| {
+			old.checked_add(i64::from(delta))
+				.filter(|&v| old >= 0 && v >= 0)
+				.ok_or_else(|| err!(EIO))
+		};
+		cg.cs.nbfree = add32(cg.cs.nbfree, db)?;
+		cg.cs.nffree = add32(cg.cs.nffree, df)?;
+		let nbfree = add64(self.superblock.cstotal.nbfree, db)?;
+		let nffree = add64(self.superblock.cstotal.nffree, df)?;
 
+		// No on-disk changes until the entire transition has been validated.
+		// I/O failure rollback and durable ordering are separate roadmap items.
+		self.file.encode_at(off, &(byte | (mask << shift)))?;
+		self.file.encode_at(cgo, &cg)?;
+		self.update_sb(|sb| {
+			sb.cstotal.nbfree = nbfree;
+			sb.cstotal.nffree = nffree;
+		})?;
 		Ok(())
 	}
 
@@ -570,4 +525,134 @@ fn zeroed_indirect_block_has_no_length_prefix() {
 	assert_eq!(guard, [0xa5; 8]);
 	ufs.file.read_at(end as u64, &mut guard).unwrap();
 	assert_eq!(guard, [0xa5; 8]);
+}
+
+#[cfg(test)]
+mod reclamation_tests {
+	use super::*;
+	use crate::ufs::testfs::{image, superblock};
+
+	// A single cylinder group with allocated data except for the given bitmap
+	// byte at fragments 248..256. Padding bits deliberately remain unmasked.
+	fn fixture(
+		config: Config,
+		frag: u64,
+		end: u64,
+		byte: u8,
+	) -> (Ufs<Cursor<Vec<u8>>>, u64, u64) {
+		let mut sb = superblock();
+		sb.frag = frag as i32;
+		sb.bsize = sb.fsize * sb.frag;
+		sb.size = end as i64;
+		let fs = sb.fsize as u64;
+		let cgo = sb.cblkno as u64 * fs;
+		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
+			.decode()
+			.unwrap();
+		cg.magic = CG_MAGIC;
+		cg.ndblk = end as u32;
+		cg.freeoff = 1024;
+		let valid = (1u16 << (end - 248)) - 1;
+		let bits = byte & valid as u8;
+		let full = ((1u16 << frag) - 1) as u8;
+		for start in (0..end - 248).step_by(frag as usize) {
+			let part = (bits >> start) & full;
+			if part == full {
+				cg.cs.nbfree += 1;
+			} else {
+				cg.cs.nffree += part.count_ones() as i32;
+				let runs = fragment_runs(part, frag as usize);
+				for (n, count) in cg.frsum.iter_mut().zip(runs) {
+					*n += count;
+				}
+			}
+		}
+		sb.cstotal.nbfree = i64::from(cg.cs.nbfree);
+		sb.cstotal.nffree = i64::from(cg.cs.nffree);
+		let mut img = image(&sb);
+		let off = cgo + u64::from(cg.freeoff) + 31;
+		let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
+		d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
+		d.encode_at(cgo, &cg).unwrap();
+		d.encode_at(off, &byte).unwrap();
+		(
+			Ufs {
+				file: Decoder::new(
+					BlockReader::new(Cursor::new(img), fs as usize, true),
+					config,
+				),
+				superblock: sb,
+			},
+			cgo,
+			off,
+		)
+	}
+
+	#[test]
+	fn release_fragments_reassembles_only_the_owned_block() {
+		for config in [Config::little(), Config::big()] {
+			for frag in [1u64, 2, 4, 8] {
+				let (mut ufs, cgo, off) = fixture(config, frag, 256, 0);
+				let fs = ufs.superblock.fsize as u64;
+				for n in 0..frag {
+					ufs.blk_free(248 + n, fs).unwrap();
+					let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+					let expected = ((1u16 << (n + 1)) - 1) as u8;
+					assert_eq!(ufs.file.decode_at::<u8>(off).unwrap(), expected);
+					let complete = n + 1 == frag;
+					assert_eq!(cg.cs.nbfree, i32::from(complete));
+					assert_eq!(cg.cs.nffree, if complete { 0 } else { (n + 1) as i32 });
+					assert_eq!(cg.frsum, fragment_runs(expected, frag as usize));
+					assert_eq!(ufs.superblock.cstotal.nbfree, i64::from(cg.cs.nbfree));
+					assert_eq!(ufs.superblock.cstotal.nffree, i64::from(cg.cs.nffree));
+				}
+				assert_eq!(ufs.blk_free(248, fs).unwrap_err().raw_os_error(), Some(libc::EIO));
+				// Full-block release must preserve other blocks in the same byte.
+				if frag < 8 {
+					ufs.blk_free(248 + frag, frag * fs).unwrap();
+					assert_eq!(ufs.superblock.cstotal.nbfree, 2);
+					assert_eq!(ufs.file.decode_at::<u8>(off).unwrap(), ((1u16 << (2 * frag)) - 1) as u8);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn short_final_block_padding_is_not_free_space() {
+		for config in [Config::little(), Config::big()] {
+			let (mut ufs, cgo, off) = fixture(config, 8, 253, 0xe0);
+			let fs = ufs.superblock.fsize as u64;
+			ufs.blk_free(248, 5 * fs).unwrap();
+			assert_eq!(ufs.file.decode_at::<u8>(off).unwrap(), 0xff);
+			let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+			assert_eq!(cg.cs.nbfree, 0);
+			assert_eq!(cg.cs.nffree, 5);
+			assert_eq!(cg.frsum[5], 1);
+			assert_eq!(ufs.superblock.cstotal.nbfree, 0);
+			assert_eq!(ufs.superblock.cstotal.nffree, 5);
+			for (bno, size) in [(253, fs), (252, 2 * fs), (248, 8 * fs), (248, fs)] {
+				assert_eq!(ufs.blk_free(bno, size).unwrap_err().raw_os_error(), Some(libc::EIO));
+			}
+			assert_eq!(ufs.file.decode_at::<u8>(off).unwrap(), 0xff);
+			assert_eq!(ufs.superblock.cstotal.nffree, 5);
+		}
+	}
+
+	#[test]
+	fn invalid_reclamation_does_not_change_bitmap_or_counts() {
+		let (mut ufs, cgo, off) = fixture(Config::little(), 8, 256, 0xfe);
+		let fs = ufs.superblock.fsize as u64;
+		// Cannot free a full block when some of its fragments are already free.
+		assert_eq!(ufs.blk_free(248, 8 * fs).unwrap_err().raw_os_error(), Some(libc::EIO));
+		// An inconsistent total must be caught before changing the bitmap.
+		ufs.superblock.cstotal.nffree = 0;
+		assert_eq!(ufs.blk_free(248, fs).unwrap_err().raw_os_error(), Some(libc::EIO));
+		let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+		assert_eq!(ufs.file.decode_at::<u8>(off).unwrap(), 0xfe);
+		assert_eq!(cg.cs.nbfree, 0);
+		assert_eq!(cg.cs.nffree, 7);
+		assert_eq!(cg.frsum[7], 1);
+		assert_eq!(ufs.superblock.cstotal.nbfree, 0);
+		assert_eq!(ufs.superblock.cstotal.nffree, 0);
+	}
 }
