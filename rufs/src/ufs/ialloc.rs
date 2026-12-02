@@ -141,7 +141,7 @@ impl<R: Backend> Ufs<R> {
 			self.inode_free_block(ino, data_bno, size)?;
 		}
 
-		self.blk_free(bno, size)?;
+		self.inode_free_block(ino, bno, size)?;
 
 		Ok(())
 	}
@@ -158,7 +158,7 @@ impl<R: Backend> Ufs<R> {
 			self.inode_free_l1(ino, bno, block)?;
 		}
 
-		self.blk_free(bno, self.superblock.bsize as u64)?;
+		self.inode_free_block(ino, bno, self.superblock.bsize as u64)?;
 
 		Ok(())
 	}
@@ -175,7 +175,7 @@ impl<R: Backend> Ufs<R> {
 			self.inode_free_l2(ino, bno, block)?;
 		}
 
-		self.blk_free(bno, self.superblock.bsize as u64)?;
+		self.inode_free_block(ino, bno, self.superblock.bsize as u64)?;
 
 		Ok(())
 	}
@@ -417,17 +417,14 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EIO));
 		};
 
-		let mut wb = false;
-
 		match self.decode_blkidx(blkidx)? {
 			InodeBlock::Direct(off) => {
 				direct[off] = block.get() as i64;
-				wb = true;
 			}
 			InodeBlock::Indirect1(off) => {
 				if indirect[0] == 0 {
 					indirect[0] = self.blk_alloc_full_zeroed()?.get() as i64;
-					wb = true;
+					ino.blocks += bs / STAT_BLKSIZE;
 				}
 
 				let x1 = indirect[0] as u64;
@@ -438,7 +435,7 @@ impl<R: Backend> Ufs<R> {
 			InodeBlock::Indirect2(high, low) => {
 				if indirect[1] == 0 {
 					indirect[1] = self.blk_alloc_full_zeroed()?.get() as i64;
-					wb = true;
+					ino.blocks += bs / STAT_BLKSIZE;
 				}
 
 				let x1 = indirect[1] as u64;
@@ -446,6 +443,7 @@ impl<R: Backend> Ufs<R> {
 
 				if data[high] == 0 {
 					data[high] = self.blk_alloc_full_zeroed()?.get();
+					ino.blocks += bs / STAT_BLKSIZE;
 					self.write_pblock(x1, &data)?;
 				}
 
@@ -457,7 +455,7 @@ impl<R: Backend> Ufs<R> {
 			InodeBlock::Indirect3(high, mid, low) => {
 				if indirect[2] == 0 {
 					indirect[2] = self.blk_alloc_full_zeroed()?.get() as i64;
-					wb = true;
+					ino.blocks += bs / STAT_BLKSIZE;
 				}
 
 				let x1 = indirect[2] as u64;
@@ -465,6 +463,7 @@ impl<R: Backend> Ufs<R> {
 
 				if data[high] == 0 {
 					data[high] = self.blk_alloc_full_zeroed()?.get();
+					ino.blocks += bs / STAT_BLKSIZE;
 					self.write_pblock(x1, &data)?;
 				}
 
@@ -472,6 +471,7 @@ impl<R: Backend> Ufs<R> {
 				self.read_pblock(x2, &mut data)?;
 				if data[mid] == 0 {
 					data[mid] = self.blk_alloc_full_zeroed()?.get();
+					ino.blocks += bs / STAT_BLKSIZE;
 					self.write_pblock(x2, &data)?;
 				}
 
@@ -480,10 +480,6 @@ impl<R: Backend> Ufs<R> {
 				data[low] = block.get();
 				self.write_pblock(x3, &data)?;
 			}
-		}
-
-		if wb {
-			self.write_inode(inr, ino)?;
 		}
 
 		Ok(())
@@ -504,6 +500,8 @@ impl<R: Backend> Ufs<R> {
 		ino.blocks += block_size / STAT_BLKSIZE;
 		log::trace!("inode_alloc_block({inr}): new_blocks: {}", ino.blocks);
 		self.inode_set_block(inr, ino, blkidx, block)?;
+		// Even if only an existing indirect table changed, di_blocks changed.
+		self.write_inode(inr, ino)?;
 		log::trace!(
 			"inode_alloc_block({inr}, {blkidx}, {size}): block={block}, block_size={block_size}"
 		);
@@ -511,9 +509,13 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	fn inode_free_block(&mut self, ino: &mut Inode, bno: u64, size: u64) -> IoResult<()> {
+		let blocks = ino
+			.blocks
+			.checked_sub(size / STAT_BLKSIZE)
+			.ok_or_else(|| err!(EIO))?;
 		self.blk_free(bno, size)?;
 		log::trace!("inode_free_block({bno}, {size}): old_blocks={}", ino.blocks);
-		ino.blocks -= size / STAT_BLKSIZE;
+		ino.blocks = blocks;
 		Ok(())
 	}
 }
@@ -558,4 +560,79 @@ fn pointer_block_bulk_io_preserves_layout() {
 		ufs.file.read_at((start + bs) as u64, &mut guard).unwrap();
 		assert_eq!(guard, [0xa5; 8]);
 	}
+}
+
+#[cfg(test)]
+#[test]
+fn indirect_allocation_accounting_persists() {
+	use crate::ufs::testfs::{image, put_inode, superblock};
+
+	let mut sb = superblock();
+	let bs = sb.bsize as u64;
+	let fs = sb.fsize as usize;
+	let sectors = bs / STAT_BLKSIZE;
+	let inr = InodeNum::ROOT;
+	let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
+	ino.nlink = 1;
+	sb.cstotal.nbfree = 24;
+	let mut img = image(&sb);
+	put_inode(&mut img, inr, &ino);
+	let cgo = sb.cblkno as usize * fs;
+	let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), Config::little())
+		.decode()
+		.unwrap();
+	cg.magic = CG_MAGIC;
+	cg.ndblk = sb.fpg as u32;
+	cg.cs.nbfree = 24;
+	cg.freeoff = 1024;
+	let mut d = Decoder::new(Cursor::new(&mut img[..]), Config::little());
+	d.encode_at(cgo as u64, &cg).unwrap();
+	for bno in (64..256).step_by(8) {
+		d.encode_at((cgo + cg.freeoff as usize + bno / 8) as u64, &0xffu8)
+			.unwrap();
+	}
+	let mut ufs = Ufs {
+		file: Decoder::new(
+			BlockReader::new(Cursor::new(img), fs, true),
+			Config::little(),
+		),
+		superblock: sb,
+	};
+
+	let (single, double, triple, _) = ufs.inode_data_zones();
+	let n = bs / size_of::<u64>() as u64;
+	let data = vec![0x5a; bs as usize];
+	let mut allocated = 0;
+	// Use sparse offsets to exercise each level without allocating a huge image.
+	// Each expected delta includes the data block and newly allocated tables.
+	for (lbn, delta) in [
+		(0, 1),
+		(single, 2),
+		(single + 1, 1),
+		(double, 3),
+		(double + 1, 1),
+		(double + n, 2),
+		(triple, 4),
+		(triple + 1, 1),
+		(triple + n, 2),
+		(triple + n * n, 3),
+	] {
+		assert_eq!(ufs.inode_write(inr, lbn * bs, &data).unwrap(), data.len());
+		allocated += delta;
+		assert_eq!(ufs.read_inode(inr).unwrap().blocks, allocated * sectors);
+		assert_eq!(ufs.superblock.cstotal.nbfree, 24 - allocated as i64);
+		// Overwriting an existing block must not allocate or charge anything.
+		assert_eq!(ufs.inode_write(inr, lbn * bs, &data).unwrap(), data.len());
+		assert_eq!(ufs.read_inode(inr).unwrap().blocks, allocated * sectors);
+		assert_eq!(ufs.superblock.cstotal.nbfree, 24 - allocated as i64);
+	}
+	ufs.inode_truncate(inr, 0).unwrap();
+	assert_eq!(ufs.read_inode(inr).unwrap().blocks, 0);
+	assert_eq!(ufs.superblock.cstotal.nbfree, 24);
+	let mut bitmap = [0u8; 32];
+	ufs.file
+		.read_at((cgo + cg.freeoff as usize) as u64, &mut bitmap)
+		.unwrap();
+	assert_eq!(&bitmap[..8], &[0; 8]);
+	assert_eq!(&bitmap[8..], &[0xff; 24]);
 }
