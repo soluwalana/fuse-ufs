@@ -842,6 +842,7 @@ dependencies = [
  "fuser",
  "libc",
  "log",
+ "rand",
  "tempfile",
 ]
 

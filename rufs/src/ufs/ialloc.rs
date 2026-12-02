@@ -2,13 +2,14 @@ use super::*;
 use crate::{err, InodeNum};
 
 const STAT_BLKSIZE: u64 = 512;
+const INODE_GEN_OFFSET: usize = 80;
 
 impl<R: Backend> Ufs<R> {
 	fn inode_setup(&mut self, inr: InodeNum, ino: &mut Inode) -> IoResult<()> {
 		log::trace!("inode_setup({inr});");
 		let inp = self.superblock.ino_to_fso(inr);
 		let old_nlink: u16 = self.file.decode_at(inp + 2)?;
-		let old_gen: u32 = self.file.decode_at(inp + 80)?;
+		let old_gen: u32 = self.file.decode_at(inp + INODE_GEN_OFFSET as u64)?;
 
 		if old_nlink != 0 {
 			log::error!("inode_setup({inr}): use after free");
@@ -27,55 +28,125 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
+	// cg_initediblk is an inode count, and advances by fs_inopb each
+	// time a complete inode-table block is initialized. Do not interpret
+	// uninitialized records as inodes: they can contain arbitrary old data.
+	fn inode_init_through(
+		&mut self,
+		cgi: u64,
+		cg: &mut CylGroup,
+		bitmap: &[u8],
+		local: u64,
+	) -> IoResult<()> {
+		let sb = &self.superblock;
+		let inopb = u64::from(sb.inopb);
+		let ipg = u64::from(sb.ipg);
+		let bs = sb.bsize as usize;
+		let fs = sb.fsize as u64;
+		let start = u64::from(cg.initediblk);
+		if local < start {
+			return Ok(());
+		}
+		let end = (local + 1).next_multiple_of(inopb);
+		if end > ipg || start > end {
+			return Err(err!(EIO));
+		}
+
+		// Check the entire range before writing anything. A used inode in
+		// uninitialized space indicates damaged metadata, not permission
+		// to overwrite that inode.
+		if bitmap[(start / 8) as usize..(end / 8) as usize]
+			.iter()
+			.any(|&byte| byte != 0)
+		{
+			log::error!("cylinder group {cgi}: allocated inode in uninitialized table");
+			return Err(err!(EIO));
+		}
+
+		let table_start = (cgi * sb.fpg as u64 + sb.iblkno as u64) * fs;
+		let config = self.file.config();
+		let mut block = vec![0u8; bs];
+		for first in (start..end).step_by(inopb as usize) {
+			// Every unused record is zero except for its generation seed.
+			// Use native byte order and leave existing initialized blocks
+			// untouched, including the generations of previously freed inodes.
+			for record in block.chunks_exact_mut(UFS_INOSZ) {
+				let generation = rand::random_range(1u32..=0x7fff_fffe);
+				let raw = if matches!(config, Config::Little(_)) {
+					generation.to_le_bytes()
+				} else {
+					generation.to_be_bytes()
+				};
+				record[INODE_GEN_OFFSET..INODE_GEN_OFFSET + 4].copy_from_slice(&raw);
+			}
+			self.file.write_at(table_start + first * UFS_INOSZ as u64, &block)?;
+		}
+		// Publish the initialization watermark only after the table writes.
+		cg.initediblk = end as u32;
+		self.file.encode_at(self.cg_addr(cgi), cg)?;
+		Ok(())
+	}
+
 	pub(super) fn inode_alloc(&mut self, ino: &mut Inode) -> IoResult<InodeNum> {
 		self.assert_rw()?;
-		let sb = &self.superblock;
-		let ipg = sb.ipg as u64;
-		assert_eq!(ipg % 8, 0);
-
-		for cgi in 0..sb.ncg {
-			let cga = self.cg_addr(cgi.into());
+		let ipg = u64::from(self.superblock.ipg);
+		let inopb = u64::from(self.superblock.inopb);
+		let bs = self.superblock.bsize as u64;
+		if ipg == 0 || inopb == 0 || !inopb.is_multiple_of(8) ||
+			!ipg.is_multiple_of(inopb) || inopb * UFS_INOSZ as u64 != bs
+		{
+			return Err(err!(EIO));
+		}
+		for cgi in 0..u64::from(self.superblock.ncg) {
+			let cga = self.cg_addr(cgi);
 			let mut cg: CylGroup = self.file.decode_at(cga)?;
-
+			let header_end = self.file.pos()? - cga;
+			if cg.magic != CG_MAGIC || u64::from(cg.cgx) != cgi ||
+				u64::from(cg.niblk) != ipg ||
+				cg.initediblk > cg.niblk ||
+				!u64::from(cg.initediblk).is_multiple_of(inopb) ||
+				u64::from(cg.iusedoff) < header_end ||
+				u64::from(cg.iusedoff) + ipg / 8 > u64::from(cg.freeoff) ||
+				u64::from(cg.freeoff) > bs ||
+				u64::from(cg.ndblk) < self.superblock.dblkno as u64
+			{
+				log::error!("cylinder group {cgi}: invalid inode table geometry");
+				return Err(err!(EIO));
+			}
 			if cg.cs.nifree <= 0 {
 				continue;
 			}
 
-			let off = cga + cg.iusedoff as u64;
-
-			for i in 0..(ipg / 8) {
-				let addr = i + off;
-				let mut b: u8 = self.file.decode_at(addr)?;
-				log::debug!("addr={addr:#x} b = {b:#x}");
-				if b == 0xff {
+			let off = cga + u64::from(cg.iusedoff);
+			let mut bitmap = vec![0u8; (ipg / 8) as usize];
+			self.file.read_at(off, &mut bitmap)?;
+			for (i, &byte) in bitmap.iter().enumerate() {
+				if byte == 0xff {
 					continue;
 				}
+				let j = byte.trailing_ones();
+				let local = i as u64 * 8 + u64::from(j);
+				let number = u32::try_from(cgi * ipg + local).map_err(|_| err!(EIO))?;
+				if number < InodeNum::ROOT.get() {
+					return Err(err!(EIO));
+				}
+				let inr = unsafe { InodeNum::new(number) };
+				if self.superblock.cstotal.nifree <= 0 {
+					return Err(err!(EIO));
+				}
 
-				let j = (0..8)
-					.enumerate()
-					.find(|(_, idx)| (b & (1 << idx)) == 0)
-					.unwrap()
-					.1;
-
-				b |= 1 << j;
-				self.file.encode_at(addr, &b)?;
-
-				let inr = cgi as u64 * ipg + i * 8 + j as u64;
-				let inr = unsafe { InodeNum::new(inr as u32) };
-
+				self.inode_init_through(cgi, &mut cg, &bitmap, local)?;
 				log::trace!("inode_alloc(): {inr}");
 				self.inode_setup(inr, ino)?;
-
-				// update free count in CG
+				self.file.encode_at(off + i as u64, &(byte | (1 << j)))?;
 				cg.cs.nifree -= 1;
 				self.file.encode_at(cga, &cg)?;
-
 				self.update_sb(|sb| sb.cstotal.nifree -= 1)?;
-
 				return Ok(inr);
 			}
+			// A positive free-inode count with a full bitmap is inconsistent.
+			return Err(err!(EIO));
 		}
-
 		Err(err!(ENOSPC))
 	}
 
@@ -1109,5 +1180,119 @@ fn sparse_growth_and_hole_writes_preserve_zeroes() {
 		assert_eq!(ufs.read_inode(inr).unwrap().blocks, 0);
 		assert_eq!(ufs.superblock.cstotal.nbfree, 24);
 		assert_eq!(ufs.superblock.cstotal.nffree, 0);
+	}
+}
+
+#[cfg(test)]
+mod lazy_inode_tests {
+	use super::*;
+	use crate::ufs::testfs::{image, superblock};
+
+	fn fixture(config: Config) -> (Ufs<Cursor<Vec<u8>>>, u64, u64, u64) {
+		let mut sb = superblock();
+		let fs = sb.fsize as u64;
+		let bs = sb.bsize as u64;
+		sb.ipg = 384;
+		sb.dblkno = 64;
+		sb.cstotal.nifree = 256;
+		let cgo = sb.cblkno as u64 * fs;
+		let table = sb.iblkno as u64 * fs;
+		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
+			.decode()
+			.unwrap();
+		cg.magic = CG_MAGIC;
+		cg.ndblk = sb.fpg as u32;
+		cg.niblk = sb.ipg;
+		cg.initediblk = sb.inopb;
+		cg.cs.nifree = 256;
+		cg.iusedoff = 512;
+		cg.freeoff = 1024;
+		let bitmap = cgo + u64::from(cg.iusedoff);
+		let mut img = image(&sb);
+		// The first table is initialized. Both subsequent tables contain
+		// arbitrary nonzero data, and the following data fragment is a guard.
+		img[table as usize..(table + bs) as usize].fill(0x5a);
+		img[(table + bs) as usize..(table + 3 * bs + 8) as usize].fill(0xa5);
+		let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
+		d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
+		d.encode_at(cgo, &cg).unwrap();
+		d.write_at(bitmap, &[0xff; 16]).unwrap();
+		(
+			Ufs {
+				file: Decoder::new(BlockReader::new(Cursor::new(img), fs as usize, true), config),
+				superblock: sb,
+			},
+			cgo,
+			table,
+			bitmap,
+		)
+	}
+
+	#[test]
+	fn lazy_initialization_preserves_neighbors_and_advances_watermark() {
+		for config in [Config::little(), Config::big()] {
+			let (mut ufs, cgo, table, bitmap) = fixture(config);
+			let bs = ufs.superblock.bsize as u64;
+			for expected in 128..=256 {
+				let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
+				let inr = ufs.inode_alloc(&mut ino).unwrap();
+				assert_eq!(inr.get(), expected);
+				let disk = ufs.read_inode(inr).unwrap();
+				assert_eq!(disk.nlink, 1);
+				assert_ne!(disk.gen, 0);
+				let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+				assert_eq!(cg.initediblk, if expected < 256 { 256 } else { 384 });
+				assert_eq!(cg.cs.nifree, 383 - expected as i32);
+				assert_eq!(ufs.superblock.cstotal.nifree, i64::from(cg.cs.nifree));
+				if expected == 128 {
+					// Unallocated records in the initialized block have no
+					// stale fields, and their generation is nonzero.
+					let off = table + bs + UFS_INOSZ as u64;
+					let mut record = [0u8; UFS_INOSZ];
+					ufs.file.read_at(off, &mut record).unwrap();
+					assert_ne!(ufs.file.decode_at::<u32>(off + INODE_GEN_OFFSET as u64).unwrap(), 0);
+					record[INODE_GEN_OFFSET..INODE_GEN_OFFSET + 4].fill(0);
+					assert!(record.iter().all(|&b| b == 0));
+					let mut guard = [0u8; 8];
+					ufs.file.read_at(table + 2 * bs, &mut guard).unwrap();
+					assert_eq!(guard, [0xa5; 8]);
+				}
+			}
+			let mut original = vec![0u8; bs as usize];
+			ufs.file.read_at(table, &mut original).unwrap();
+			assert!(original.iter().all(|&b| b == 0x5a));
+			let mut guard = [0u8; 8];
+			ufs.file.read_at(table + 3 * bs, &mut guard).unwrap();
+			assert_eq!(guard, [0xa5; 8]);
+			let mut bits = [0u8; 48];
+			ufs.file.read_at(bitmap, &mut bits).unwrap();
+			assert_eq!(&bits[..32], &[0xff; 32]);
+			assert_eq!(bits[32], 1);
+			assert_eq!(&bits[33..], &[0; 15]);
+		}
+	}
+
+	#[test]
+	fn lazy_initialization_rejects_allocated_records_and_invalid_watermark() {
+		for config in [Config::little(), Config::big()] {
+			let (mut ufs, cgo, table, bitmap) = fixture(config);
+			let bs = ufs.superblock.bsize as u64;
+			let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
+			ufs.file.encode_at(bitmap + 16, &2u8).unwrap();
+			assert_eq!(ufs.inode_alloc(&mut ino).unwrap_err().raw_os_error(), Some(libc::EIO));
+			let mut cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+			assert_eq!(cg.initediblk, 128);
+			assert_eq!(cg.cs.nifree, 256);
+			assert_eq!(ufs.file.decode_at::<u8>(bitmap + 16).unwrap(), 2);
+			ufs.file.encode_at(bitmap + 16, &0u8).unwrap();
+			cg.initediblk = 129;
+			ufs.file.encode_at(cgo, &cg).unwrap();
+			assert_eq!(ufs.inode_alloc(&mut ino).unwrap_err().raw_os_error(), Some(libc::EIO));
+			assert_eq!(ufs.superblock.cstotal.nifree, 256);
+			assert_eq!(ufs.file.decode_at::<u8>(bitmap + 16).unwrap(), 0);
+			let mut data = vec![0u8; bs as usize];
+			ufs.file.read_at(table + bs, &mut data).unwrap();
+			assert!(data.iter().all(|&b| b == 0xa5));
+		}
 	}
 }
