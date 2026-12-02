@@ -260,6 +260,7 @@ impl<R: Backend> Ufs<R> {
 				return Err(err!(EIO));
 			}
 			self.cg_check_fragments(u64::from(i), &cg)?;
+			self.cg_check_clusters(u64::from(i), &cg)?;
 		}
 		log::info!("OK");
 		Ok(())

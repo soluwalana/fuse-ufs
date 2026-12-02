@@ -157,7 +157,137 @@ fn fragment_runs_do_not_cross_block_boundaries() {
 	assert_eq!(find_free_fragments(&[0b00000011], 8, 2, 1), None);
 }
 
+// The final histogram bucket includes every run at least as long as cap.
+fn cluster_runs(map: &[u8], count: usize, cap: usize) -> Vec<u32> {
+	let mut sums = vec![0; cap + 1];
+	let mut run = 0;
+	for i in 0..count {
+		if map[i / 8] & (1 << (i % 8)) != 0 {
+			run += 1;
+		} else if run != 0 {
+			sums[run.min(cap)] += 1;
+			run = 0;
+		}
+	}
+	if run != 0 {
+		sums[run.min(cap)] += 1;
+	}
+	sums
+}
+
+// Native ffs_clusteracct merges or splits neighboring free runs. Only
+// distances up to cap matter, even for very long runs.
+fn cluster_delta(
+	map: &[u8],
+	count: usize,
+	cap: usize,
+	block: usize,
+	free: bool,
+) -> IoResult<Vec<i32>> {
+	let bit = |i: usize| map[i / 8] & (1 << (i % 8)) != 0;
+	if block >= count || bit(block) == free {
+		return Err(err!(EIO));
+	}
+	let left = (0..block).rev().take(cap).take_while(|&i| bit(i)).count();
+	let right = (block + 1..count).take(cap).take_while(|&i| bit(i)).count();
+	let mut delta = vec![0; cap + 1];
+	let sign = if free { 1 } else { -1 };
+	delta[(left + right + 1).min(cap)] += sign;
+	if left != 0 {
+		delta[left] -= sign;
+	}
+	if right != 0 {
+		delta[right] -= sign;
+	}
+	Ok(delta)
+}
+
 impl<R: Backend> Ufs<R> {
+	// Summary slot zero may overlap the fragment bitmap on native UFS.
+	// Only slots 1..=cap are meaningful and may ever be written.
+	fn cluster_layout(&self, cg: &CylGroup) -> IoResult<Option<(usize, usize, u64, u64)>> {
+		let sb = &self.superblock;
+		if sb.contigsumsize == 0 {
+			return Ok(None);
+		}
+		let cap = usize::try_from(sb.contigsumsize).map_err(|_| err!(EIO))?;
+		let count = cg.nclusterblks as usize;
+		let sum = u64::from(cg.clustersumoff);
+		let map = u64::from(cg.clusteroff);
+		let free_end = u64::from(cg.freeoff) + (sb.fpg as u64).div_ceil(8);
+		let limit = u64::try_from(sb.cgsize).map_err(|_| err!(EIO))?;
+		if sb.frag <= 0 || count != cg.ndblk as usize / sb.frag as usize ||
+			!sum.is_multiple_of(4) || sum + 4 < free_end ||
+			map != sum + (cap as u64 + 1) * 4 ||
+			map + (count as u64).div_ceil(8) > u64::from(cg.nextfreeoff) ||
+			u64::from(cg.nextfreeoff) > limit || limit > sb.bsize as u64
+		{
+			return Err(err!(EIO));
+		}
+		Ok(Some((cap, count, sum, map)))
+	}
+
+	pub(super) fn cg_check_clusters(&mut self, idx: u64, cg: &CylGroup) -> IoResult<()> {
+		let Some((cap, count, sum, map)) = self.cluster_layout(cg)? else { return Ok(()); };
+		let cgo = self.cg_addr(idx);
+		let frag = self.superblock.frag as usize;
+		let mut bitmap = vec![0u8; (cg.ndblk as usize).div_ceil(8)];
+		self.file.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
+		let mut clusters = vec![0u8; count.div_ceil(8)];
+		self.file.read_at(cgo + map, &mut clusters)?;
+		let full = ((1u16 << frag) - 1) as u8;
+		for block in 0..count {
+			let start = block * frag;
+			let free = (bitmap[start / 8] >> (start % 8)) & full == full;
+			if free != (clusters[block / 8] & (1 << (block % 8)) != 0) {
+				log::error!("CG{idx}: cluster bitmap differs from fragment bitmap");
+				return Err(err!(EIO));
+			}
+		}
+		let expected = cluster_runs(&clusters, count, cap);
+		for (i, &n) in expected.iter().enumerate().skip(1) {
+			if self.file.decode_at::<u32>(cgo + sum + i as u64 * 4)? != n {
+				log::error!("CG{idx}: invalid cluster run summary");
+				return Err(err!(EIO));
+			}
+		}
+		Ok(())
+	}
+
+	fn cg_update_cluster(&mut self, cgo: u64, cg: &CylGroup, local: u64, free: bool) -> IoResult<()> {
+		let Some((cap, count, sum, map)) = self.cluster_layout(cg)? else { return Ok(()); };
+		let block = (local / self.superblock.frag as u64) as usize;
+		if block >= count {
+			return Err(err!(EIO));
+		}
+		// Read only the bounded window needed to find adjacent runs.
+		let first = block.saturating_sub(cap) / 8;
+		let last = (block + cap + 1).min(count).div_ceil(8);
+		let mut bitmap = vec![0u8; last - first];
+		self.file.read_at(cgo + map + first as u64, &mut bitmap)?;
+		let local = block - first * 8;
+		let n = (count - first * 8).min(bitmap.len() * 8);
+		let delta = cluster_delta(&bitmap, n, cap, local, free)?;
+		let mut changes = Vec::new();
+		for (i, &change) in delta.iter().enumerate().skip(1) {
+			if change == 0 {
+				continue;
+			}
+			let addr = cgo + sum + i as u64 * 4;
+			let old: u32 = self.file.decode_at(addr)?;
+			let next = old.checked_add_signed(change).ok_or_else(|| err!(EIO))?;
+			changes.push((addr, next));
+		}
+		let mask = 1u8 << (local % 8);
+		let byte = &mut bitmap[local / 8];
+		*byte = if free { *byte | mask } else { *byte & !mask };
+		self.file.encode_at(cgo + map + block as u64 / 8, byte)?;
+		for (addr, next) in changes {
+			self.file.encode_at(addr, &next)?;
+		}
+		Ok(())
+	}
+
 	// Audit rather than silently repair pre-existing inconsistencies.
 	// This is called once at writable mount, not on every allocation.
 	pub(super) fn cg_check_fragments(&mut self, idx: u64, cg: &CylGroup) -> IoResult<()> {
@@ -319,6 +449,9 @@ impl<R: Backend> Ufs<R> {
 
 		// No on-disk changes until the entire transition has been validated.
 		// I/O failure rollback and durable ordering are separate roadmap items.
+		if db == 1 {
+			self.cg_update_cluster(cgo, &cg, start, true)?;
+		}
 		self.file.encode_at(off, &(byte | (mask << shift)))?;
 		self.write_cg_accounting(cgi, &cg)?;
 		self.update_sb(|sb| {
@@ -367,6 +500,10 @@ impl<R: Backend> Ufs<R> {
 				if global >= size || frag > size - global {
 					return Err(err!(EIO));
 				}
+				if self.superblock.cstotal.nbfree <= 0 {
+					return Err(err!(EIO));
+				}
+				self.cg_update_cluster(cgo, &cg, bno, false)?;
 				self.cg_setblock(cgo, &cg, bno, false)?;
 				cg.cs.nbfree -= 1;
 				cg.rotor = bno as u32;
@@ -742,5 +879,79 @@ fn exhaustive_fragment_histogram_transitions() {
 				}
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+#[test]
+fn exhaustive_cluster_split_and_merge() {
+	for count in 1..=8usize {
+		for cap in 1..=8 {
+			for bits in 0..(1u16 << count) {
+				let map = [bits as u8];
+				let before = cluster_runs(&map, count, cap);
+				for block in 0..count {
+					let free = bits & (1 << block) == 0;
+					let delta = cluster_delta(&map, count, cap, block, free).unwrap();
+					let after = cluster_runs(&[(bits ^ (1 << block)) as u8], count, cap);
+					for i in 1..=cap {
+						assert_eq!(before[i].checked_add_signed(delta[i]), Some(after[i]));
+					}
+				}
+			}
+		}
+	}
+}
+
+#[cfg(test)]
+#[test]
+fn cluster_metadata_tracks_full_block_transitions() {
+	use crate::ufs::testfs::{image, superblock};
+	for config in [Config::little(), Config::big()] {
+		let mut sb = superblock();
+		let fs = sb.fsize as u64;
+		let bs = sb.bsize as u64;
+		sb.cgsize = sb.fsize;
+		sb.contigsumsize = 4;
+		sb.cstotal.nbfree = 3;
+		let cgo = sb.cblkno as u64 * fs;
+		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+		cg.magic = CG_MAGIC;
+		cg.ndblk = 256;
+		cg.freeoff = 1024;
+		cg.clustersumoff = 1052; // slot zero aliases the end of free map
+		cg.clusteroff = 1072;
+		cg.nextfreeoff = 1076;
+		cg.nclusterblks = 32;
+		cg.cs.nbfree = 3;
+		let sum = cgo + u64::from(cg.clustersumoff);
+		let map = cgo + u64::from(cg.clusteroff);
+		let mut img = image(&sb);
+		let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
+		d.encode_at(cgo, &cg).unwrap();
+		d.write_at(cgo + 1024 + 8, &[0xff; 3]).unwrap();
+		d.write_at(map + 1, &[7]).unwrap();
+		d.encode_at(sum + 12, &1u32).unwrap();
+		let mut ufs = Ufs {
+			pins: Default::default(),
+			file: Decoder::new(BlockReader::new(Cursor::new(img), fs as usize, true), config),
+			superblock: sb,
+		};
+		let check = |ufs: &mut Ufs<Cursor<Vec<u8>>>, blocks| {
+			let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+			assert_eq!(cg.cs.nbfree, blocks);
+			ufs.cg_check_fragments(0, &cg).unwrap();
+			ufs.cg_check_clusters(0, &cg).unwrap();
+		};
+		check(&mut ufs, 3);
+		let first = ufs.blk_alloc_full().unwrap().get();
+		assert_eq!(first, 64);
+		check(&mut ufs, 2);
+		ufs.blk_free(first + 1, bs - fs).unwrap();
+		check(&mut ufs, 2);
+		ufs.blk_free(first, fs).unwrap();
+		check(&mut ufs, 3);
+		assert_eq!(ufs.file.decode_at::<u8>(map + 1).unwrap(), 7);
+		assert_eq!(ufs.file.decode_at::<u32>(sum + 12).unwrap(), 1);
 	}
 }
