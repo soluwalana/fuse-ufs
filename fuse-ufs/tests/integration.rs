@@ -224,17 +224,16 @@ fn harness_rw(img: &Path) -> Harness {
 }
 
 fn umount(path: &Path) -> Result<Output, Error> {
-	let mut cmd = cfg_if! {
+	cfg_if! {
 		if #[cfg(target_os = "openbsd")] {
-			sudo("umount")
+			let mut cmd = sudo("umount");
 		} else if #[cfg(all(target_os = "linux", target_env = "musl"))] {
 			let mut cmd = Command::new("fusermount3");
 			cmd.arg("-u");
-			cmd
 		} else {
-			Command::new("umount")
+			let mut cmd = Command::new("umount");
 		}
-	};
+	}
 	cmd.env("LC_ALL", "C").arg(path).output()
 }
 
