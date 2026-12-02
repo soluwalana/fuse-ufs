@@ -626,7 +626,9 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub fn inode_truncate(&mut self, inr: InodeNum, new_size: u64) -> IoResult<()> {
-		self.mutation("inode_truncate", |fs| fs.inode_truncate_inner(inr, new_size))
+		self.mutation("inode_truncate", |fs| {
+			fs.inode_truncate_inner(inr, new_size)
+		})
 	}
 
 	fn inode_truncate_inner(&mut self, inr: InodeNum, new_size: u64) -> IoResult<()> {

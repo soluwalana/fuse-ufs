@@ -277,7 +277,9 @@ impl Filesystem for Fs {
 			let inr = transino(inr)?;
 			let mut buffer = vec![0u8; size as usize];
 			let offset = u64::try_from(offset).map_err(|_| err!(EINVAL))?;
-			let n = self.ufs.inode_read_with_access(inr, offset, &mut buffer, self.atime)?;
+			let n = self
+				.ufs
+				.inode_read_with_access(inr, offset, &mut buffer, self.atime)?;
 			buffer.truncate(n);
 			Ok(buffer)
 		};

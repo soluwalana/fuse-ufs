@@ -421,7 +421,9 @@ impl<R: Backend> Ufs<R> {
 		replace: bool,
 		clear_sgid: bool,
 	) -> IoResult<()> {
-		self.mutation("acl_set", |fs| fs.acl_set_inner(inr, name, value, create, replace, clear_sgid))
+		self.mutation("acl_set", |fs| {
+			fs.acl_set_inner(inr, name, value, create, replace, clear_sgid)
+		})
 	}
 
 	fn acl_set_inner(
@@ -485,7 +487,9 @@ impl<R: Backend> Ufs<R> {
 		if super::acl::native_acl_name(name.as_encoded_bytes()).is_some() {
 			return self.acl_set(inr, name, value, create, replace, false);
 		}
-		self.mutation("xattr_set", |fs| fs.xattr_set_inner(inr, name, value, create, replace))
+		self.mutation("xattr_set", |fs| {
+			fs.xattr_set_inner(inr, name, value, create, replace)
+		})
 	}
 
 	fn xattr_set_inner(

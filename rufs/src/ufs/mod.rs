@@ -384,7 +384,8 @@ impl<R: Backend> Ufs<R> {
 		let result = self.file.inner_mut().commit_staged();
 		log::info!(
 			"writeback_commit reason={reason} bytes={bytes} limit={limit} elapsed_ms={} success={}",
-			start.elapsed().as_millis(), result.is_ok()
+			start.elapsed().as_millis(),
+			result.is_ok()
 		);
 		if result.is_err() {
 			self.fail_write_session();
@@ -392,7 +393,11 @@ impl<R: Backend> Ufs<R> {
 		result
 	}
 
-	fn mutation<T>(&mut self, reason: &str, op: impl FnOnce(&mut Self) -> IoResult<T>) -> IoResult<T> {
+	fn mutation<T>(
+		&mut self,
+		reason: &str,
+		op: impl FnOnce(&mut Self) -> IoResult<T>,
+	) -> IoResult<T> {
 		self.commit_pending_for(reason)?;
 		self.mutation_unfenced(op)
 	}

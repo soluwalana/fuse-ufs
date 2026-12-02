@@ -13,12 +13,7 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	/// Read data from an inode.
-	pub fn inode_read(
-		&mut self,
-		inr: InodeNum,
-		offset: u64,
-		buffer: &mut [u8],
-	) -> IoResult<usize> {
+	pub fn inode_read(&mut self, inr: InodeNum, offset: u64, buffer: &mut [u8]) -> IoResult<usize> {
 		self.inode_read_with_access(inr, offset, buffer, None)
 	}
 
@@ -208,7 +203,12 @@ impl<R: Backend> Ufs<R> {
 		self.inode_touch_access_loaded(inr, ino, strict)
 	}
 
-	fn inode_touch_access_loaded(&mut self, inr: InodeNum, mut ino: Inode, strict: bool) -> IoResult<()> {
+	fn inode_touch_access_loaded(
+		&mut self,
+		inr: InodeNum,
+		mut ino: Inode,
+		strict: bool,
+	) -> IoResult<()> {
 		let now = std::time::SystemTime::now();
 		let atime = ino.atime();
 		if strict ||

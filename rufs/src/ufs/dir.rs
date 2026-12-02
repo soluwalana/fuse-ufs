@@ -656,7 +656,9 @@ impl<R: Backend> Ufs<R> {
 		s_name: &OsStr,
 		replace: bool,
 	) -> IoResult<InodeNum> {
-		self.mutation("rename", |fs| fs.rename_inner(d_dinr, d_name, s_dinr, s_name, replace))
+		self.mutation("rename", |fs| {
+			fs.rename_inner(d_dinr, d_name, s_dinr, s_name, replace)
+		})
 	}
 
 	fn rename_inner(
@@ -790,7 +792,9 @@ impl<R: Backend> Ufs<R> {
 		uid: u32,
 		gid: u32,
 	) -> IoResult<InodeAttr> {
-		self.mutation("mknod", |fs| fs.mknod_inner(dinr, name, kind, perm, uid, gid))
+		self.mutation("mknod", |fs| {
+			fs.mknod_inner(dinr, name, kind, perm, uid, gid)
+		})
 	}
 
 	fn mknod_inner(

@@ -473,10 +473,10 @@ fn relatime_noop_read_does_not_commit_unrelated_append() {
 		let bs = sb.bsize as usize;
 		let inr = InodeNum::ROOT;
 		let mut ufs = Ufs {
-			profile: Profile::Ufs2,
-			session: Default::default(),
-			pins: Default::default(),
-			file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			profile:    Profile::Ufs2,
+			session:    Default::default(),
+			pins:       Default::default(),
+			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 			superblock: sb,
 		};
 		ufs.set_writeback_limit(128 * 1024 * 1024).unwrap();
@@ -486,17 +486,23 @@ fn relatime_noop_read_does_not_commit_unrelated_append() {
 		let mut ino = ufs.read_inode(inr).unwrap();
 		ino.set_atime(std::time::SystemTime::now() + std::time::Duration::from_secs(60));
 		ufs.write_inode(inr, &ino).unwrap();
-		ufs.inode_write(inr, offset + bs as u64, &vec![2; bs]).unwrap();
+		ufs.inode_write(inr, offset + bs as u64, &vec![2; bs])
+			.unwrap();
 		assert!(ufs.file.inner().has_staged_writes());
 		let generation = ufs.file.inner().write_epoch();
 		let mut out = vec![0; 2 * bs];
-		assert_eq!(ufs.inode_read_with_access(inr, offset, &mut out, Some(false)).unwrap(), out.len());
+		assert_eq!(
+			ufs.inode_read_with_access(inr, offset, &mut out, Some(false))
+				.unwrap(),
+			out.len()
+		);
 		assert_eq!(&out[..bs], vec![1; bs].as_slice());
 		assert_eq!(&out[bs..], vec![2; bs].as_slice());
 		ufs.inode_touch_access(inr, false).unwrap();
 		assert_eq!(ufs.file.inner().write_epoch(), generation);
 		assert!(ufs.file.inner().has_staged_writes());
-		ufs.inode_read_with_access(inr, offset, &mut out, Some(true)).unwrap();
+		ufs.inode_read_with_access(inr, offset, &mut out, Some(true))
+			.unwrap();
 		assert!(!ufs.file.inner().has_staged_writes());
 		assert_ne!(ufs.file.inner().write_epoch(), generation);
 	}

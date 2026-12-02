@@ -42,7 +42,7 @@ pub struct BlockReader<T: Backend> {
 	write_failed:    bool,
 	write_epoch:     u64,
 	// Only a successful durability fence advances this generation.
-	durable_epoch: std::cell::Cell<u64>,
+	durable_epoch:   std::cell::Cell<u64>,
 	staged:          Option<WriteEpoch>,
 	writeback_limit: usize,
 	// File-backed images require a real durability fence; memory fixtures
@@ -319,8 +319,10 @@ impl<T: Backend> BlockReader<T> {
 	/// since a successful fence and there is no pending overlay.
 	pub(crate) fn needs_sync(&self) -> IoResult<bool> {
 		self.check_write_state()?;
-		Ok(self.rw && (self.dirty || self.staged.is_some() ||
-			self.write_epoch != self.durable_epoch.get()))
+		Ok(self.rw &&
+			(self.dirty ||
+				self.staged.is_some() ||
+				self.write_epoch != self.durable_epoch.get()))
 	}
 
 	pub(crate) fn write_epoch(&self) -> u64 {
