@@ -186,7 +186,9 @@ impl<R: Backend> Ufs<R> {
 		let frag = sb.frag as u64;
 		let fpg = sb.fpg as u64;
 		let fs_size = sb.size as u64;
-		if !matches!(frag, 1 | 2 | 4 | 8) || fpg == 0 || !fpg.is_multiple_of(frag) ||
+		if !matches!(frag, 1 | 2 | 4 | 8) ||
+			fpg == 0 ||
+			!fpg.is_multiple_of(frag) ||
 			!valid_free_extent(bno, size, fs, bs, frag)
 		{
 			return Err(err!(EIO));
@@ -204,8 +206,10 @@ impl<R: Backend> Ufs<R> {
 		let mut cg: CylGroup = self.file.decode_at(cgo)?;
 		let local = bno % fpg;
 		let ndblk = cg.ndblk as u64;
-		if cg.magic != CG_MAGIC || ndblk > fpg ||
-			ndblk > fs_size - cgi * fpg || local + count > ndblk ||
+		if cg.magic != CG_MAGIC ||
+			ndblk > fpg ||
+			ndblk > fs_size - cgi * fpg ||
+			local + count > ndblk ||
 			u64::from(cg.freeoff) + ndblk.div_ceil(8) > bs
 		{
 			return Err(err!(EIO));
@@ -534,12 +538,7 @@ mod reclamation_tests {
 
 	// A single cylinder group with allocated data except for the given bitmap
 	// byte at fragments 248..256. Padding bits deliberately remain unmasked.
-	fn fixture(
-		config: Config,
-		frag: u64,
-		end: u64,
-		byte: u8,
-	) -> (Ufs<Cursor<Vec<u8>>>, u64, u64) {
+	fn fixture(config: Config, frag: u64, end: u64, byte: u8) -> (Ufs<Cursor<Vec<u8>>>, u64, u64) {
 		let mut sb = superblock();
 		sb.frag = frag as i32;
 		sb.bsize = sb.fsize * sb.frag;
@@ -577,7 +576,7 @@ mod reclamation_tests {
 		d.encode_at(off, &byte).unwrap();
 		(
 			Ufs {
-				file: Decoder::new(
+				file:       Decoder::new(
 					BlockReader::new(Cursor::new(img), fs as usize, true),
 					config,
 				),
@@ -606,12 +605,18 @@ mod reclamation_tests {
 					assert_eq!(ufs.superblock.cstotal.nbfree, i64::from(cg.cs.nbfree));
 					assert_eq!(ufs.superblock.cstotal.nffree, i64::from(cg.cs.nffree));
 				}
-				assert_eq!(ufs.blk_free(248, fs).unwrap_err().raw_os_error(), Some(libc::EIO));
+				assert_eq!(
+					ufs.blk_free(248, fs).unwrap_err().raw_os_error(),
+					Some(libc::EIO)
+				);
 				// Full-block release must preserve other blocks in the same byte.
 				if frag < 8 {
 					ufs.blk_free(248 + frag, frag * fs).unwrap();
 					assert_eq!(ufs.superblock.cstotal.nbfree, 2);
-					assert_eq!(ufs.file.decode_at::<u8>(off).unwrap(), ((1u16 << (2 * frag)) - 1) as u8);
+					assert_eq!(
+						ufs.file.decode_at::<u8>(off).unwrap(),
+						((1u16 << (2 * frag)) - 1) as u8
+					);
 				}
 			}
 		}
@@ -631,7 +636,10 @@ mod reclamation_tests {
 			assert_eq!(ufs.superblock.cstotal.nbfree, 0);
 			assert_eq!(ufs.superblock.cstotal.nffree, 5);
 			for (bno, size) in [(253, fs), (252, 2 * fs), (248, 8 * fs), (248, fs)] {
-				assert_eq!(ufs.blk_free(bno, size).unwrap_err().raw_os_error(), Some(libc::EIO));
+				assert_eq!(
+					ufs.blk_free(bno, size).unwrap_err().raw_os_error(),
+					Some(libc::EIO)
+				);
 			}
 			assert_eq!(ufs.file.decode_at::<u8>(off).unwrap(), 0xff);
 			assert_eq!(ufs.superblock.cstotal.nffree, 5);
@@ -643,10 +651,16 @@ mod reclamation_tests {
 		let (mut ufs, cgo, off) = fixture(Config::little(), 8, 256, 0xfe);
 		let fs = ufs.superblock.fsize as u64;
 		// Cannot free a full block when some of its fragments are already free.
-		assert_eq!(ufs.blk_free(248, 8 * fs).unwrap_err().raw_os_error(), Some(libc::EIO));
+		assert_eq!(
+			ufs.blk_free(248, 8 * fs).unwrap_err().raw_os_error(),
+			Some(libc::EIO)
+		);
 		// An inconsistent total must be caught before changing the bitmap.
 		ufs.superblock.cstotal.nffree = 0;
-		assert_eq!(ufs.blk_free(248, fs).unwrap_err().raw_os_error(), Some(libc::EIO));
+		assert_eq!(
+			ufs.blk_free(248, fs).unwrap_err().raw_os_error(),
+			Some(libc::EIO)
+		);
 		let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
 		assert_eq!(ufs.file.decode_at::<u8>(off).unwrap(), 0xfe);
 		assert_eq!(cg.cs.nbfree, 0);

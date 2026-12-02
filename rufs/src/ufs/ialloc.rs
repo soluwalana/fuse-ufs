@@ -865,15 +865,19 @@ fn unlink_reclaims_data_and_external_attributes() {
 		ufs.inode_write(inr, 0, b"first").unwrap();
 		ufs.inode_write(neighbor, 0, b"neighbor").unwrap();
 		// Promote the first file, then add a single-indirect data block.
-		ufs.inode_write(inr, UFS_NDADDR as u64 * bs, b"indirect").unwrap();
-		ufs.xattr_set(inr, std::ffi::OsStr::new("user.test"), b"attribute", true, false)
+		ufs.inode_write(inr, UFS_NDADDR as u64 * bs, b"indirect")
 			.unwrap();
+		ufs.xattr_set(
+			inr,
+			std::ffi::OsStr::new("user.test"),
+			b"attribute",
+			true,
+			false,
+		)
+		.unwrap();
 
 		ufs.inode_bump(inr).unwrap();
-		let before = (
-			ufs.superblock.cstotal.nbfree,
-			ufs.superblock.cstotal.nffree,
-		);
+		let before = (ufs.superblock.cstotal.nbfree, ufs.superblock.cstotal.nffree);
 		ufs.inode_free(inr).unwrap();
 		assert_eq!(
 			(ufs.superblock.cstotal.nbfree, ufs.superblock.cstotal.nffree),
