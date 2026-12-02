@@ -446,7 +446,8 @@ impl<R: Backend> Ufs<R> {
 
 		// The on-disk summary table is separate from the superblock and
 		// cylinder group headers. Validate its location before any mutation.
-		self.cg_summary_base()?;
+		let summary = self.cg_summary_base()?;
+		let mut totals = [0i64; 4];
 		// check that all cylgroups are ok.
 		for i in 0..self.superblock.ncg {
 			let addr = self.cg_addr(i as u64);
@@ -458,9 +459,63 @@ impl<R: Backend> Ufs<R> {
 			self.verify_cg_hash(u64::from(i), &cg)?;
 			self.cg_check_fragments(u64::from(i), &cg)?;
 			self.cg_check_clusters(u64::from(i), &cg)?;
+			if let Some(base) = summary {
+				let counts = self.cg_check_inode_summary(u64::from(i), &cg, base)?;
+				for (total, count) in totals.iter_mut().zip(counts) {
+					*total = total.checked_add(i64::from(count)).ok_or_else(|| err!(EIO))?;
+				}
+			}
+		}
+		if summary.is_some() {
+			let cs = &self.superblock.cstotal;
+			if totals != [cs.ndir, cs.nbfree, cs.nifree, cs.nffree] {
+				log::error!("global allocation summary differs from cylinder groups; native fsck required");
+				return Err(err!(EIO));
+			}
 		}
 		log::info!("OK");
 		Ok(())
+	}
+
+	// Native fsck_ffs pass5 compares the per-group summaries, inode map,
+	// and global totals. This inexpensive audit deliberately does not
+	// reconstruct ownership or repair a damaged filesystem.
+	fn cg_check_inode_summary(&mut self, idx: u64, cg: &CylGroup, summary: u64) -> IoResult<[i32; 4]> {
+		let ipg = u64::from(self.superblock.ipg);
+		let inopb = u64::from(self.superblock.inopb);
+		let cgo = self.cg_addr(idx);
+		let len = ipg.div_ceil(8);
+		let initialized = u64::from(cg.initediblk);
+		if u64::from(cg.cgx) != idx || u64::from(cg.niblk) != ipg ||
+			inopb == 0 || initialized > ipg || !initialized.is_multiple_of(inopb) ||
+			u64::from(cg.iusedoff) < 168 ||
+			u64::from(cg.iusedoff) + len > u64::from(cg.freeoff) ||
+			u64::from(cg.freeoff) > self.superblock.bsize as u64
+		{
+			return Err(err!(EIO));
+		}
+		let mut bitmap = vec![0; len as usize];
+		self.file.read_at(cgo + u64::from(cg.iusedoff), &mut bitmap)?;
+		let mut used = 0i64;
+		for n in 0..ipg {
+			let allocated = bitmap[(n / 8) as usize] & (1 << (n % 8)) != 0;
+			if allocated && n >= initialized || idx == 0 && n < 2 && !allocated {
+				return Err(err!(EIO));
+			}
+			used += i64::from(allocated);
+		}
+		let cs = &cg.cs;
+		let counts = [cs.ndir, cs.nbfree, cs.nifree, cs.nffree];
+		let disk: Csum = self.file.decode_at(summary + idx * 16)?;
+		if counts.iter().any(|&n| n < 0) ||
+			i64::from(cs.nifree) != ipg as i64 - used ||
+			i64::from(cs.ndir) > used ||
+			counts != [disk.ndir, disk.nbfree, disk.nifree, disk.nffree]
+		{
+			log::error!("CG{idx}: inconsistent inode bitmap or cylinder group summary; native fsck required");
+			return Err(err!(EIO));
+		}
+		Ok(counts)
 	}
 
 	// Native fsck_ffs pass1 reserves [cgbase,cgdmin) in group zero,
@@ -865,6 +920,53 @@ mod t {
 			assert_eq!(disk.clean, 0);
 			ufs.session.set(WriteSession::Idle);
 			assert!(ufs.begin_write_session().is_err());
+		}
+	}
+
+	#[test]
+	fn interrupted_accounting_is_detected_even_with_valid_hashes() {
+		for config in [Config::little(), Config::big()] {
+			let mut sb = superblock();
+			sb.csaddr = 56;
+			sb.cssize = sb.fsize;
+			sb.cstotal.nifree = 253;
+			sb.cstotal.ndir = 1;
+			let fs = sb.fsize as u64;
+			let cgo = sb.cblkno as u64 * fs;
+			let summary = sb.csaddr as u64 * fs;
+			let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+			cg.magic = CG_MAGIC;
+			cg.niblk = sb.ipg;
+			cg.initediblk = sb.ipg;
+			cg.ndblk = sb.fpg as u32;
+			cg.iusedoff = 512;
+			cg.freeoff = 1024;
+			cg.cs.nifree = 253;
+			cg.cs.ndir = 1;
+			let mut img = image(&sb);
+			let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
+			d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
+			d.encode_at(sb.sblkno as u64 * fs, &sb).unwrap();
+			d.encode_at(cgo, &cg).unwrap();
+			d.encode_at(cgo + 512, &7u8).unwrap();
+			d.encode_at(summary, &cg.cs).unwrap();
+			let mut ufs = Ufs {
+				session: Default::default(),
+				pins: Default::default(),
+				file: Decoder::new(BlockReader::new(Cursor::new(img), fs as usize, true), config),
+				superblock: sb,
+			};
+			ufs.check().unwrap();
+			ufs.file.encode_at(summary + 8, &252i32).unwrap();
+			assert!(ufs.check().is_err());
+			ufs.file.encode_at(summary + 8, &253i32).unwrap();
+			ufs.file.encode_at(cgo + 512, &15u8).unwrap();
+			assert!(ufs.check().is_err());
+			ufs.file.encode_at(cgo + 512, &7u8).unwrap();
+			ufs.update_sb(|sb| sb.cstotal.nifree -= 1).unwrap();
+			assert!(ufs.check().is_err());
+			ufs.update_sb(|sb| sb.cstotal.nifree += 1).unwrap();
+			ufs.check().unwrap();
 		}
 	}
 
