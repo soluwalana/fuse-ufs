@@ -108,6 +108,17 @@ fn find_free_fragments(bitmap: &[u8], ndblk: u64, frag: u64, count: u64) -> Opti
 	None
 }
 
+#[cfg(test)]
+#[test]
+fn fragment_runs_do_not_cross_block_boundaries() {
+	assert_eq!(find_free_fragments(&[0xff, 0b11110000], 16, 8, 3), Some(12));
+	assert_eq!(find_free_fragments(&[0b11110000, 0b00001111], 16, 8, 5), None);
+	assert_eq!(find_free_fragments(&[0b11111100], 5, 8, 4), None);
+	assert_eq!(find_free_fragments(&[0b11111100], 5, 8, 3), Some(2));
+	assert_eq!(find_free_fragments(&[0b11000010], 8, 4, 2), Some(6));
+	assert_eq!(find_free_fragments(&[0b00000011], 8, 2, 1), None);
+}
+
 impl<R: Backend> Ufs<R> {
 	/// See /sys/ufs/ffs/ffs_subr.c: ffs_isblock()
 	fn cg_isfreeblock(&mut self, cgo: u64, cg: &CylGroup, bno: u64) -> IoResult<bool> {

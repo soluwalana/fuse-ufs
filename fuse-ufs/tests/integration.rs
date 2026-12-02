@@ -632,6 +632,32 @@ fn new_file(#[case] harness: Harness) {
 }
 
 #[apply(all_images_rw)]
+fn fragment_growth(#[case] harness: Harness) {
+	let d = &harness.d;
+	let path = d.path().join("fragment-first");
+	let neighbor = d.path().join("fragment-neighbor");
+	let fs = nix::sys::statvfs::statvfs(d.path()).unwrap().fragment_size() as usize;
+	let mut first = mkfile(&path);
+	first.write_all(b"abc").unwrap();
+	mkfile(&neighbor).write_all(b"neighbor").unwrap();
+
+	// Write across a fragment boundary, leaving a zero-filled gap.
+	first.seek(SeekFrom::Start(fs as u64)).unwrap();
+	first.write_all(b"d").unwrap();
+	let mut expected = vec![0; fs + 1];
+	expected[..3].copy_from_slice(b"abc");
+	expected[fs] = b'd';
+	assert_eq!(fs::read(&path).unwrap(), expected);
+
+	// Truncate and regrow inside the same block without exposing old bytes.
+	first.set_len(3).unwrap();
+	first.set_len((fs + 1) as u64).unwrap();
+	expected[fs] = 0;
+	assert_eq!(fs::read(&path).unwrap(), expected);
+	assert_eq!(fs::read(&neighbor).unwrap(), b"neighbor");
+}
+
+#[apply(all_images_rw)]
 fn new_dir(#[case] harness: Harness) {
 	let d = &harness.d;
 	let path = d

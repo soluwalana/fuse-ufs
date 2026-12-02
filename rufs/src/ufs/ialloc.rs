@@ -271,10 +271,15 @@ impl<R: Backend> Ufs<R> {
 		let lbn = old_size / bs;
 		let used = old_size % bs;
 		let mut release = None;
-		if used != 0 && lbn < UFS_NDADDR as u64
+		let old_block = if used != 0
+			&& lbn < UFS_NDADDR as u64
 			&& matches!(ino.data, InodeData::Blocks(_))
-			&& let Some(block) = self.inode_resolve_block(inr, ino, lbn)?
 		{
+			self.inode_resolve_block(inr, ino, lbn)?
+		} else {
+			None
+		};
+		if let Some(block) = old_block {
 			let old_alloc = used.next_multiple_of(fs);
 			let new_alloc = (new_size - lbn * bs).min(bs).next_multiple_of(fs);
 			let old_bno = block.get();
@@ -436,7 +441,9 @@ impl<R: Backend> Ufs<R> {
 			if bno != 0 {
 				let old_alloc = self.inode_get_block_size(ino, lbn)? as u64;
 				let new_alloc = used.next_multiple_of(fs);
-				self.file.write_at(bno * fs + used, &vec![0; (new_alloc - used) as usize])?;
+				if new_alloc > used {
+					self.file.write_at(bno * fs + used, &vec![0; (new_alloc - used) as usize])?;
+				}
 				if new_alloc < old_alloc {
 					self.inode_free_block(ino, bno + new_alloc / fs, old_alloc - new_alloc)?;
 				}
