@@ -1462,7 +1462,9 @@ fn cylinder_group_summary_follows_allocator() {
 		sb.cstotal.nifree = 253;
 		let cga = sb.cblkno as u64 * fs;
 		let summary = sb.csaddr as u64 * fs;
-		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
+			.decode()
+			.unwrap();
 		cg.magic = CG_MAGIC;
 		cg.ndblk = sb.fpg as u32;
 		cg.niblk = sb.ipg;
@@ -1477,20 +1479,30 @@ fn cylinder_group_summary_follows_allocator() {
 		d.encode_at(cga, &cg).unwrap();
 		d.encode_at(cga + u64::from(cg.iusedoff), &7u8).unwrap();
 		for bno in [64u64, 72, 80, 88] {
-			d.encode_at(cga + u64::from(cg.freeoff) + bno / 8, &0xffu8).unwrap();
+			d.encode_at(cga + u64::from(cg.freeoff) + bno / 8, &0xffu8)
+				.unwrap();
 		}
 		d.write_at(summary, &vec![0xa5; fs as usize]).unwrap();
 		d.encode_at(summary, &cg.cs).unwrap();
 		let mut ufs = Ufs {
-			pins: Default::default(),
-			file: Decoder::new(BlockReader::new(Cursor::new(img), fs as usize, true), config),
+			pins:       Default::default(),
+			file:       Decoder::new(
+				BlockReader::new(Cursor::new(img), fs as usize, true),
+				config,
+			),
 			superblock: sb,
 		};
 		let check = |ufs: &mut Ufs<Cursor<Vec<u8>>>, blocks, frags, inodes| {
 			let cg: CylGroup = ufs.file.decode_at(cga).unwrap();
 			let sum: Csum = ufs.file.decode_at(summary).unwrap();
-			assert_eq!((sum.nbfree, sum.nffree, sum.nifree), (blocks, frags, inodes));
-			assert_eq!((cg.cs.nbfree, cg.cs.nffree, cg.cs.nifree), (blocks, frags, inodes));
+			assert_eq!(
+				(sum.nbfree, sum.nffree, sum.nifree),
+				(blocks, frags, inodes)
+			);
+			assert_eq!(
+				(cg.cs.nbfree, cg.cs.nffree, cg.cs.nifree),
+				(blocks, frags, inodes)
+			);
 			assert_eq!(ufs.superblock.cstotal.nbfree, i64::from(blocks));
 			assert_eq!(ufs.superblock.cstotal.nffree, i64::from(frags));
 			assert_eq!(ufs.superblock.cstotal.nifree, i64::from(inodes));

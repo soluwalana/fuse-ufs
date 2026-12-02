@@ -79,7 +79,9 @@ fn main() -> Result<()> {
 		anyhow::bail!("NFSv4 ACL enforcement is unsupported");
 	}
 	if flags & 0x10 != 0 && (rw || !cfg!(all(target_os = "linux", feature = "fuse3"))) {
-		anyhow::bail!("POSIX ACL filesystems currently require read-only Linux FUSE3 with kernel ACL support");
+		anyhow::bail!(
+			"POSIX ACL filesystems currently require read-only Linux FUSE3 with kernel ACL support"
+		);
 	}
 	let mp = &cli.mountpoint;
 	cfg_if! {

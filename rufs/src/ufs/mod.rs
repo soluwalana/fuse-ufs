@@ -284,11 +284,19 @@ impl<R: Backend> Ufs<R> {
 		let fs = sb.fsize as u64;
 		let size = u64::try_from(sb.cssize).map_err(|_| err!(EIO))?;
 		let start = u64::try_from(sb.csaddr).map_err(|_| err!(EIO))?;
-		if fs == 0 || size < u64::from(sb.ncg) * 16 || !size.is_multiple_of(fs) ||
+		if fs == 0 ||
+			size < u64::from(sb.ncg) * 16 ||
+			!size.is_multiple_of(fs) ||
 			start < sb.dblkno as u64 ||
-			start.checked_add(size / fs).is_none_or(|end| end > (sb.fpg as u64).min(sb.size as u64))
+			start
+				.checked_add(size / fs)
+				.is_none_or(|end| end > (sb.fpg as u64).min(sb.size as u64))
 		{
-			log::error!("invalid cylinder group summary area: csaddr={}, cssize={}", sb.csaddr, sb.cssize);
+			log::error!(
+				"invalid cylinder group summary area: csaddr={}, cssize={}",
+				sb.csaddr,
+				sb.cssize
+			);
 			return Err(err!(EIO));
 		}
 		Ok(Some(start.checked_mul(fs).ok_or_else(|| err!(EIO))?))

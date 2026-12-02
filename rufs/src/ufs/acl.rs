@@ -23,7 +23,11 @@ pub(super) fn native_acl_name(name: &[u8]) -> Option<(&'static [u8], bool)> {
 
 // A canonical Linux ACL; the inode's mode is authoritative for the owner,
 // mask (or owning group if no mask), and other entries of an access ACL.
-pub(super) fn translate_native_acl(value: &[u8], config: Config, mode: Option<u16>) -> IoResult<Vec<u8>> {
+pub(super) fn translate_native_acl(
+	value: &[u8],
+	config: Config,
+	mode: Option<u16>,
+) -> IoResult<Vec<u8>> {
 	if value.len() != OLDACL_SIZE {
 		return Err(err!(EIO));
 	}
@@ -42,7 +46,8 @@ pub(super) fn translate_native_acl(value: &[u8], config: Config, mode: Option<u1
 		let perm: u16 = d.decode()?;
 		let _: u16 = d.decode()?; // native alignment padding
 		let tag = u16::try_from(tag).map_err(|_| err!(EIO))?;
-		if !matches!(tag, USER_OBJ | USER | GROUP_OBJ | GROUP | MASK | OTHER) || perm > 7 ||
+		if !matches!(tag, USER_OBJ | USER | GROUP_OBJ | GROUP | MASK | OTHER) ||
+			perm > 7 ||
 			(matches!(tag, USER | GROUP) == (id == UNDEFINED_ID))
 		{
 			return Err(err!(EIO));
@@ -50,8 +55,12 @@ pub(super) fn translate_native_acl(value: &[u8], config: Config, mode: Option<u1
 		entries.push((tag, id, perm));
 	}
 	entries.sort_unstable_by_key(|&(tag, id, _)| (tag, id));
-	if entries.windows(2).any(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1)) ||
-		[USER_OBJ, GROUP_OBJ, OTHER].iter().any(|&tag| !entries.iter().any(|e| e.0 == tag))
+	if entries
+		.windows(2)
+		.any(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1)) ||
+		[USER_OBJ, GROUP_OBJ, OTHER]
+			.iter()
+			.any(|&tag| !entries.iter().any(|e| e.0 == tag))
 	{
 		return Err(err!(EIO));
 	}
@@ -118,9 +127,19 @@ mod t {
 			assert_eq!(default[6], 7);
 			assert_eq!(default[30], 7);
 			assert_eq!(default[38], 7);
-			assert!(translate_native_acl(&data[..data.len()-1], config, None).is_err());
-			assert!(translate_native_acl(&native(config, &[entries[0], entries[1], entries[2], entries[4]]), config, None).is_err());
-			assert!(translate_native_acl(&native(config, &[entries[0], entries[0], entries[2], entries[4]]), config, None).is_err());
+			assert!(translate_native_acl(&data[..data.len() - 1], config, None).is_err());
+			assert!(translate_native_acl(
+				&native(config, &[entries[0], entries[1], entries[2], entries[4]]),
+				config,
+				None
+			)
+			.is_err());
+			assert!(translate_native_acl(
+				&native(config, &[entries[0], entries[0], entries[2], entries[4]]),
+				config,
+				None
+			)
+			.is_err());
 		}
 	}
 }

@@ -60,8 +60,10 @@ fn encode_attributes(attrs: &[Attribute], config: Config, limit: usize) -> IoRes
 	let mut area = Vec::new();
 	let mut seen = HashSet::new();
 	for a in attrs {
-		if a.name.is_empty() || a.name.len() > UFS_EXTATTR_MAXNAMELEN ||
-			a.name.contains(&0) || !seen.insert((a.namespace, a.name.as_slice()))
+		if a.name.is_empty() ||
+			a.name.len() > UFS_EXTATTR_MAXNAMELEN ||
+			a.name.contains(&0) ||
+			!seen.insert((a.namespace, a.name.as_slice()))
 		{
 			return Err(err!(EINVAL));
 		}
@@ -184,14 +186,19 @@ impl<R: Backend> Ufs<R> {
 	pub fn xattr_read(&mut self, inr: InodeNum, name: &OsStr) -> IoResult<Vec<u8>> {
 		let ino = self.read_inode(inr)?;
 		if let Some((native, default)) = super::acl::native_acl_name(name.as_encoded_bytes()) {
-			if self.superblock.flags & 0x10 == 0 || (default && ino.kind() != InodeType::Directory) {
+			if self.superblock.flags & 0x10 == 0 || (default && ino.kind() != InodeType::Directory)
+			{
 				return Err(IoError::from_raw_os_error(crate::ENOATTR));
 			}
 			let attrs = self.xattr_records(inr, &ino)?;
-			let attr = attrs.iter().find(|a| a.namespace == 2 && a.name == native)
+			let attr = attrs
+				.iter()
+				.find(|a| a.namespace == 2 && a.name == native)
 				.ok_or_else(|| IoError::from_raw_os_error(crate::ENOATTR))?;
 			return super::acl::translate_native_acl(
-				&attr.value, self.file.config(), (!default).then_some(ino.mode),
+				&attr.value,
+				self.file.config(),
+				(!default).then_some(ino.mode),
 			);
 		}
 		let data = self.read_xattr(inr, &ino, name.as_encoded_bytes(), |_hdr, data| data.into())?;
@@ -224,7 +231,11 @@ impl<R: Backend> Ufs<R> {
 			let bno = self.check_blkno(inr, ptr as u64, count)?;
 			let sb = &self.superblock;
 			let local = bno % sb.fpg as u64;
-			let reserved_start = if bno < sb.fpg as u64 { 0 } else { sb.sblkno as u64 };
+			let reserved_start = if bno < sb.fpg as u64 {
+				0
+			} else {
+				sb.sblkno as u64
+			};
 			if local < sb.dblkno as u64 && local + count > reserved_start {
 				return Err(err!(EIO));
 			}
@@ -241,8 +252,18 @@ impl<R: Backend> Ufs<R> {
 				if let InodeData::Blocks(blocks) = &ino.data {
 					let (full, tail) = ino.size(bs, fs);
 					for (i, &data) in blocks.direct.iter().enumerate() {
-						let n = if (i as u64) < full { frag } else if i as u64 == full { tail } else { 0 };
-						if data > 0 && n != 0 && bno < data as u64 + n && (data as u64) < bno + count {
+						let n = if (i as u64) < full {
+							frag
+						} else if i as u64 == full {
+							tail
+						} else {
+							0
+						};
+						if data > 0 &&
+							n != 0 &&
+							bno < data as u64 + n &&
+							(data as u64) < bno + count
+						{
 							return Err(err!(EIO));
 						}
 					}
@@ -536,16 +557,39 @@ mod t {
 	#[test]
 	fn malformed_native_records_and_extent_aliases() {
 		for config in [Config::little(), Config::big()] {
-			let attrs = [Attribute { namespace: 1, name: b"test".to_vec(), value: vec![1] }];
+			let attrs = [Attribute {
+				namespace: 1,
+				name:      b"test".to_vec(),
+				value:     vec![1],
+			}];
 			let valid = encode_attributes(&attrs, config, 4096).unwrap();
 			for n in 1..7 {
-				assert_eq!(decode_attributes(&valid[..n], config).unwrap_err().raw_os_error(), Some(libc::EIO));
+				assert_eq!(
+					decode_attributes(&valid[..n], config)
+						.unwrap_err()
+						.raw_os_error(),
+					Some(libc::EIO)
+				);
 			}
 			let mut malformed = valid.clone();
 			malformed[7] = 0;
-			assert_eq!(decode_attributes(&malformed, config).unwrap_err().raw_os_error(), Some(libc::EIO));
-			let bad = [Attribute { namespace: 1, name: b"a\0b".to_vec(), value: vec![] }];
-			assert_eq!(encode_attributes(&bad, config, 4096).unwrap_err().raw_os_error(), Some(libc::EINVAL));
+			assert_eq!(
+				decode_attributes(&malformed, config)
+					.unwrap_err()
+					.raw_os_error(),
+				Some(libc::EIO)
+			);
+			let bad = [Attribute {
+				namespace: 1,
+				name:      b"a\0b".to_vec(),
+				value:     vec![],
+			}];
+			assert_eq!(
+				encode_attributes(&bad, config, 4096)
+					.unwrap_err()
+					.raw_os_error(),
+				Some(libc::EINVAL)
+			);
 
 			let sb = superblock();
 			let ufs = open(image(&sb)).unwrap();
@@ -555,14 +599,18 @@ mod t {
 			assert!(ufs.xattr_extents(InodeNum::ROOT, &ino).is_err());
 			ino.extb[0] = 64;
 			ino.size = 1;
-			let InodeData::Blocks(blocks) = &mut ino.data else { unreachable!() };
+			let InodeData::Blocks(blocks) = &mut ino.data else {
+				unreachable!()
+			};
 			blocks.direct[0] = 64;
 			assert!(ufs.xattr_extents(InodeNum::ROOT, &ino).is_err());
 			ino.extb[0] = 65;
-			assert_eq!(ufs.xattr_extents(InodeNum::ROOT, &ino).unwrap(), vec![(65, 4096)]);
+			assert_eq!(
+				ufs.xattr_extents(InodeNum::ROOT, &ino).unwrap(),
+				vec![(65, 4096)]
+			);
 			ino.extsize = 15;
 			assert!(ufs.xattr_extents(InodeNum::ROOT, &ino).is_err());
 		}
 	}
-
 }
