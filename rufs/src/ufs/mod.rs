@@ -129,20 +129,35 @@ impl Ufs<File> {
 	/// Durably synchronize the entire backing filesystem device.
 	/// Ordinary sync must never mark an active filesystem clean.
 	pub fn sync_all(&mut self) -> IoResult<()> {
-		self.sync_session(false)
+		self.sync_session(false, "fsync")
 	}
 
 	/// fdatasync still persists UFS inode and allocation metadata: these
 	/// structures are part of the backing file/device's data.
 	pub fn sync_data(&mut self) -> IoResult<()> {
-		self.sync_session(true)
+		self.sync_session(true, "fdatasync")
 	}
 
-	fn sync_session(&mut self, data_only: bool) -> IoResult<()> {
+	/// FUSE FLUSH is a close notification, not an explicit fsync request.
+	/// Preserve close-time durability but avoid a redundant device fence
+	/// after an epoch commit or when no backing bytes have changed.
+	pub fn flush_pending(&mut self) -> IoResult<()> {
 		if self.session.get() == WriteSession::Failed {
 			return Err(err!(EIO));
 		}
-		self.commit_pending()?;
+		self.commit_pending_for("close")?;
+		if self.file.inner().needs_sync()? {
+			self.sync_session(false, "close")
+		} else {
+			Ok(())
+		}
+	}
+
+	fn sync_session(&mut self, data_only: bool, reason: &str) -> IoResult<()> {
+		if self.session.get() == WriteSession::Failed {
+			return Err(err!(EIO));
+		}
+		self.commit_pending_for(reason)?;
 		let result = if data_only {
 			self.file.inner().sync_data()
 		} else {
@@ -206,7 +221,7 @@ impl Ufs<File> {
 
 	fn finish_write_session_inner(&mut self) -> IoResult<()> {
 		self.inode_drop_pins()?;
-		self.sync_all()?;
+		self.sync_session(false, "unmount")?;
 		if self.superblock.flags & (FS_UNCLEAN | FS_NEEDSFSCK) != 0 ||
 			self.superblock.pendingblocks != 0 ||
 			self.superblock.pendinginodes != 0 ||
@@ -353,21 +368,32 @@ impl<R: Backend> Ufs<R> {
 	/// Flush a pending append epoch before any potentially conflicting
 	/// mutation or explicit durability request.
 	pub fn commit_pending(&mut self) -> IoResult<()> {
+		self.commit_pending_for("explicit")
+	}
+
+	fn commit_pending_for(&mut self, reason: &str) -> IoResult<()> {
 		if !self.file.inner().has_staged_writes() {
 			return Ok(());
 		}
 		if self.session.get() == WriteSession::Failed {
 			return Err(err!(EIO));
 		}
+		let bytes = self.file.inner().staged_bytes();
+		let limit = self.file.inner().writeback_limit();
+		let start = std::time::Instant::now();
 		let result = self.file.inner_mut().commit_staged();
+		log::info!(
+			"writeback_commit reason={reason} bytes={bytes} limit={limit} elapsed_ms={} success={}",
+			start.elapsed().as_millis(), result.is_ok()
+		);
 		if result.is_err() {
 			self.fail_write_session();
 		}
 		result
 	}
 
-	fn mutation<T>(&mut self, op: impl FnOnce(&mut Self) -> IoResult<T>) -> IoResult<T> {
-		self.commit_pending()?;
+	fn mutation<T>(&mut self, reason: &str, op: impl FnOnce(&mut Self) -> IoResult<T>) -> IoResult<T> {
+		self.commit_pending_for(reason)?;
 		self.mutation_unfenced(op)
 	}
 

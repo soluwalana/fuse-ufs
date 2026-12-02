@@ -34,7 +34,12 @@ The page-byte threshold is soft (one request of at most 32 filesystem
 blocks plus associated metadata may overshoot; the coalescing buffer is
 bounded to approximately 1 MiB). Other mutations and fallback writes
 commit first. Sync, close/flush, synchronous writes and clean unmount
-commit outstanding work. No background timer. Mount options sync and
+commit outstanding work. Read-only/no-op relatime checks and non-final
+reference drops do not commit. A close avoids a redundant fence if the
+last successful fence already covers all backing writes. Explicit fsync
+and fdatasync still issue their requested synchronization. FUSE writable
+attribute/entry TTL is one second; automatic data invalidation and
+open-time data invalidation are retained. No background timer. Mount options sync and
 dirsync disable the default; explicitly enabling writeback with those
 options is rejected. Use --writeback-mib 0 to select the old path. Partial/unaligned
 writes, direct blocks, creation of indirect trees, and all deallocation
@@ -44,3 +49,10 @@ Initial tests exercise phase ordering, overlay visibility, fence failure,
 multi-request append and truncate. Real-device power-loss behavior and
 native fsck validation remain outstanding. Use a fresh disposable clone
 for each benchmark.
+
+For profiling, run the daemon with `-v` (INFO). Each nonempty ordered
+commit logs `writeback_commit reason=... bytes=... limit=... elapsed_ms=...
+ success=...` (bytes include both prerequisite and publication pages).
+The reasons distinguish threshold, append fallback, namespace/inode
+mutation, atime update, unlinked inode reclamation, close, explicit sync
+and unmount. This does not count every synchronous fallback barrier.

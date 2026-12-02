@@ -287,6 +287,13 @@ fn ordered_append_spans_requests_and_is_visible_before_commit() {
 		}
 		assert_eq!(writes.get(), before);
 		assert_eq!(*bytes.borrow(), snapshot);
+		// No-op reference drops must not commit an unrelated append epoch.
+		let other = unsafe { InodeNum::new(3) };
+		ufs.inode_pin(other, 2);
+		ufs.inode_unpin(other, 1).unwrap();
+		ufs.inode_unpin(inr, 1).unwrap(); // root is never pinned
+		assert!(ufs.file.inner().has_staged_writes());
+		assert_eq!(writes.get(), before);
 		assert_eq!(ufs.inode_attr(inr).unwrap().size, offset + 5 * bs as u64);
 		let mut data = vec![0; 5 * bs];
 		assert_eq!(ufs.inode_read(inr, offset, &mut data).unwrap(), data.len());
@@ -455,5 +462,42 @@ fn coalesced_reads_preserve_holes_partial_eof_and_indirect_boundaries() {
 			replacement.len()
 		);
 		assert_eq!(out, replacement);
+	}
+}
+
+#[test]
+fn relatime_noop_read_does_not_commit_unrelated_append() {
+	for config in [Config::little(), Config::big()] {
+		let (sb, img, _) = fixture(config);
+		let fs = sb.fsize as usize;
+		let bs = sb.bsize as usize;
+		let inr = InodeNum::ROOT;
+		let mut ufs = Ufs {
+			profile: Profile::Ufs2,
+			session: Default::default(),
+			pins: Default::default(),
+			file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock: sb,
+		};
+		ufs.set_writeback_limit(128 * 1024 * 1024).unwrap();
+		let offset = UFS_NDADDR as u64 * bs as u64;
+		ufs.inode_write(inr, offset, &vec![1; bs]).unwrap();
+		// Ensure the next access is a relatime no-op even after append.
+		let mut ino = ufs.read_inode(inr).unwrap();
+		ino.set_atime(std::time::SystemTime::now() + std::time::Duration::from_secs(60));
+		ufs.write_inode(inr, &ino).unwrap();
+		ufs.inode_write(inr, offset + bs as u64, &vec![2; bs]).unwrap();
+		assert!(ufs.file.inner().has_staged_writes());
+		let generation = ufs.file.inner().write_epoch();
+		let mut out = vec![0; 2 * bs];
+		assert_eq!(ufs.inode_read_with_access(inr, offset, &mut out, Some(false)).unwrap(), out.len());
+		assert_eq!(&out[..bs], vec![1; bs].as_slice());
+		assert_eq!(&out[bs..], vec![2; bs].as_slice());
+		ufs.inode_touch_access(inr, false).unwrap();
+		assert_eq!(ufs.file.inner().write_epoch(), generation);
+		assert!(ufs.file.inner().has_staged_writes());
+		ufs.inode_read_with_access(inr, offset, &mut out, Some(true)).unwrap();
+		assert!(!ufs.file.inner().has_staged_writes());
+		assert_ne!(ufs.file.inner().write_epoch(), generation);
 	}
 }

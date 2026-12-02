@@ -421,7 +421,7 @@ impl<R: Backend> Ufs<R> {
 		replace: bool,
 		clear_sgid: bool,
 	) -> IoResult<()> {
-		self.mutation(|fs| fs.acl_set_inner(inr, name, value, create, replace, clear_sgid))
+		self.mutation("acl_set", |fs| fs.acl_set_inner(inr, name, value, create, replace, clear_sgid))
 	}
 
 	fn acl_set_inner(
@@ -485,7 +485,7 @@ impl<R: Backend> Ufs<R> {
 		if super::acl::native_acl_name(name.as_encoded_bytes()).is_some() {
 			return self.acl_set(inr, name, value, create, replace, false);
 		}
-		self.mutation(|fs| fs.xattr_set_inner(inr, name, value, create, replace))
+		self.mutation("xattr_set", |fs| fs.xattr_set_inner(inr, name, value, create, replace))
 	}
 
 	fn xattr_set_inner(
@@ -528,7 +528,7 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub fn xattr_remove(&mut self, inr: InodeNum, name: &OsStr) -> IoResult<()> {
-		self.mutation(|fs| fs.xattr_remove_inner(inr, name))
+		self.mutation("xattr_remove", |fs| fs.xattr_remove_inner(inr, name))
 	}
 
 	fn xattr_remove_inner(&mut self, inr: InodeNum, name: &OsStr) -> IoResult<()> {

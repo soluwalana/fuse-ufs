@@ -41,6 +41,8 @@ pub struct BlockReader<T: Backend> {
 	// After a failed backend write its cursor and on-disk contents are uncertain.
 	write_failed:    bool,
 	write_epoch:     u64,
+	// Only a successful durability fence advances this generation.
+	durable_epoch: std::cell::Cell<u64>,
 	staged:          Option<WriteEpoch>,
 	writeback_limit: usize,
 	// File-backed images require a real durability fence; memory fixtures
@@ -88,6 +90,7 @@ impl BlockReader<File> {
 			} else {
 				self.inner.sync_all().map_err(backend_err)?;
 			}
+			self.durable_epoch.set(self.write_epoch);
 		}
 		Ok(())
 	}
@@ -106,6 +109,7 @@ impl<T: Backend> BlockReader<T> {
 			rw,
 			write_failed: false,
 			write_epoch: 0,
+			durable_epoch: std::cell::Cell::new(0),
 			staged: None,
 			writeback_limit: 0,
 			fence: None,
@@ -137,6 +141,7 @@ impl<T: Backend> BlockReader<T> {
 			if let Some(fence) = self.fence {
 				fence(&self.inner).map_err(backend_err)?;
 			}
+			self.durable_epoch.set(self.write_epoch);
 		}
 		Ok(())
 	}
@@ -308,6 +313,14 @@ impl<T: Backend> BlockReader<T> {
 			self.write_failed = true;
 		}
 		result
+	}
+
+	/// A close-time flush can be skipped only if no writes have occurred
+	/// since a successful fence and there is no pending overlay.
+	pub(crate) fn needs_sync(&self) -> IoResult<bool> {
+		self.check_write_state()?;
+		Ok(self.rw && (self.dirty || self.staged.is_some() ||
+			self.write_epoch != self.durable_epoch.get()))
 	}
 
 	pub(crate) fn write_epoch(&self) -> u64 {
@@ -911,6 +924,29 @@ mod t {
 		assert_eq!(br.inner.data.get_ref()[1027], 9);
 		assert_eq!(br.inner.data.get_ref()[11], 0xa5);
 		assert!(!br.has_staged_writes());
+	}
+
+	#[test]
+	fn durability_generation_tracks_writes_and_successful_fences() {
+		let mut br = BlockReader::new(io::Cursor::new(vec![0; 4096]), 512, true);
+		assert!(!br.needs_sync().unwrap());
+		br.write_aligned_at(512, &[1; 512]).unwrap();
+		assert!(br.needs_sync().unwrap());
+		br.ordering_barrier().unwrap();
+		assert!(!br.needs_sync().unwrap());
+		br.stage_prepare().unwrap();
+		br.write_aligned_at(1024, &[2; 512]).unwrap();
+		br.stage_publish();
+		br.seek(SeekFrom::Start(0)).unwrap();
+		br.write_all(&[3; 8]).unwrap();
+		assert!(br.needs_sync().unwrap());
+		br.commit_staged().unwrap();
+		assert!(!br.needs_sync().unwrap());
+		br.seek(SeekFrom::Start(8)).unwrap();
+		br.write_all(&[4; 8]).unwrap();
+		br.fence = Some(|_| Err(io::Error::other("injected fence failure")));
+		assert!(br.ordering_barrier().is_err());
+		assert!(br.needs_sync().unwrap());
 	}
 
 	#[test]

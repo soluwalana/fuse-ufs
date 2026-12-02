@@ -263,10 +263,8 @@ impl<R: Backend> Ufs<R> {
 
 	/// Drop references and reclaim an unlinked inode only after the last one.
 	pub fn inode_unpin(&mut self, inr: InodeNum, count: u64) -> IoResult<()> {
-		self.mutation(|fs| fs.inode_unpin_inner(inr, count))
-	}
-
-	fn inode_unpin_inner(&mut self, inr: InodeNum, count: u64) -> IoResult<()> {
+		// A reference-count change is only in memory unless the last
+		// reference to an unlinked inode is being reclaimed.
 		if inr == InodeNum::ROOT || count == 0 {
 			return Ok(());
 		}
@@ -274,7 +272,7 @@ impl<R: Backend> Ufs<R> {
 		*refs = refs.checked_sub(count).ok_or_else(|| err!(EIO))?;
 		if *refs == 0 {
 			if self.write_enabled() && self.read_inode(inr)?.nlink == 0 {
-				self.inode_release(inr, true)?;
+				self.mutation("reap_unlinked", |fs| fs.inode_release(inr, true))?;
 			}
 			self.pins.remove(&inr);
 		}
@@ -283,7 +281,7 @@ impl<R: Backend> Ufs<R> {
 
 	/// On unmount, the kernel may discard references without sending FORGET.
 	pub fn inode_drop_pins(&mut self) -> IoResult<()> {
-		self.commit_pending()?;
+		self.commit_pending_for("unmount")?;
 		let pins = std::mem::take(&mut self.pins);
 		if self.write_enabled() {
 			for (inr, _) in pins {
@@ -628,7 +626,7 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub fn inode_truncate(&mut self, inr: InodeNum, new_size: u64) -> IoResult<()> {
-		self.mutation(|fs| fs.inode_truncate_inner(inr, new_size))
+		self.mutation("inode_truncate", |fs| fs.inode_truncate_inner(inr, new_size))
 	}
 
 	fn inode_truncate_inner(&mut self, inr: InodeNum, new_size: u64) -> IoResult<()> {
@@ -985,7 +983,7 @@ impl<R: Backend> Ufs<R> {
 		ino.set_ctime(now);
 		self.write_inode(inr, &ino)?;
 		if self.file.inner().staged_bytes() >= self.file.inner().writeback_limit() {
-			self.commit_pending()?;
+			self.commit_pending_for("threshold")?;
 		}
 		Ok(Some(written))
 	}

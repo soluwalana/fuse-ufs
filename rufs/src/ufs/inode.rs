@@ -16,8 +16,20 @@ impl<R: Backend> Ufs<R> {
 	pub fn inode_read(
 		&mut self,
 		inr: InodeNum,
+		offset: u64,
+		buffer: &mut [u8],
+	) -> IoResult<usize> {
+		self.inode_read_with_access(inr, offset, buffer, None)
+	}
+
+	/// FUSE reads can evaluate relatime using the inode already resolved
+	/// for the data read. None means noatime; Some(true) is strict atime.
+	pub fn inode_read_with_access(
+		&mut self,
+		inr: InodeNum,
 		mut offset: u64,
 		buffer: &mut [u8],
+		access: Option<bool>,
 	) -> IoResult<usize> {
 		log::trace!("inode_read({inr}, {offset}, {})", buffer.len());
 		let ino = self.read_inode(inr)?;
@@ -58,6 +70,9 @@ impl<R: Backend> Ufs<R> {
 		if let Some((start, out)) = run {
 			self.file.read_extent_at(start, &mut buffer[out..boff])?;
 		}
+		if let Some(strict) = access.filter(|_| boff != 0 && self.write_enabled()) {
+			self.inode_touch_access_loaded(inr, ino, strict)?;
+		}
 		Ok(boff)
 	}
 
@@ -67,7 +82,7 @@ impl<R: Backend> Ufs<R> {
 				if let Some(n) = fs.try_ordered_append(inr, offset, buffer)? {
 					return Ok(n);
 				}
-				fs.commit_pending()?;
+				fs.commit_pending_for("append_fallback")?;
 			}
 			fs.inode_write_inner(inr, offset, buffer)
 		})
@@ -186,14 +201,14 @@ impl<R: Backend> Ufs<R> {
 	/// Record an externally visible access, not internal metadata reads.
 	/// Default to relatime to avoid rewriting an inode for every read.
 	pub fn inode_touch_access(&mut self, inr: InodeNum, strict: bool) -> IoResult<()> {
-		self.mutation(|fs| fs.inode_touch_access_inner(inr, strict))
-	}
-
-	fn inode_touch_access_inner(&mut self, inr: InodeNum, strict: bool) -> IoResult<()> {
 		if !self.write_enabled() {
 			return Ok(());
 		}
-		let mut ino = self.read_inode(inr)?;
+		let ino = self.read_inode(inr)?;
+		self.inode_touch_access_loaded(inr, ino, strict)
+	}
+
+	fn inode_touch_access_loaded(&mut self, inr: InodeNum, mut ino: Inode, strict: bool) -> IoResult<()> {
 		let now = std::time::SystemTime::now();
 		let atime = ino.atime();
 		if strict ||
@@ -202,8 +217,9 @@ impl<R: Backend> Ufs<R> {
 			now.duration_since(atime)
 				.is_ok_and(|age| age >= std::time::Duration::from_secs(86400))
 		{
+			// Only a real timestamp change conflicts with staged inode pages.
 			ino.set_atime(now);
-			self.write_inode(inr, &ino)?;
+			self.mutation("atime_update", |fs| fs.write_inode(inr, &ino))?;
 		}
 		Ok(())
 	}
@@ -325,7 +341,7 @@ impl<R: Backend> Ufs<R> {
 		inr: InodeNum,
 		f: impl FnOnce(InodeAttr) -> InodeAttr,
 	) -> IoResult<InodeAttr> {
-		self.mutation(|fs| fs.inode_modify_inner(inr, f))
+		self.mutation("inode_modify", |fs| fs.inode_modify_inner(inr, f))
 	}
 
 	fn inode_modify_inner(

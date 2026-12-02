@@ -10,13 +10,16 @@ use rufs::{InodeAttr, InodeNum, InodeType};
 
 use crate::{consts::*, Fs};
 
-// Mutable inode attributes must not outlive an unlink or directory move.
+// The mounted image has one writer (this daemon). Let the kernel retain
+// attributes briefly, while keeping automatic data invalidation and the
+// existing writable-open cache policy for coherency.
 const MAX_CACHE: Duration = Duration::MAX;
+const RW_CACHE: Duration = Duration::from_secs(1);
 
 impl Fs {
 	fn attr_ttl(&self) -> Duration {
 		if self.ufs.write_enabled() {
-			Duration::ZERO
+			RW_CACHE
 		} else {
 			MAX_CACHE
 		}
@@ -81,7 +84,7 @@ impl Filesystem for Fs {
 		_lock_owner: u64,
 		reply: ReplyEmpty,
 	) {
-		match run(|| self.ufs.sync_all()) {
+		match run(|| self.ufs.flush_pending()) {
 			Ok(()) => reply.ok(),
 			Err(e) => reply.error(e),
 		}
@@ -274,11 +277,8 @@ impl Filesystem for Fs {
 			let inr = transino(inr)?;
 			let mut buffer = vec![0u8; size as usize];
 			let offset = u64::try_from(offset).map_err(|_| err!(EINVAL))?;
-			let n = self.ufs.inode_read(inr, offset, &mut buffer)?;
+			let n = self.ufs.inode_read_with_access(inr, offset, &mut buffer, self.atime)?;
 			buffer.truncate(n);
-			if n != 0 {
-				self.record_access(inr)?;
-			}
 			Ok(buffer)
 		};
 

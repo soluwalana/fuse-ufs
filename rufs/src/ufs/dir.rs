@@ -606,7 +606,7 @@ impl<R: Backend> Ufs<R> {
 
 	/// Create another directory entry for an existing non-directory inode.
 	pub fn link(&mut self, inr: InodeNum, dinr: InodeNum, name: &OsStr) -> IoResult<InodeAttr> {
-		self.mutation(|fs| fs.link_inner(inr, dinr, name))
+		self.mutation("link", |fs| fs.link_inner(inr, dinr, name))
 	}
 
 	fn link_inner(&mut self, inr: InodeNum, dinr: InodeNum, name: &OsStr) -> IoResult<InodeAttr> {
@@ -632,7 +632,7 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub fn unlink(&mut self, dinr: InodeNum, name: &OsStr) -> IoResult<()> {
-		self.mutation(|fs| fs.unlink_inner(dinr, name))
+		self.mutation("unlink", |fs| fs.unlink_inner(dinr, name))
 	}
 
 	fn unlink_inner(&mut self, dinr: InodeNum, name: &OsStr) -> IoResult<()> {
@@ -656,7 +656,7 @@ impl<R: Backend> Ufs<R> {
 		s_name: &OsStr,
 		replace: bool,
 	) -> IoResult<InodeNum> {
-		self.mutation(|fs| fs.rename_inner(d_dinr, d_name, s_dinr, s_name, replace))
+		self.mutation("rename", |fs| fs.rename_inner(d_dinr, d_name, s_dinr, s_name, replace))
 	}
 
 	fn rename_inner(
@@ -745,7 +745,7 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub fn rmdir(&mut self, dinr: InodeNum, name: &OsStr) -> IoResult<()> {
-		self.mutation(|fs| fs.rmdir_inner(dinr, name))
+		self.mutation("rmdir", |fs| fs.rmdir_inner(dinr, name))
 	}
 
 	fn rmdir_inner(&mut self, dinr: InodeNum, name: &OsStr) -> IoResult<()> {
@@ -790,7 +790,7 @@ impl<R: Backend> Ufs<R> {
 		uid: u32,
 		gid: u32,
 	) -> IoResult<InodeAttr> {
-		self.mutation(|fs| fs.mknod_inner(dinr, name, kind, perm, uid, gid))
+		self.mutation("mknod", |fs| fs.mknod_inner(dinr, name, kind, perm, uid, gid))
 	}
 
 	fn mknod_inner(
@@ -823,7 +823,7 @@ impl<R: Backend> Ufs<R> {
 		uid: u32,
 		gid: u32,
 	) -> IoResult<InodeAttr> {
-		self.mutation(|fs| fs.mkdir_inner(dinr, name, perm, uid, gid))
+		self.mutation("mkdir", |fs| fs.mkdir_inner(dinr, name, perm, uid, gid))
 	}
 
 	fn mkdir_inner(

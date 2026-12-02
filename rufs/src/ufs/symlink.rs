@@ -37,7 +37,7 @@ impl<R: Backend> Ufs<R> {
 		uid: u32,
 		gid: u32,
 	) -> IoResult<InodeAttr> {
-		self.mutation(|fs| fs.symlink_inner(dinr, name, link, uid, gid))
+		self.mutation("symlink", |fs| fs.symlink_inner(dinr, name, link, uid, gid))
 	}
 
 	fn symlink_inner(
