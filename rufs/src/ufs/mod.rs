@@ -259,11 +259,18 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	fn assert_rw(&self) -> IoResult<()> {
-		if self.write_enabled() {
-			Ok(())
-		} else {
-			Err(err!(EROFS))
+		if !self.write_enabled() {
+			return Err(err!(EROFS));
 		}
+		if self.session.get() == WriteSession::Failed {
+			return Err(err!(EIO));
+		}
+		Ok(())
+	}
+
+	fn fail_write_session(&self) {
+		log::error!("allocation or publication failed; filesystem requires native fsck");
+		self.session.set(WriteSession::Failed);
 	}
 
 	/// Get filesystem metadata.

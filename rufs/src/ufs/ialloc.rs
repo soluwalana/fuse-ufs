@@ -584,94 +584,9 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
-	fn inode_set_block(
-		&mut self,
-		inr: InodeNum,
-		ino: &mut Inode,
-		blkidx: u64,
-		block: NonZeroU64,
-	) -> IoResult<()> {
-		let sb = &self.superblock;
-		let bs = sb.bsize as u64;
-		let su64 = size_of::<UfsDaddr>() as u64;
-		let pbp = bs / su64;
-		let mut data = vec![0u64; pbp as usize];
-
-		let InodeData::Blocks(InodeBlocks { direct, indirect }) = &mut ino.data else {
-			log::warn!(
-				"inode_set_block({inr}, {blkidx}, {block}): inode doesn't haave data blocks"
-			);
-			return Err(err!(EIO));
-		};
-
-		match self.decode_blkidx(blkidx)? {
-			InodeBlock::Direct(off) => {
-				direct[off] = block.get() as i64;
-			}
-			InodeBlock::Indirect1(off) => {
-				if indirect[0] == 0 {
-					indirect[0] = self.blk_alloc_full_zeroed()?.get() as i64;
-					ino.blocks += bs / STAT_BLKSIZE;
-				}
-
-				let x1 = indirect[0] as u64;
-				self.read_pblock(x1, &mut data)?;
-				data[off] = block.get();
-				self.write_pblock(x1, &data)?;
-			}
-			InodeBlock::Indirect2(high, low) => {
-				if indirect[1] == 0 {
-					indirect[1] = self.blk_alloc_full_zeroed()?.get() as i64;
-					ino.blocks += bs / STAT_BLKSIZE;
-				}
-
-				let x1 = indirect[1] as u64;
-				self.read_pblock(x1, &mut data)?;
-
-				if data[high] == 0 {
-					data[high] = self.blk_alloc_full_zeroed()?.get();
-					ino.blocks += bs / STAT_BLKSIZE;
-					self.write_pblock(x1, &data)?;
-				}
-
-				let x2 = data[high];
-				self.read_pblock(x2, &mut data)?;
-				data[low] = block.get();
-				self.write_pblock(x2, &data)?;
-			}
-			InodeBlock::Indirect3(high, mid, low) => {
-				if indirect[2] == 0 {
-					indirect[2] = self.blk_alloc_full_zeroed()?.get() as i64;
-					ino.blocks += bs / STAT_BLKSIZE;
-				}
-
-				let x1 = indirect[2] as u64;
-				self.read_pblock(x1, &mut data)?;
-
-				if data[high] == 0 {
-					data[high] = self.blk_alloc_full_zeroed()?.get();
-					ino.blocks += bs / STAT_BLKSIZE;
-					self.write_pblock(x1, &data)?;
-				}
-
-				let x2 = data[high];
-				self.read_pblock(x2, &mut data)?;
-				if data[mid] == 0 {
-					data[mid] = self.blk_alloc_full_zeroed()?.get();
-					ino.blocks += bs / STAT_BLKSIZE;
-					self.write_pblock(x2, &data)?;
-				}
-
-				let x3 = data[mid];
-				self.read_pblock(x3, &mut data)?;
-				data[low] = block.get();
-				self.write_pblock(x3, &data)?;
-			}
-		}
-
-		Ok(())
-	}
-
+	// FreeBSD ffs_balloc_ufs2 unwinds newly allocated indirect blocks when
+	// allocation fails. Reserve an entire missing path before exposing any
+	// pointer, so ENOSPC cannot leave an orphaned or half-built subtree.
 	pub(super) fn inode_alloc_block(
 		&mut self,
 		inr: InodeNum,
@@ -679,24 +594,110 @@ impl<R: Backend> Ufs<R> {
 		blkidx: u64,
 		data: &[u8],
 	) -> IoResult<(NonZeroU64, u64)> {
+		self.assert_rw()?;
+		let bs = self.superblock.bsize as u64;
+		let fs = self.superblock.fsize as u64;
+		let pbp = bs as usize / size_of::<u64>();
 		let size = data.len() as u64;
-		let (block, block_size) = self.blk_alloc(size)?;
-		// The caller supplies the entire physical extent, including zeroed
-		// gaps. Initialize it before publishing any pointer to it.
-		self.file
-			.write_at(block.get() * self.superblock.fsize as u64, data)?;
-		log::trace!(
-			"inode_alloc_block({inr}): old_blocks: {}, block_size={block_size}",
-			ino.blocks
-		);
-		ino.blocks += block_size / STAT_BLKSIZE;
-		log::trace!("inode_alloc_block({inr}): new_blocks: {}", ino.blocks);
-		self.inode_set_block(inr, ino, blkidx, block)?;
-		// Even if only an existing indirect table changed, di_blocks changed.
-		self.write_inode(inr, ino)?;
-		log::trace!(
-			"inode_alloc_block({inr}, {blkidx}, {size}): block={block}, block_size={block_size}"
-		);
+		let InodeData::Blocks(mut blocks) = ino.data.clone() else {
+			return Err(err!(EIO));
+		};
+		let (direct_slot, root, slots) = match self.decode_blkidx(blkidx)? {
+			InodeBlock::Direct(off) => (Some(off), 0, vec![]),
+			InodeBlock::Indirect1(off) => (None, 0, vec![off]),
+			InodeBlock::Indirect2(high, low) => (None, 1, vec![high, low]),
+			InodeBlock::Indirect3(high, mid, low) => (None, 2, vec![high, mid, low]),
+		};
+
+		// Read and validate the existing path before allocating anything.
+		let mut parent = None;
+		let mut existing = 0;
+		if let Some(slot) = direct_slot {
+			if blocks.direct[slot] != 0 {
+				return Err(err!(EIO));
+			}
+		} else {
+			let mut ptr = blocks.indirect[root] as u64;
+			for &slot in &slots {
+				if ptr == 0 {
+					break;
+				}
+				let mut table = vec![0; pbp];
+				self.read_pblock(ptr, &mut table)?;
+				let child = table[slot];
+				parent = Some((ptr, slot, table));
+				existing += 1;
+				ptr = child;
+			}
+			if ptr != 0 {
+				return Err(err!(EIO));
+			}
+		}
+		let missing = slots.len() - existing;
+		let sectors = size / STAT_BLKSIZE + missing as u64 * (bs / STAT_BLKSIZE);
+		let new_blocks = ino.blocks.checked_add(sectors).ok_or_else(|| err!(EIO))?;
+
+		// The reservation vector contains only detached extents. Ordinary
+		// ENOSPC is reversible; an unexpected allocator error may have
+		// changed metadata, so stop writes rather than guess at ownership.
+		let (block, block_size) = match self.blk_alloc(size) {
+			Ok(extent) => extent,
+			Err(e) => {
+				if e.raw_os_error() != Some(libc::ENOSPC) {
+					self.fail_write_session();
+				}
+				return Err(e);
+			}
+		};
+		let mut allocated = vec![(block.get(), block_size)];
+		for _ in 0..missing {
+			match self.blk_alloc_full() {
+				Ok(ptr) => allocated.push((ptr.get(), bs)),
+				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
+					for &(bno, len) in allocated.iter().rev() {
+						if let Err(rollback) = self.blk_free(bno, len) {
+							self.fail_write_session();
+							return Err(rollback);
+						}
+					}
+					return Err(e);
+				}
+				Err(e) => {
+					self.fail_write_session();
+					return Err(e);
+				}
+			}
+		}
+
+		// Initialize the complete new subtree, from data up to its root.
+		// Only then publish the root or modify an existing parent table.
+		let result = (|| -> IoResult<()> {
+			self.file.write_at(block.get() * fs, data)?;
+			let mut child = block.get();
+			for (&(ptr, _), &slot) in allocated[1..].iter().zip(&slots[existing..]).rev() {
+				let mut table = vec![0; pbp];
+				table[slot] = child;
+				self.write_pblock(ptr, &table)?;
+				child = ptr;
+			}
+			if let Some(slot) = direct_slot {
+				blocks.direct[slot] = child as i64;
+			} else if let Some((ptr, slot, mut table)) = parent {
+				table[slot] = child;
+				self.write_pblock(ptr, &table)?;
+			} else {
+				blocks.indirect[root] = child as i64;
+			}
+			ino.data = InodeData::Blocks(blocks);
+			ino.blocks = new_blocks;
+			self.write_inode(inr, ino)
+		})();
+		if let Err(e) = result {
+			// A failed publication may already be visible on disk. Never
+			// free blocks that might now be referenced by a live inode.
+			self.fail_write_session();
+			return Err(e);
+		}
 		Ok((block, block_size))
 	}
 
@@ -1601,5 +1602,83 @@ fn cylinder_group_summary_follows_allocator() {
 		assert!(ufs.cg_summary_addr(1).is_err());
 		ufs.superblock.cssize = 1;
 		assert!(ufs.cg_summary_addr(0).is_err());
+	}
+}
+
+#[cfg(test)]
+#[test]
+fn detached_indirect_allocation_rolls_back_on_enospc() {
+	use crate::ufs::testfs::{image, superblock};
+	for config in [Config::little(), Config::big()] {
+		for available in 0..=5i32 {
+			let mut sb = superblock();
+			let bs = sb.bsize as u64;
+			let fs = sb.fsize as usize;
+			let n = bs / size_of::<u64>() as u64;
+			let triple = UFS_NDADDR as u64 + n + n * n;
+			let inr = InodeNum::ROOT;
+			let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
+			ino.nlink = 1;
+			// Presize the sparse file; whole-write EOF rollback belongs to #28.
+			ino.size = (triple + n * n + 1) * bs;
+			sb.cstotal.nbfree = i64::from(available);
+			let mut img = image(&sb);
+			let cgo = sb.cblkno as u64 * fs as u64;
+			let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+			cg.magic = CG_MAGIC;
+			cg.ndblk = sb.fpg as u32;
+			cg.cs.nbfree = available;
+			cg.freeoff = 1024;
+			let bitmap_off = cgo + u64::from(cg.freeoff);
+			let mut original = [0u8; 32];
+			original[8..8 + available as usize].fill(0xff);
+			let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
+			d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
+			d.encode_at(sb.ino_to_fso(inr), &ino).unwrap();
+			d.encode_at(cgo, &cg).unwrap();
+			d.write_at(bitmap_off, &original).unwrap();
+			let mut ufs = Ufs {
+				session: Default::default(),
+				pins: Default::default(),
+				file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+				superblock: sb,
+			};
+			if available < 4 {
+				assert_eq!(ufs.inode_write(inr, triple * bs, b"x").unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+				let disk = ufs.read_inode(inr).unwrap();
+				assert_eq!(disk.blocks, 0);
+				assert!(ufs.inode_resolve_block(inr, &disk, triple).unwrap().is_none());
+			} else {
+				ufs.inode_write(inr, triple * bs, b"x").unwrap();
+				let disk = ufs.read_inode(inr).unwrap();
+				assert_eq!(disk.blocks, 4 * bs / STAT_BLKSIZE);
+				assert_eq!(ufs.superblock.cstotal.nbfree, i64::from(available - 4));
+				// A second branch shares the existing root, but requires
+				// two new tables plus data. The old branch must survive.
+				let other = triple + n * n;
+				let mut before = [0u8; 32];
+				ufs.file.read_at(bitmap_off, &mut before).unwrap();
+				assert_eq!(ufs.inode_write(inr, other * bs, b"y").unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+				let disk = ufs.read_inode(inr).unwrap();
+				assert_eq!(disk.blocks, 4 * bs / STAT_BLKSIZE);
+				assert!(ufs.inode_resolve_block(inr, &disk, other).unwrap().is_none());
+				let mut after = [0u8; 32];
+				ufs.file.read_at(bitmap_off, &mut after).unwrap();
+				assert_eq!(before, after);
+				let mut byte = [0];
+				ufs.inode_read(inr, triple * bs, &mut byte).unwrap();
+				assert_eq!(byte, *b"x");
+				ufs.inode_truncate(inr, 0).unwrap();
+			}
+			let mut bitmap = [0u8; 32];
+			ufs.file.read_at(bitmap_off, &mut bitmap).unwrap();
+			assert_eq!(bitmap, original);
+			assert_eq!(ufs.superblock.cstotal.nbfree, i64::from(available));
+			let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+			assert_eq!(cg.cs.nbfree, available);
+			assert_eq!(cg.cs.nffree, 0);
+			assert_eq!(cg.frsum, [0; MAXFRAG]);
+			assert!(ufs.assert_rw().is_ok());
+		}
 	}
 }

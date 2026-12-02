@@ -687,15 +687,6 @@ impl<R: Backend> Ufs<R> {
 		Ok((self.blk_alloc_extent(size)?, size))
 	}
 
-	pub(super) fn blk_alloc_full_zeroed(&mut self) -> IoResult<NonZeroU64> {
-		let bs = self.superblock.bsize as usize;
-		let fs = self.superblock.fsize as u64;
-		let blkno = self.blk_alloc_full()?;
-		let data = vec![0u8; bs];
-		// Indirect blocks contain raw pointers, not a length-prefixed vector.
-		self.file.write_at(blkno.get() * fs, &data)?;
-		Ok(blkno)
-	}
 }
 
 #[cfg(test)]
@@ -739,7 +730,8 @@ fn zeroed_indirect_block_has_no_length_prefix() {
 		),
 		superblock: sb,
 	};
-	assert_eq!(ufs.blk_alloc_full_zeroed().unwrap().get(), bno as u64);
+	assert_eq!(ufs.blk_alloc_full().unwrap().get(), bno as u64);
+	ufs.write_pblock(bno as u64, &vec![0; bs / size_of::<u64>()]).unwrap();
 	let mut pointers = vec![u64::MAX; bs / size_of::<u64>()];
 	ufs.read_pblock(bno as u64, &mut pointers).unwrap();
 	assert!(pointers.iter().all(|&p| p == 0));
