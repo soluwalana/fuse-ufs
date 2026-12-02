@@ -341,3 +341,43 @@ fn ordered_append_threshold_and_explicit_sync() {
 		assert!(Ufs::open(file.path(), false).unwrap().info().clean);
 	}
 }
+
+#[test]
+fn contiguous_allocator_prefers_run_over_isolated_block() {
+	for config in [Config::little(), Config::big()] {
+		let (mut sb, mut img, cgo) = fixture(config);
+		let fs = sb.fsize as usize;
+		let bs = sb.bsize as u64;
+		let frag = sb.frag as u64;
+		let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
+		let mut cg: CylGroup = d.decode_at(cgo).unwrap();
+		cg.cs.nbfree = 4;
+		sb.cstotal.nbfree = 4;
+		d.encode_at(cgo, &cg).unwrap();
+		d.write_at(cgo + 1032, &[0; 24]).unwrap();
+		d.write_at(cgo + 1032, &[0xff, 0, 0xff, 0xff, 0xff]).unwrap();
+		let mut ufs = Ufs {
+			profile: Profile::Ufs2,
+			session: Default::default(),
+			pins: Default::default(),
+			file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock: sb,
+		};
+		let (start, count) = ufs.blk_alloc_run(3).unwrap();
+		assert_eq!((start.get(), count), (80, 3));
+		assert_eq!(ufs.superblock.cstotal.nbfree, 1);
+		let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+		ufs.cg_check_fragments(0, &cg).unwrap();
+		let (last, count) = ufs.blk_alloc_run(3).unwrap();
+		assert_eq!((last.get(), count), (64, 1));
+		assert_eq!(ufs.superblock.cstotal.nbfree, 0);
+		assert_eq!(ufs.blk_alloc_run(1).unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+		for n in 0..3 {
+			ufs.blk_free(start.get() + n * frag, bs).unwrap();
+		}
+		ufs.blk_free(last.get(), bs).unwrap();
+		assert_eq!(ufs.superblock.cstotal.nbfree, 4);
+		let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+		ufs.cg_check_fragments(0, &cg).unwrap();
+	}
+}

@@ -115,7 +115,7 @@ fn cluster_remove_run(
 	}
 	let end = first + count;
 	let bit = |i: usize| map[i / 8] & (1 << (i % 8)) != 0;
-	if !(first..end).all(bit) {
+	if !(first..end).all(|i| bit(i)) {
 		return Err(err!(EIO));
 	}
 	let left = (0..first).rev().take(cap).take_while(|&i| bit(i)).count();
