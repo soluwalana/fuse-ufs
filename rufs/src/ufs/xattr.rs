@@ -345,8 +345,99 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
-	/// Set or replace a native user extended attribute. Linux ACL/system
-	/// namespaces require separate policy and format translation.
+	// Return the native default ACL, if defined. FreeBSD may store an
+	// empty oldacl for a directory with no default.
+	fn default_acl(&mut self, parent: InodeNum) -> IoResult<Option<Vec<u8>>> {
+		if self.superblock.flags & 0x10 == 0 {
+			return Ok(None);
+		}
+		let ino = self.read_inode(parent)?;
+		ino.assert_dir()?;
+		for a in self.xattr_records(parent, &ino)? {
+			if a.namespace == 2 && a.name == b"posix1e.acl_default" {
+				match super::acl::translate_native_acl(&a.value, self.file.config(), None) {
+					Ok(_) => return Ok(Some(a.value)),
+					Err(e) if e.raw_os_error() == Some(crate::ENOATTR) => return Ok(None),
+					Err(e) => return Err(e),
+				}
+			}
+		}
+		Ok(None)
+	}
+
+	/// For a raw FUSE creation request, apply umask only when the parent
+	/// has no default ACL. The core creation operation then inherits ACLs
+	/// using the resulting requested mode.
+	pub fn creation_permissions(&mut self, parent: InodeNum, perm: u16, umask: u16) -> IoResult<u16> {
+		Ok(if self.default_acl(parent)?.is_some() { perm } else { perm & !umask })
+	}
+
+	// Install inherited ACLs while the inode is still unpublished. Only
+	// directories inherit a default ACL; both files and directories may
+	// inherit an access ACL. Symlinks do not inherit ACLs.
+	pub(super) fn inherit_creation_acl(&mut self, parent: InodeNum, inr: InodeNum) -> IoResult<()> {
+		let Some(default) = self.default_acl(parent)? else { return Ok(()); };
+		let mut ino = self.read_inode(inr)?;
+		if ino.kind() == InodeType::Symlink {
+			return Ok(());
+		}
+		let (access, mode) = super::acl::inherit_acl(&default, self.file.config(), ino.mode)?;
+		ino.mode = (ino.mode & !0o777) | mode;
+		let mut attrs = vec![Attribute {
+			namespace: 2,
+			name: b"posix1e.acl_access".to_vec(),
+			value: access,
+		}];
+		if ino.kind() == InodeType::Directory {
+			attrs.push(Attribute {
+				namespace: 2,
+				name: b"posix1e.acl_default".to_vec(),
+				value: default,
+			});
+		}
+		self.xattr_replace(inr, ino, &attrs)
+	}
+
+	/// Set a Linux POSIX ACL, translating to native FreeBSD oldacl storage.
+	/// The caller must enforce owner/root authorization. For a nonprivileged
+	/// caller the adapter can conservatively request setgid clearing.
+	pub fn acl_set(&mut self, inr: InodeNum, name: &OsStr, value: &[u8], create: bool, replace: bool, clear_sgid: bool) -> IoResult<()> {
+		self.mutation(|fs| fs.acl_set_inner(inr, name, value, create, replace, clear_sgid))
+	}
+
+	fn acl_set_inner(&mut self, inr: InodeNum, name: &OsStr, value: &[u8], create: bool, replace: bool, clear_sgid: bool) -> IoResult<()> {
+		self.assert_rw()?;
+		let (native, default) = super::acl::native_acl_name(name.as_encoded_bytes()).ok_or_else(|| err!(EOPNOTSUPP))?;
+		if self.superblock.flags & 0x10 == 0 {
+			return Err(err!(EOPNOTSUPP));
+		}
+		if create && replace {
+			return Err(err!(EINVAL));
+		}
+		let mut ino = self.read_inode(inr)?;
+		if ino.kind() == InodeType::Symlink || (default && ino.kind() != InodeType::Directory) {
+			return Err(err!(EOPNOTSUPP));
+		}
+		let (data, mode) = super::acl::encode_linux_acl(value, self.file.config())?;
+		let mut attrs = self.xattr_records(inr, &ino)?;
+		let found = attrs.iter().position(|a| a.namespace == 2 && a.name == native);
+		match found {
+			Some(_) if create => return Err(err!(EEXIST)),
+			None if replace => return Err(IoError::from_raw_os_error(crate::ENOATTR)),
+			Some(i) => attrs[i].value = data,
+			None => attrs.push(Attribute { namespace: 2, name: native.to_vec(), value: data }),
+		}
+		if !default {
+			ino.mode = (ino.mode & !0o777) | mode;
+			if clear_sgid {
+				ino.mode &= !0o2000;
+			}
+		}
+		// Mode and EA pointers are committed together in the same inode.
+		self.xattr_replace(inr, ino, &attrs)
+	}
+
+	/// Set or replace a native user extended attribute or translated POSIX ACL.
 	pub fn xattr_set(
 		&mut self,
 		inr: InodeNum,
@@ -355,6 +446,9 @@ impl<R: Backend> Ufs<R> {
 		create: bool,
 		replace: bool,
 	) -> IoResult<()> {
+		if super::acl::native_acl_name(name.as_encoded_bytes()).is_some() {
+			return self.acl_set(inr, name, value, create, replace, false);
+		}
 		self.mutation(|fs| fs.xattr_set_inner(inr, name, value, create, replace))
 	}
 
@@ -403,6 +497,21 @@ impl<R: Backend> Ufs<R> {
 
 	fn xattr_remove_inner(&mut self, inr: InodeNum, name: &OsStr) -> IoResult<()> {
 		self.assert_rw()?;
+		if let Some((native, default)) = super::acl::native_acl_name(name.as_encoded_bytes()) {
+			if self.superblock.flags & 0x10 == 0 {
+				return Err(err!(EOPNOTSUPP));
+			}
+			let ino = self.read_inode(inr)?;
+			if ino.kind() == InodeType::Symlink || (default && ino.kind() != InodeType::Directory) {
+				return Err(err!(EOPNOTSUPP));
+			}
+			let mut attrs = self.xattr_records(inr, &ino)?;
+			let i = attrs.iter().position(|a| a.namespace == 2 && a.name == native)
+				.ok_or_else(|| IoError::from_raw_os_error(crate::ENOATTR))?;
+			attrs.remove(i);
+			// FreeBSD mode remains authoritative when removing access ACLs.
+			return self.xattr_replace(inr, ino, &attrs);
+		}
 		let name = user_name(name)?;
 		let ino = self.read_inode(inr)?;
 		if !matches!(ino.kind(), InodeType::RegularFile | InodeType::Directory) {

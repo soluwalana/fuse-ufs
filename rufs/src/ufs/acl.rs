@@ -87,6 +87,82 @@ pub(super) fn translate_native_acl(
 	Ok(out)
 }
 
+// Linux canonical order is tag order, then increasing ID within named
+// users/groups. The fixed native oldacl limits the number of entries.
+type Entry = (u16, u32, u16);
+
+fn linux_entries(value: &[u8]) -> IoResult<Vec<Entry>> {
+	if value.len() < 4 || value[..4] != 2u32.to_le_bytes() ||
+		!(value.len() - 4).is_multiple_of(8) ||
+		!(3..=32).contains(&((value.len() - 4) / 8))
+	{
+		return Err(err!(EINVAL));
+	}
+	let mut entries = Vec::new();
+	for entry in value[4..].chunks_exact(8) {
+		let tag = u16::from_le_bytes([entry[0], entry[1]]);
+		let perm = u16::from_le_bytes([entry[2], entry[3]]);
+		let id = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+		if !matches!(tag, USER_OBJ | USER | GROUP_OBJ | GROUP | MASK | OTHER) ||
+			perm > 7 || (matches!(tag, USER | GROUP) == (id == UNDEFINED_ID))
+		{
+			return Err(err!(EINVAL));
+		}
+		entries.push((tag, id, perm));
+	}
+	if entries.windows(2).any(|w| (w[0].0, w[0].1) >= (w[1].0, w[1].1)) ||
+		[USER_OBJ, GROUP_OBJ, OTHER].iter().any(|tag| !entries.iter().any(|e| e.0 == *tag)) ||
+		(entries.iter().any(|e| matches!(e.0, USER | GROUP)) && !entries.iter().any(|e| e.0 == MASK))
+	{
+		return Err(err!(EINVAL));
+	}
+	Ok(entries)
+}
+
+fn encode_native(entries: &[Entry], config: Config) -> IoResult<Vec<u8>> {
+	let mut value = vec![0; OLDACL_SIZE];
+	let mut d = Decoder::new(Cursor::new(&mut value[..]), config);
+	d.encode(&(entries.len() as u32))?;
+	for &(tag, id, perm) in entries {
+		d.encode(&u32::from(tag))?;
+		d.encode(&id)?;
+		d.encode(&perm)?;
+		d.encode(&0u16)?;
+	}
+	Ok(value)
+}
+
+fn acl_mode(entries: &[Entry]) -> u16 {
+	let get = |tag| entries.iter().find(|e| e.0 == tag).map(|e| e.2);
+	(get(USER_OBJ).unwrap() << 6) |
+		(get(MASK).or_else(|| get(GROUP_OBJ)).unwrap() << 3) |
+		get(OTHER).unwrap()
+}
+
+// FreeBSD ufs_sync_inode_from_acl: the mask overrides group mode bits.
+pub(super) fn encode_linux_acl(value: &[u8], config: Config) -> IoResult<(Vec<u8>, u16)> {
+	let entries = linux_entries(value)?;
+	Ok((encode_native(&entries, config)?, acl_mode(&entries)))
+}
+
+// FreeBSD acl_posix1e_newfilemode and ufs_sync_acl_from_inode.
+// Named entries remain intact; the group class is bounded by the mask.
+pub(super) fn inherit_acl(value: &[u8], config: Config, mode: u16) -> IoResult<(Vec<u8>, u16)> {
+	let linux = translate_native_acl(value, config, None)?;
+	let mut entries = linux_entries(&linux).map_err(|_| err!(EIO))?;
+	let has_mask = entries.iter().any(|e| e.0 == MASK);
+	for (tag, _, perm) in &mut entries {
+		*perm &= match *tag {
+			USER_OBJ => (mode >> 6) & 7,
+			MASK => (mode >> 3) & 7,
+			GROUP_OBJ if !has_mask => (mode >> 3) & 7,
+			OTHER => mode & 7,
+			_ => 7,
+		};
+	}
+	Ok((encode_native(&entries, config)?, acl_mode(&entries)))
+}
+
 #[cfg(test)]
 mod t {
 	use super::*;
@@ -102,6 +178,34 @@ mod t {
 			d.encode(&0u16).unwrap();
 		}
 		value
+	}
+
+	#[test]
+	fn linux_acl_encoding_and_inheritance() {
+		for config in [Config::little(), Config::big()] {
+			let entries = [
+				(USER_OBJ, UNDEFINED_ID, 7),
+				(USER, 1234, 7),
+				(GROUP_OBJ, UNDEFINED_ID, 5),
+				(MASK, UNDEFINED_ID, 7),
+				(OTHER, UNDEFINED_ID, 7),
+			];
+			let raw = native(config, &entries);
+			let linux = translate_native_acl(&raw, config, None).unwrap();
+			let (encoded, mode) = encode_linux_acl(&linux, config).unwrap();
+			assert_eq!(encoded, raw);
+			assert_eq!(mode, 0o777);
+			let (inherited, mode) = inherit_acl(&encoded, config, 0o640).unwrap();
+			assert_eq!(mode, 0o640);
+			assert_eq!(translate_native_acl(&inherited, config, None).unwrap(), translate_native_acl(&raw, config, Some(0o640)).unwrap());
+			let mut malformed = linux.clone();
+			malformed[4] = 2;
+			assert!(encode_linux_acl(&malformed, config).is_err());
+			let mut malformed = linux.clone();
+			malformed[14] = 8;
+			assert!(encode_linux_acl(&malformed, config).is_err());
+			assert!(encode_linux_acl(&linux[..linux.len() - 1], config).is_err());
+		}
 	}
 
 	#[test]

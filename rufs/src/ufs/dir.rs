@@ -806,10 +806,13 @@ impl<R: Backend> Ufs<R> {
 		self.dir_require_absent(dinr, name)?;
 		let mut ino = Inode::new(kind, perm, uid, gid, self.superblock.bsize as u32);
 		let inr = self.inode_alloc(&mut ino)?;
+		if let Err(e) = self.inherit_creation_acl(dinr, inr) {
+			return self.rollback_new_inode(inr, 1, e);
+		}
 		if let Err(e) = self.dir_newlink(dinr, inr, name, kind) {
 			return self.rollback_new_inode(inr, 1, e);
 		}
-		Ok(ino.as_attr(inr))
+		self.inode_attr(inr)
 	}
 
 	pub fn mkdir(
@@ -846,6 +849,9 @@ impl<R: Backend> Ufs<R> {
 		let inr = self.inode_alloc(&mut ino)?;
 		let block = newdir(dinr, inr, self.file.config())?;
 		if let Err(e) = self.inode_write(inr, 0, &block) {
+			return self.rollback_new_inode(inr, 1, e);
+		}
+		if let Err(e) = self.inherit_creation_acl(dinr, inr) {
 			return self.rollback_new_inode(inr, 1, e);
 		}
 		// Initialize "." and ".." before exposing the new directory.
