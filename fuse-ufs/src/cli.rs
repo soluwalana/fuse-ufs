@@ -3,12 +3,22 @@ use std::path::PathBuf;
 use clap::Parser;
 use clap_verbosity_flag::{Verbosity, WarnLevel};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Profile {
+	Ufs2,
+	Ps5,
+}
+
 #[derive(Parser)]
 #[command(version, about)]
 pub struct Cli {
 	/// Mount options to pass to the kernel
 	#[arg(short, long, value_delimiter(','))]
 	pub options: Vec<String>,
+
+	/// Filesystem dialect (PS5 currently supports read-only inspection).
+	#[arg(long, value_enum, default_value = "ufs2")]
+	pub profile: Profile,
 
 	/// Path to the device
 	pub device:     PathBuf,

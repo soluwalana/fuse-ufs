@@ -6,7 +6,7 @@ use clap::Parser;
 use nix::unistd::daemon;
 use rufs::Ufs;
 
-use crate::cli::Cli;
+use crate::cli::{Cli, Profile};
 
 #[allow(clippy::unnecessary_cast)]
 mod consts {
@@ -59,6 +59,9 @@ fn main() -> Result<()> {
 		.init();
 
 	let (opts, rw) = cli.options()?;
+	if cli.profile == Profile::Ps5 && rw {
+		anyhow::bail!("PS5 allocation extension is not fully decoded; writable mounts are not supported yet");
+	}
 	#[cfg(feature = "fuse2")]
 	if rw {
 		anyhow::bail!("FUSE2 writable lifecycle is not supported; use FUSE3 or a read-only mount");
@@ -75,8 +78,12 @@ fn main() -> Result<()> {
 	}
 	#[cfg(feature = "fuse3")]
 	let clean_shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let mut ufs = Ufs::open(&cli.device, rw)?;
+	if cli.profile == Profile::Ps5 {
+		ufs.inspect_ps5_extension()?;
+	}
 	let fs = Fs {
-		ufs: Ufs::open(&cli.device, rw)?,
+		ufs,
 		#[cfg(feature = "fuse3")]
 		clean_shutdown: clean_shutdown.clone(),
 		atime,

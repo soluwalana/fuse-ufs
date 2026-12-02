@@ -13,6 +13,7 @@ mod checkhash;
 mod dir;
 mod ialloc;
 mod inode;
+mod ps5;
 #[cfg(test)]
 mod recovery_tests;
 mod symlink;
@@ -269,6 +270,12 @@ impl<R: Backend> Ufs<R> {
 			pins: Default::default(),
 			session: Default::default(),
 		};
+		// Recognized Sony allocation metadata must not be modified by the
+		// standard allocator, even if its soft-update flag was cleared.
+		if s.write_enabled() && s.ps5_extension_marker()?.is_some() {
+			log::error!("Sony UFS2 allocation extension detected; use --profile ps5 -oro for inspection");
+			return Err(err!(EOPNOTSUPP));
+		}
 		s.check()?;
 		Ok(s)
 	}
