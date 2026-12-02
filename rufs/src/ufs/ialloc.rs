@@ -390,7 +390,8 @@ impl<R: Backend> Ufs<R> {
 				bs
 			};
 			if new_alloc > used {
-				self.file.fill_at(bno.get() * fs + used, 0u8, (new_alloc - used) as usize)?;
+				self.file
+					.fill_at(bno.get() * fs + used, 0u8, (new_alloc - used) as usize)?;
 			}
 			if new_alloc < old_alloc {
 				self.inode_free_block(ino, bno.get() + new_alloc / fs, old_alloc - new_alloc)?;
@@ -888,7 +889,7 @@ fn truncate_sparse_indirect_boundaries() {
 		ino.nlink = 1;
 		sb.cstotal.nbfree = 24;
 		let mut img = image(&sb);
-		
+
 		let cgo = sb.cblkno as usize * fs;
 		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
 			.decode()
@@ -906,18 +907,25 @@ fn truncate_sparse_indirect_boundaries() {
 				.unwrap();
 		}
 		let mut ufs = Ufs {
-			file:       Decoder::new(
-				BlockReader::new(Cursor::new(img), fs, true),
-				config,
-			),
+			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 			superblock: sb,
 		};
 
 		let (single, double, triple, _) = ufs.inode_data_zones();
 		let n = bs / size_of::<u64>() as u64;
 		let data = vec![0x5a; bs as usize];
-		for lbn in [0, single, single + 1, double, double + 1, double + n,
-			triple, triple + 1, triple + n, triple + n * n] {
+		for lbn in [
+			0,
+			single,
+			single + 1,
+			double,
+			double + 1,
+			double + n,
+			triple,
+			triple + 1,
+			triple + n,
+			triple + n * n,
+		] {
 			ufs.inode_write(inr, lbn * bs, &data).unwrap();
 		}
 		// Include a cutoff in a missing subtree, exact boundaries, and a
@@ -933,7 +941,10 @@ fn truncate_sparse_indirect_boundaries() {
 		}
 		ufs.inode_truncate(inr, (triple + 1) * bs).unwrap();
 		let mut actual = vec![0xff; bs as usize];
-		assert_eq!(ufs.inode_read(inr, triple * bs, &mut actual).unwrap(), actual.len());
+		assert_eq!(
+			ufs.inode_read(inr, triple * bs, &mut actual).unwrap(),
+			actual.len()
+		);
 		assert_eq!(&actual[..3], &[0x5a; 3]);
 		assert!(actual[3..].iter().all(|&v| v == 0));
 		for (lbn, blocks) in [
@@ -956,7 +967,9 @@ fn truncate_sparse_indirect_boundaries() {
 		assert_eq!(ufs.read_inode(inr).unwrap().blocks, 0);
 		ufs.inode_truncate(inr, 0).unwrap();
 		let mut bitmap = [0u8; 32];
-		ufs.file.read_at((cgo + cg.freeoff as usize) as u64, &mut bitmap).unwrap();
+		ufs.file
+			.read_at((cgo + cg.freeoff as usize) as u64, &mut bitmap)
+			.unwrap();
 		assert_eq!(&bitmap[..8], &[0; 8]);
 		assert_eq!(&bitmap[8..], &[0xff; 24]);
 		assert_eq!(ufs.superblock.cstotal.nbfree, 24);

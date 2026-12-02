@@ -255,7 +255,9 @@ fn unmount_busy_diagnostics() {
 	] {
 		assert!(unmount_is_busy(message));
 	}
-	assert!(!unmount_is_busy("umount: /tmp/test: Operation not permitted"));
+	assert!(!unmount_is_busy(
+		"umount: /tmp/test: Operation not permitted"
+	));
 	assert!(!unmount_is_busy("umount: /tmp/test: not mounted"));
 }
 
