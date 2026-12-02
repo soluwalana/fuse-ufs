@@ -80,8 +80,24 @@ pub struct Info {
 	pub fsmnt: Vec<u8>,
 }
 
+// FreeBSD fs.h / ffs_mountfs / ffs_unmount.
+const FS_UNCLEAN: i32 = 0x01;
+const FS_DOSOFTDEP: i32 = 0x02;
+const FS_NEEDSFSCK: i32 = 0x04;
+const FS_SUJ: i32 = 0x08;
+const FS_GJOURNAL: i32 = 0x40;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WriteSession {
+	#[default]
+	Idle,
+	Active,
+	Failed,
+}
+
 /// Berkley Unix (Fast) Filesystem v2
 pub struct Ufs<R: Backend> {
+	session: std::cell::Cell<WriteSession>,
 	pins:       std::collections::BTreeMap<InodeNum, u64>,
 	file:       Decoder<BlockReader<R>>,
 	superblock: Superblock,
@@ -94,8 +110,95 @@ impl Ufs<File> {
 	}
 
 	/// Durably synchronize the entire backing filesystem device.
+	/// Ordinary sync must never mark an active filesystem clean.
 	pub fn sync_all(&self) -> IoResult<()> {
-		self.file.inner().sync_all()
+		let result = self.file.inner().sync_all();
+		if result.is_err() && self.session.get() == WriteSession::Active {
+			self.session.set(WriteSession::Failed);
+		}
+		result
+	}
+
+	/// Mark an initially clean filesystem dirty and durably publish that
+	/// marker before a writable mount accepts operations.
+	pub fn begin_write_session(&mut self) -> IoResult<()> {
+		if !self.write_enabled() {
+			return Ok(());
+		}
+		if self.session.get() != WriteSession::Idle {
+			return Err(err!(EBUSY));
+		}
+		self.check_write_session_features()?;
+		self.session.set(WriteSession::Active);
+		let result = self.update_sb(|sb| {
+			sb.clean = 0;
+			sb.ronly = 0;
+			sb.mtime = std::time::SystemTime::now()
+				.duration_since(std::time::SystemTime::UNIX_EPOCH)
+				.unwrap_or_default().as_secs() as UfsTime;
+		}).and_then(|()| self.sync_all());
+		if result.is_err() {
+			self.session.set(WriteSession::Failed);
+		}
+		result
+	}
+
+	/// Called only on successful FUSE teardown, never in Drop.
+	/// A failed or interrupted session must remain dirty for native fsck.
+	pub fn finish_write_session(&mut self) -> IoResult<()> {
+		match self.session.get() {
+			WriteSession::Idle => return Ok(()),
+			WriteSession::Failed => return Err(err!(EIO)),
+			WriteSession::Active => {}
+		}
+		let result = self.finish_write_session_inner();
+		if result.is_err() {
+			self.session.set(WriteSession::Failed);
+			// Best effort only: if the clean-marker write or sync failed,
+			// restore a dirty marker rather than claim a successful unmount.
+			if self.superblock.clean != 0 {
+				let _ = self.update_sb(|sb| sb.clean = 0);
+				let _ = self.sync_all();
+			}
+		} else {
+			self.session.set(WriteSession::Idle);
+		}
+		result
+	}
+
+	fn finish_write_session_inner(&mut self) -> IoResult<()> {
+		self.inode_drop_pins()?;
+		self.sync_all()?;
+		if self.superblock.flags & (FS_UNCLEAN | FS_NEEDSFSCK) != 0 ||
+			self.superblock.pendingblocks != 0 ||
+			self.superblock.pendinginodes != 0 ||
+			self.superblock.unrefs != 0
+		{
+			return Err(err!(EIO));
+		}
+		// Audit persisted metadata before publishing a clean marker.
+		self.check()?;
+		self.update_sb(|sb| sb.clean = 1)?;
+		self.sync_all()
+	}
+
+	fn check_write_session_features(&self) -> IoResult<()> {
+		let sb = &self.superblock;
+		if sb.clean == 0 || sb.flags & (FS_UNCLEAN | FS_NEEDSFSCK) != 0 ||
+			sb.pendingblocks != 0 || sb.pendinginodes != 0 || sb.unrefs != 0
+		{
+			log::error!("filesystem requires native fsck before writable mount");
+			return Err(err!(EIO));
+		}
+		// Do not pretend that our write order implements soft dependencies,
+		// journal replay, or snapshot copy-on-write.
+		if sb.flags & (FS_DOSOFTDEP | FS_SUJ | FS_GJOURNAL) != 0 ||
+			sb.snapinum.iter().any(|&n| n != 0)
+		{
+			log::error!("soft updates, journals and snapshots require native write support");
+			return Err(err!(EOPNOTSUPP));
+		}
+		Ok(())
 	}
 }
 
@@ -133,6 +236,7 @@ impl<R: Backend> Ufs<R> {
 			file,
 			superblock,
 			pins: Default::default(),
+			session: Default::default(),
 		};
 		s.check()?;
 		Ok(s)
@@ -507,6 +611,7 @@ mod t {
 			d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
 			d.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0xa5; 8]).unwrap();
 			let mut ufs = Ufs {
+				session: Default::default(),
 				file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 				superblock: sb,
 				pins: Default::default(),
@@ -545,6 +650,7 @@ mod t {
 			d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
 			d.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0x55; 4]).unwrap();
 			let mut ufs = Ufs {
+				session: Default::default(),
 				pins: Default::default(),
 				file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 				superblock: sb,
@@ -583,6 +689,53 @@ mod t {
 			let disk: Superblock = ufs.file.decode_at(SBLOCK_UFS2 as u64).unwrap();
 			ufs.file.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0x99]).unwrap();
 			assert!(ufs.verify_superblock_hash(SBLOCK_UFS2 as u64, &disk).is_err());
+		}
+	}
+
+	#[test]
+	fn write_session_dirty_marker_and_clean_unmount() {
+		use std::io::Write;
+		for config in [Config::little(), Config::big()] {
+			let mut sb = superblock();
+			sb.clean = 1;
+			let fs = sb.fsize as usize;
+			let cga = sb.cblkno as u64 * fs as u64;
+			let alt = sb.sblkno as u64 * fs as u64;
+			let mut img = image(&sb);
+			let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
+			d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
+			d.encode_at(alt, &sb).unwrap();
+			let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+			cg.magic = CG_MAGIC;
+			cg.ndblk = sb.fpg as u32;
+			cg.freeoff = 1024;
+			d.encode_at(cga, &cg).unwrap();
+			let mut file = tempfile::tempfile().unwrap();
+			file.write_all(&img).unwrap();
+			file.rewind().unwrap();
+			let mut ufs = Ufs {
+				session: Default::default(),
+				pins: Default::default(),
+				file: Decoder::new(BlockReader::new(file, fs, true), config),
+				superblock: sb,
+			};
+			ufs.begin_write_session().unwrap();
+			assert!(!ufs.info().clean);
+			ufs.sync_all().unwrap();
+			let disk: Superblock = ufs.file.decode_at(SBLOCK_UFS2 as u64).unwrap();
+			assert_eq!(disk.clean, 0);
+			assert!(disk.mtime > 0);
+			ufs.finish_write_session().unwrap();
+			let disk: Superblock = ufs.file.decode_at(SBLOCK_UFS2 as u64).unwrap();
+			assert_eq!(disk.clean, 1);
+			assert!(ufs.info().clean);
+			ufs.begin_write_session().unwrap();
+			ufs.session.set(WriteSession::Failed);
+			assert!(ufs.finish_write_session().is_err());
+			let disk: Superblock = ufs.file.decode_at(SBLOCK_UFS2 as u64).unwrap();
+			assert_eq!(disk.clean, 0);
+			ufs.session.set(WriteSession::Idle);
+			assert!(ufs.begin_write_session().is_err());
 		}
 	}
 

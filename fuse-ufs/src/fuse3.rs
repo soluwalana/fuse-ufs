@@ -55,15 +55,12 @@ impl Filesystem for Fs {
 		if self.ufs.write_enabled() {
 			let _ = config.add_capabilities(fuser::consts::FUSE_AUTO_INVAL_DATA);
 		}
-		Ok(())
+		run(|| self.ufs.begin_write_session())
 	}
 
 	fn destroy(&mut self) {
-		if let Err(e) = self.ufs.inode_drop_pins() {
-			log::error!("final inode reclamation failed: {e}");
-		}
-		if let Err(e) = self.ufs.sync_all() {
-			log::error!("final filesystem sync failed: {e}");
+		if let Err(e) = self.ufs.finish_write_session() {
+			log::error!("final filesystem synchronization failed; leaving filesystem dirty: {e}");
 		}
 	}
 
