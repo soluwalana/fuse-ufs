@@ -13,10 +13,10 @@ mod checkhash;
 mod dir;
 mod ialloc;
 mod inode;
-mod symlink;
-mod xattr;
 #[cfg(test)]
 mod recovery_tests;
+mod symlink;
+mod xattr;
 
 use crate::{
 	blockreader::{Backend, BlockReader},
@@ -284,7 +284,8 @@ impl<R: Backend> Ufs<R> {
 		if self.session.get() == WriteSession::Failed {
 			return Err(err!(EIO));
 		}
-		if self.file.inner().requires_write_session() && self.session.get() != WriteSession::Active {
+		if self.file.inner().requires_write_session() && self.session.get() != WriteSession::Active
+		{
 			return Err(err!(EROFS));
 		}
 		Ok(())
@@ -297,7 +298,9 @@ impl<R: Backend> Ufs<R> {
 		let before = self.file.inner().write_epoch();
 		let result = op(self);
 		if self.file.inner().write_epoch() != before &&
-			result.as_ref().is_err_and(|e| e.raw_os_error() != Some(libc::ENOSPC))
+			result
+				.as_ref()
+				.is_err_and(|e| e.raw_os_error() != Some(libc::ENOSPC))
 		{
 			self.fail_write_session();
 		}
@@ -481,14 +484,18 @@ impl<R: Backend> Ufs<R> {
 			if let Some(base) = summary {
 				let counts = self.cg_check_inode_summary(u64::from(i), &cg, base)?;
 				for (total, count) in totals.iter_mut().zip(counts) {
-					*total = total.checked_add(i64::from(count)).ok_or_else(|| err!(EIO))?;
+					*total = total
+						.checked_add(i64::from(count))
+						.ok_or_else(|| err!(EIO))?;
 				}
 			}
 		}
 		if summary.is_some() {
 			let cs = &self.superblock.cstotal;
 			if totals != [cs.ndir, cs.nbfree, cs.nifree, cs.nffree] {
-				log::error!("global allocation summary differs from cylinder groups; native fsck required");
+				log::error!(
+					"global allocation summary differs from cylinder groups; native fsck required"
+				);
 				return Err(err!(EIO));
 			}
 		}
@@ -499,14 +506,22 @@ impl<R: Backend> Ufs<R> {
 	// Native fsck_ffs pass5 compares the per-group summaries, inode map,
 	// and global totals. This inexpensive audit deliberately does not
 	// reconstruct ownership or repair a damaged filesystem.
-	fn cg_check_inode_summary(&mut self, idx: u64, cg: &CylGroup, summary: u64) -> IoResult<[i32; 4]> {
+	fn cg_check_inode_summary(
+		&mut self,
+		idx: u64,
+		cg: &CylGroup,
+		summary: u64,
+	) -> IoResult<[i32; 4]> {
 		let ipg = u64::from(self.superblock.ipg);
 		let inopb = u64::from(self.superblock.inopb);
 		let cgo = self.cg_addr(idx);
 		let len = ipg.div_ceil(8);
 		let initialized = u64::from(cg.initediblk);
-		if u64::from(cg.cgx) != idx || u64::from(cg.niblk) != ipg ||
-			inopb == 0 || initialized > ipg || !initialized.is_multiple_of(inopb) ||
+		if u64::from(cg.cgx) != idx ||
+			u64::from(cg.niblk) != ipg ||
+			inopb == 0 ||
+			initialized > ipg ||
+			!initialized.is_multiple_of(inopb) ||
 			u64::from(cg.iusedoff) < 168 ||
 			u64::from(cg.iusedoff) + len > u64::from(cg.freeoff) ||
 			u64::from(cg.freeoff) > self.superblock.bsize as u64
@@ -514,7 +529,8 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EIO));
 		}
 		let mut bitmap = vec![0; len as usize];
-		self.file.read_at(cgo + u64::from(cg.iusedoff), &mut bitmap)?;
+		self.file
+			.read_at(cgo + u64::from(cg.iusedoff), &mut bitmap)?;
 		let mut used = 0i64;
 		for n in 0..ipg {
 			let allocated = bitmap[(n / 8) as usize] & (1 << (n % 8)) != 0;
@@ -953,7 +969,9 @@ mod t {
 			let fs = sb.fsize as u64;
 			let cgo = sb.cblkno as u64 * fs;
 			let summary = sb.csaddr as u64 * fs;
-			let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+			let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
+				.decode()
+				.unwrap();
 			cg.magic = CG_MAGIC;
 			cg.niblk = sb.ipg;
 			cg.initediblk = sb.ipg;
@@ -970,9 +988,12 @@ mod t {
 			d.encode_at(cgo + 512, &7u8).unwrap();
 			d.encode_at(summary, &cg.cs).unwrap();
 			let mut ufs = Ufs {
-				session: Default::default(),
-				pins: Default::default(),
-				file: Decoder::new(BlockReader::new(Cursor::new(img), fs as usize, true), config),
+				session:    Default::default(),
+				pins:       Default::default(),
+				file:       Decoder::new(
+					BlockReader::new(Cursor::new(img), fs as usize, true),
+					config,
+				),
 				superblock: sb,
 			};
 			ufs.check().unwrap();

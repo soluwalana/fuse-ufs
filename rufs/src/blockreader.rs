@@ -25,7 +25,7 @@ pub struct BlockReader<T: Backend> {
 	rw:           bool,
 	// After a failed backend write its cursor and on-disk contents are uncertain.
 	write_failed: bool,
-	write_epoch: u64,
+	write_epoch:  u64,
 	// File-backed images require a real durability fence; memory fixtures
 	// have no volatile device cache.
 	fence:        Option<fn(&T) -> IoResult<()>>,

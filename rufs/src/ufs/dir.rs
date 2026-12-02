@@ -648,11 +648,25 @@ impl<R: Backend> Ufs<R> {
 		self.inode_free(inr)
 	}
 
-	pub fn rename(&mut self, d_dinr: InodeNum, d_name: &OsStr, s_dinr: InodeNum, s_name: &OsStr, replace: bool) -> IoResult<InodeNum> {
+	pub fn rename(
+		&mut self,
+		d_dinr: InodeNum,
+		d_name: &OsStr,
+		s_dinr: InodeNum,
+		s_name: &OsStr,
+		replace: bool,
+	) -> IoResult<InodeNum> {
 		self.mutation(|fs| fs.rename_inner(d_dinr, d_name, s_dinr, s_name, replace))
 	}
 
-	fn rename_inner(&mut self, d_dinr: InodeNum, d_name: &OsStr, s_dinr: InodeNum, s_name: &OsStr, replace: bool) -> IoResult<InodeNum> {
+	fn rename_inner(
+		&mut self,
+		d_dinr: InodeNum,
+		d_name: &OsStr,
+		s_dinr: InodeNum,
+		s_name: &OsStr,
+		replace: bool,
+	) -> IoResult<InodeNum> {
 		self.assert_rw()?;
 		check_name_is_legal(s_name.as_encoded_bytes(), false)?;
 		check_name_is_legal(d_name.as_encoded_bytes(), false)?;
@@ -767,11 +781,27 @@ impl<R: Backend> Ufs<R> {
 		Err(e)
 	}
 
-	pub fn mknod(&mut self, dinr: InodeNum, name: &OsStr, kind: InodeType, perm: u16, uid: u32, gid: u32) -> IoResult<InodeAttr> {
+	pub fn mknod(
+		&mut self,
+		dinr: InodeNum,
+		name: &OsStr,
+		kind: InodeType,
+		perm: u16,
+		uid: u32,
+		gid: u32,
+	) -> IoResult<InodeAttr> {
 		self.mutation(|fs| fs.mknod_inner(dinr, name, kind, perm, uid, gid))
 	}
 
-	fn mknod_inner(&mut self, dinr: InodeNum, name: &OsStr, kind: InodeType, perm: u16, uid: u32, gid: u32) -> IoResult<InodeAttr> {
+	fn mknod_inner(
+		&mut self,
+		dinr: InodeNum,
+		name: &OsStr,
+		kind: InodeType,
+		perm: u16,
+		uid: u32,
+		gid: u32,
+	) -> IoResult<InodeAttr> {
 		self.assert_rw()?;
 		self.dir_require_absent(dinr, name)?;
 		let mut ino = Inode::new(kind, perm, uid, gid, self.superblock.bsize as u32);
@@ -782,11 +812,25 @@ impl<R: Backend> Ufs<R> {
 		Ok(ino.as_attr(inr))
 	}
 
-	pub fn mkdir(&mut self, dinr: InodeNum, name: &OsStr, perm: u16, uid: u32, gid: u32) -> IoResult<InodeAttr> {
+	pub fn mkdir(
+		&mut self,
+		dinr: InodeNum,
+		name: &OsStr,
+		perm: u16,
+		uid: u32,
+		gid: u32,
+	) -> IoResult<InodeAttr> {
 		self.mutation(|fs| fs.mkdir_inner(dinr, name, perm, uid, gid))
 	}
 
-	fn mkdir_inner(&mut self, dinr: InodeNum, name: &OsStr, perm: u16, uid: u32, gid: u32) -> IoResult<InodeAttr> {
+	fn mkdir_inner(
+		&mut self,
+		dinr: InodeNum,
+		name: &OsStr,
+		perm: u16,
+		uid: u32,
+		gid: u32,
+	) -> IoResult<InodeAttr> {
 		self.assert_rw()?;
 		self.dir_require_absent(dinr, name)?;
 		let parent = self.read_inode(dinr)?;

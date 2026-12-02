@@ -55,7 +55,12 @@ impl<R: Backend> Ufs<R> {
 		self.mutation(|fs| fs.inode_write_inner(inr, offset, buffer))
 	}
 
-	fn inode_write_inner(&mut self, inr: InodeNum, mut offset: u64, buffer: &[u8]) -> IoResult<usize> {
+	fn inode_write_inner(
+		&mut self,
+		inr: InodeNum,
+		mut offset: u64,
+		buffer: &[u8],
+	) -> IoResult<usize> {
 		log::trace!("inode_write({inr}, {offset}, {})", buffer.len());
 		self.assert_rw()?;
 
@@ -286,11 +291,19 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
-	pub fn inode_modify(&mut self, inr: InodeNum, f: impl FnOnce(InodeAttr) -> InodeAttr) -> IoResult<InodeAttr> {
+	pub fn inode_modify(
+		&mut self,
+		inr: InodeNum,
+		f: impl FnOnce(InodeAttr) -> InodeAttr,
+	) -> IoResult<InodeAttr> {
 		self.mutation(|fs| fs.inode_modify_inner(inr, f))
 	}
 
-	fn inode_modify_inner(&mut self, inr: InodeNum, f: impl FnOnce(InodeAttr) -> InodeAttr) -> IoResult<InodeAttr> {
+	fn inode_modify_inner(
+		&mut self,
+		inr: InodeNum,
+		f: impl FnOnce(InodeAttr) -> InodeAttr,
+	) -> IoResult<InodeAttr> {
 		self.assert_rw()?;
 		let mut ino = self.read_inode(inr)?;
 		let old = ino.as_attr(inr);

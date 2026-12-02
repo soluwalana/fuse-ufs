@@ -1,10 +1,12 @@
-use super::{testfs::*, *};
-use rand::{rngs::StdRng, Rng, SeedableRng};
 use std::{
 	cell::{Cell, RefCell},
 	io::Write,
 	rc::Rc,
 };
+
+use rand::{rngs::StdRng, Rng, SeedableRng};
+
+use super::{testfs::*, *};
 
 fn fixture(config: Config) -> (Superblock, Vec<u8>, u64) {
 	let mut sb = superblock();
@@ -12,7 +14,9 @@ fn fixture(config: Config) -> (Superblock, Vec<u8>, u64) {
 	sb.cstotal.nbfree = 24;
 	let fs = sb.fsize as u64;
 	let cgo = sb.cblkno as u64 * fs;
-	let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+	let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
+		.decode()
+		.unwrap();
 	cg.magic = CG_MAGIC;
 	cg.ndblk = sb.fpg as u32;
 	cg.cs.nbfree = 24;
@@ -38,7 +42,12 @@ fn interrupted_file_session_cannot_resume_writes_without_repair() {
 		file.as_file().sync_all().unwrap();
 		{
 			let mut ufs = Ufs::open(file.path(), true).unwrap();
-			assert_eq!(ufs.inode_write(InodeNum::ROOT, 0, b"x").unwrap_err().raw_os_error(), Some(libc::EROFS));
+			assert_eq!(
+				ufs.inode_write(InodeNum::ROOT, 0, b"x")
+					.unwrap_err()
+					.raw_os_error(),
+				Some(libc::EROFS)
+			);
 			ufs.begin_write_session().unwrap();
 			ufs.inode_write(InodeNum::ROOT, 0, b"persisted").unwrap();
 			ufs.sync_all().unwrap();
@@ -50,7 +59,10 @@ fn interrupted_file_session_cannot_resume_writes_without_repair() {
 		assert_eq!(ro.inode_read(InodeNum::ROOT, 0, &mut data).unwrap(), 9);
 		assert_eq!(&data, b"persisted");
 		let mut rw = Ufs::open(file.path(), true).unwrap();
-		assert_eq!(rw.begin_write_session().unwrap_err().raw_os_error(), Some(libc::EIO));
+		assert_eq!(
+			rw.begin_write_session().unwrap_err().raw_os_error(),
+			Some(libc::EIO)
+		);
 		assert!(rw.inode_write(InodeNum::ROOT, 0, b"bad").is_err());
 	}
 }
@@ -65,9 +77,9 @@ fn seeded_sparse_mutations_match_byte_model() {
 			let frag = sb.frag as i64;
 			let inr = InodeNum::ROOT;
 			let mut ufs = Ufs {
-				session: Default::default(),
-				pins: Default::default(),
-				file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+				session:    Default::default(),
+				pins:       Default::default(),
+				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 				superblock: sb,
 			};
 			let mut rng = StdRng::seed_from_u64(seed);
@@ -107,10 +119,10 @@ fn seeded_sparse_mutations_match_byte_model() {
 // Shared storage lets the test inspect the resulting image independently,
 // including after the driver has poisoned its own backend.
 struct FaultDisk {
-	bytes: Rc<RefCell<Vec<u8>>>,
-	pos: u64,
+	bytes:  Rc<RefCell<Vec<u8>>>,
+	pos:    u64,
 	writes: Rc<Cell<usize>>,
-	limit: usize,
+	limit:  usize,
 }
 
 impl Read for FaultDisk {
@@ -159,7 +171,9 @@ fn injected_write_failures_poison_session_and_preserve_dirty_marker() {
 	for config in [Config::little(), Config::big()] {
 		let (mut sb, mut img, _) = fixture(config);
 		sb.clean = 0;
-		Decoder::new(Cursor::new(&mut img[..]), config).encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
+		Decoder::new(Cursor::new(&mut img[..]), config)
+			.encode_at(SBLOCK_UFS2 as u64, &sb)
+			.unwrap();
 		let fs = sb.fsize as usize;
 		let bs = sb.bsize as u64;
 		// Start in a dirty session. The marker is already durable in this
@@ -167,12 +181,19 @@ fn injected_write_failures_poison_session_and_preserve_dirty_marker() {
 		let run = |limit| {
 			let bytes = Rc::new(RefCell::new(img.clone()));
 			let writes = Rc::new(Cell::new(0));
-			let disk = FaultDisk { bytes: bytes.clone(), pos: 0, writes: writes.clone(), limit };
-			let disk_sb: Superblock = Decoder::new(Cursor::new(&img[..]), config).decode_at(SBLOCK_UFS2 as u64).unwrap();
+			let disk = FaultDisk {
+				bytes: bytes.clone(),
+				pos: 0,
+				writes: writes.clone(),
+				limit,
+			};
+			let disk_sb: Superblock = Decoder::new(Cursor::new(&img[..]), config)
+				.decode_at(SBLOCK_UFS2 as u64)
+				.unwrap();
 			let mut ufs = Ufs {
-				session: Cell::new(WriteSession::Active),
-				pins: Default::default(),
-				file: Decoder::new(BlockReader::new(disk, fs, true), config),
+				session:    Cell::new(WriteSession::Active),
+				pins:       Default::default(),
+				file:       Decoder::new(BlockReader::new(disk, fs, true), config),
 				superblock: disk_sb,
 			};
 			let result = ufs.inode_write(InodeNum::ROOT, UFS_NDADDR as u64 * bs, b"x");
@@ -184,13 +205,18 @@ fn injected_write_failures_poison_session_and_preserve_dirty_marker() {
 				Ok(n) => assert_eq!(n, 1),
 			}
 			let data = bytes.borrow();
-			let disk: Superblock = Decoder::new(Cursor::new(data.as_slice()), config).decode_at(SBLOCK_UFS2 as u64).unwrap();
+			let disk: Superblock = Decoder::new(Cursor::new(data.as_slice()), config)
+				.decode_at(SBLOCK_UFS2 as u64)
+				.unwrap();
 			assert_eq!(disk.clean, 0, "cut {limit}");
 			writes.get()
 		};
 		let total = run(usize::MAX);
 		assert!(total > 12);
-		for cut in (0..12).chain((1..12).map(|n| total * n / 12)).chain([total - 1]) {
+		for cut in (0..12)
+			.chain((1..12).map(|n| total * n / 12))
+			.chain([total - 1])
+		{
 			assert_eq!(run(cut), cut);
 		}
 	}

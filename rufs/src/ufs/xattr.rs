@@ -347,11 +347,25 @@ impl<R: Backend> Ufs<R> {
 
 	/// Set or replace a native user extended attribute. Linux ACL/system
 	/// namespaces require separate policy and format translation.
-	pub fn xattr_set(&mut self, inr: InodeNum, name: &OsStr, value: &[u8], create: bool, replace: bool) -> IoResult<()> {
+	pub fn xattr_set(
+		&mut self,
+		inr: InodeNum,
+		name: &OsStr,
+		value: &[u8],
+		create: bool,
+		replace: bool,
+	) -> IoResult<()> {
 		self.mutation(|fs| fs.xattr_set_inner(inr, name, value, create, replace))
 	}
 
-	fn xattr_set_inner(&mut self, inr: InodeNum, name: &OsStr, value: &[u8], create: bool, replace: bool) -> IoResult<()> {
+	fn xattr_set_inner(
+		&mut self,
+		inr: InodeNum,
+		name: &OsStr,
+		value: &[u8],
+		create: bool,
+		replace: bool,
+	) -> IoResult<()> {
 		self.assert_rw()?;
 		let name = user_name(name)?;
 		if value.len() > self.superblock.bsize as usize * UFS_NXADDR {
