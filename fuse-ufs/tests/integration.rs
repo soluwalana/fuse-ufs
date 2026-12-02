@@ -7,7 +7,7 @@ use std::{
 	io::{Error, ErrorKind, Read, Seek, SeekFrom, Write},
 	os::unix::{ffi::OsStringExt, fs::MetadataExt},
 	path::{Path, PathBuf},
-	process::{Child, Command, Output},
+	process::{Child, Command, Output, Stdio},
 	sync::LazyLock,
 	thread::sleep,
 	time::{Duration, Instant},
@@ -45,7 +45,8 @@ fn sudo(cmd: &str) -> Command {
 		.unwrap_or_else(|| SUDO.to_string());
 
 	let mut c = Command::new(sudo);
-	c.arg(cmd);
+	// Never let parallel tests prompt for credentials on the shared terminal.
+	c.arg("-n").arg(cmd);
 	c
 }
 
@@ -116,6 +117,7 @@ where
 struct Harness {
 	d:      TempDir,
 	child:  Child,
+	log:    File,
 	img:    PathBuf,
 	delete: bool,
 }
@@ -138,9 +140,20 @@ fn harness(img: &Path, delete: bool) -> Harness {
 		cmd.arg("-orw");
 	}
 
-	let child = cmd.arg("-f").arg(img).arg(d.path()).spawn().unwrap();
+	// Child processes bypass libtest's output capture. Give each mount its
+	// own log and no terminal input, rather than sharing the test runner's TTY.
+	let mut log = tempfile::tempfile().unwrap();
+	let mut child = cmd
+		.arg("-f")
+		.arg(img)
+		.arg(d.path())
+		.stdin(Stdio::null())
+		.stdout(log.try_clone().unwrap())
+		.stderr(log.try_clone().unwrap())
+		.spawn()
+		.unwrap();
 
-	waitfor(Duration::from_secs(5), || {
+	if waitfor(Duration::from_secs(5), || {
 		let s = nix::sys::statfs::statfs(d.path()).expect("failed to statfs");
 		cfg_if! {
 			if #[cfg(any(target_os = "freebsd", target_os = "macos"))] {
@@ -152,11 +165,23 @@ fn harness(img: &Path, delete: bool) -> Harness {
 			}
 		}
 	})
-	.expect("failed to wait for fuse-ufs");
+	.is_err()
+	{
+		let _ = child.kill();
+		let status = child.wait();
+		let mut output = Vec::new();
+		log.rewind().unwrap();
+		log.read_to_end(&mut output).unwrap();
+		panic!(
+			"failed to wait for fuse-ufs ({status:?}):\n{}",
+			String::from_utf8_lossy(&output)
+		);
+	}
 
 	Harness {
 		d,
 		child,
+		log,
 		img: img.into(),
 		delete,
 	}
@@ -180,12 +205,19 @@ fn harness_rw(img: &Path) -> Harness {
 
 	let uid = unsafe { libc::getuid() };
 	if uid != 0 {
-		let _ = sudo("chown")
+		let output = sudo("chown")
 			.arg("-R")
 			.arg(uid.to_string())
 			.arg(h.d.path())
-			.status()
+			.stdin(Stdio::null())
+			.output()
 			.unwrap();
+		assert!(
+			output.status.success(),
+			"test image chown failed ({}); configure noninteractive sudo/doas: {}",
+			output.status,
+			String::from_utf8_lossy(&output.stderr)
+		);
 	}
 
 	h
@@ -237,7 +269,13 @@ impl Drop for Harness {
 			}
 			sleep(Duration::from_millis(50));
 		}
-		let _ = self.child.wait();
+		let status = self.child.wait();
+		if std::thread::panicking() || !status.as_ref().is_ok_and(|s| s.success()) {
+			let mut output = Vec::new();
+			if self.log.rewind().is_ok() && self.log.read_to_end(&mut output).is_ok() {
+				eprintln!("fuse-ufs exit {status:?}:\n{}", String::from_utf8_lossy(&output));
+			}
+		}
 
 		if self.delete {
 			let _ = std::fs::remove_file(&self.img);
