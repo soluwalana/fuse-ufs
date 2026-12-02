@@ -246,6 +246,17 @@ impl<R: Backend> Ufs<R> {
 				log::error!("CG{i} has invalid superblock magic: {:x}", csb.magic);
 				return Err(err!(EIO));
 			}
+			// Alternate superblocks are recovery copies, not live accounting
+			// mirrors. Compare invariant geometry only; free counts and times
+			// may legitimately be older (FreeBSD ffs_sbupdate / sbwrite).
+			if csb.bsize != sb.bsize || csb.fsize != sb.fsize ||
+				csb.frag != sb.frag || csb.fpg != sb.fpg || csb.ipg != sb.ipg ||
+				csb.sblkno != sb.sblkno || csb.cblkno != sb.cblkno ||
+				csb.iblkno != sb.iblkno || csb.dblkno != sb.dblkno
+			{
+				log::error!("CG{i}: alternate superblock geometry differs from primary");
+				return Err(err!(EIO));
+			}
 		}
 
 		// The on-disk summary table is separate from the superblock and
@@ -328,9 +339,24 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	fn update_sb(&mut self, f: impl FnOnce(&mut Superblock)) -> IoResult<()> {
-		// Only update the first superblock, because we're lazy.
 		f(&mut self.superblock);
-		self.file.encode_at(SBLOCK_UFS2 as u64, &self.superblock)?;
+		self.persist_superblock()
+	}
+
+	// FreeBSD ffs_sbupdate/ffs_sbput writes the primary on ordinary sync.
+	// Alternate copies are refreshed by explicit maintenance tools, not
+	// every allocation. Preserve their independent recovery contents.
+	fn persist_superblock(&mut self) -> IoResult<()> {
+		let sb = &mut self.superblock;
+		sb.fmod = 0;
+		sb.time = std::time::SystemTime::now()
+			.duration_since(std::time::SystemTime::UNIX_EPOCH)
+			.unwrap_or_default().as_secs() as UfsTime;
+		sb.sblockactualloc = SBLOCK_UFS2 as i64;
+		sb.sblockloc = SBLOCK_UFS2 as i64;
+		// These are in-core pointers and must not be serialized as such.
+		sb.si = 0;
+		self.file.encode_at(SBLOCK_UFS2 as u64, sb)?;
 		Ok(())
 	}
 }
@@ -435,6 +461,42 @@ mod t {
 	fn valid_superblock() {
 		let ufs = open(image(&superblock())).unwrap();
 		assert_eq!(ufs.info().frags, 256);
+	}
+
+	#[test]
+	fn primary_superblock_update_preserves_alternate_and_padding() {
+		for config in [Config::little(), Config::big()] {
+			let sb = superblock();
+			let fs = sb.fsize as usize;
+			let alt = sb.sblkno as u64 * fs as u64;
+			let mut img = image(&sb);
+			let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
+			d.encode_at(alt, &sb).unwrap();
+			d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
+			d.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0xa5; 8]).unwrap();
+			let mut ufs = Ufs {
+				file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+				superblock: sb,
+				pins: Default::default(),
+			};
+			ufs.update_sb(|sb| {
+				sb.cstotal.nbfree = 123;
+				sb.fmod = 1;
+				sb.si = 123;
+			}).unwrap();
+			let primary: Superblock = ufs.file.decode_at(SBLOCK_UFS2 as u64).unwrap();
+			let backup: Superblock = ufs.file.decode_at(alt).unwrap();
+			assert_eq!(primary.cstotal.nbfree, 123);
+			assert_eq!(backup.cstotal.nbfree, 0);
+			assert_eq!(primary.sblockactualloc, SBLOCK_UFS2 as i64);
+			assert_eq!(primary.sblockloc, SBLOCK_UFS2 as i64);
+			assert_eq!(primary.fmod, 0);
+			assert_eq!(primary.si, 0);
+			assert!(primary.time > 0);
+			let mut padding = [0; 8];
+			ufs.file.read_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &mut padding).unwrap();
+			assert_eq!(padding, [0xa5; 8]);
+		}
 	}
 
 	#[test]
