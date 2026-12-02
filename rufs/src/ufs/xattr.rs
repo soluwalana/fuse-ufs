@@ -314,7 +314,6 @@ impl<R: Backend> Ufs<R> {
 		attrs.remove(i);
 		self.xattr_replace(inr, ino, &attrs)
 	}
-
 }
 
 #[cfg(test)]

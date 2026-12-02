@@ -254,7 +254,12 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EIO));
 		}
 		let nifree = cg.cs.nifree.checked_add(1).ok_or_else(|| err!(EIO))?;
-		let total_nifree = self.superblock.cstotal.nifree.checked_add(1).ok_or_else(|| err!(EIO))?;
+		let total_nifree = self
+			.superblock
+			.cstotal
+			.nifree
+			.checked_add(1)
+			.ok_or_else(|| err!(EIO))?;
 
 		// Validate external attribute pointers before changing any data.
 		let extents = self.xattr_extents(inr, &ino)?;
@@ -281,7 +286,8 @@ impl<R: Backend> Ufs<R> {
 			ino.gen.to_be_bytes()
 		};
 		record[INODE_GEN_OFFSET..INODE_GEN_OFFSET + 4].copy_from_slice(&raw);
-		self.file.write_at(self.superblock.ino_to_fso(inr), &record)?;
+		self.file
+			.write_at(self.superblock.ino_to_fso(inr), &record)?;
 
 		// Reclamation may have modified the data bitmap and counters in this
 		// very cylinder group. Reload its header, not the stale pre-free copy.
@@ -911,7 +917,12 @@ fn unlink_reclaims_data_and_external_attributes() {
 			before
 		);
 		ufs.inode_free(inr).unwrap();
-		assert_eq!(ufs.file.decode_at::<u32>(ufs.superblock.ino_to_fso(inr) + INODE_GEN_OFFSET as u64).unwrap(), 42);
+		assert_eq!(
+			ufs.file
+				.decode_at::<u32>(ufs.superblock.ino_to_fso(inr) + INODE_GEN_OFFSET as u64)
+				.unwrap(),
+			42
+		);
 		let mut actual = [0; 8];
 		assert_eq!(ufs.inode_read(neighbor, 0, &mut actual).unwrap(), 8);
 		assert_eq!(&actual, b"neighbor");
@@ -1297,7 +1308,12 @@ mod lazy_inode_tests {
 			ufs.inode_free(inr).unwrap();
 			let mut record = [0u8; UFS_INOSZ];
 			ufs.file.read_at(off, &mut record).unwrap();
-			assert_eq!(ufs.file.decode_at::<u32>(off + INODE_GEN_OFFSET as u64).unwrap(), first);
+			assert_eq!(
+				ufs.file
+					.decode_at::<u32>(off + INODE_GEN_OFFSET as u64)
+					.unwrap(),
+				first
+			);
 			record[INODE_GEN_OFFSET..INODE_GEN_OFFSET + 4].fill(0);
 			assert!(record.iter().all(|&b| b == 0));
 			assert_eq!(ufs.file.decode_at::<u8>(bitmap + 16).unwrap(), 0);
@@ -1327,12 +1343,18 @@ mod lazy_inode_tests {
 			let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
 			let inr = ufs.inode_alloc(&mut ino).unwrap();
 			ufs.file.encode_at(bitmap + 16, &0u8).unwrap();
-			assert_eq!(ufs.inode_free(inr).unwrap_err().raw_os_error(), Some(libc::EIO));
+			assert_eq!(
+				ufs.inode_free(inr).unwrap_err().raw_os_error(),
+				Some(libc::EIO)
+			);
 			assert_eq!(ufs.read_inode(inr).unwrap().nlink, 1);
 			ufs.file.encode_at(bitmap + 16, &1u8).unwrap();
 			ino.nlink = 0;
 			ufs.write_inode(inr, &ino).unwrap();
-			assert_eq!(ufs.inode_free(inr).unwrap_err().raw_os_error(), Some(libc::EIO));
+			assert_eq!(
+				ufs.inode_free(inr).unwrap_err().raw_os_error(),
+				Some(libc::EIO)
+			);
 			assert_eq!(ufs.read_inode(inr).unwrap().nlink, 0);
 			assert_eq!(ufs.file.decode_at::<u8>(bitmap + 16).unwrap(), 1);
 			assert_eq!(ufs.superblock.cstotal.nifree, 255);
@@ -1340,5 +1362,4 @@ mod lazy_inode_tests {
 			assert_eq!(cg.cs.nifree, 255);
 		}
 	}
-
 }
