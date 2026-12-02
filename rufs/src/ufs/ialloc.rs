@@ -263,11 +263,18 @@ impl<R: Backend> Ufs<R> {
 	// Directories are counted by allocated inode, not by namespace links.
 	// An unlinked but pinned directory still occupies its inode.
 	fn directory_count_delta(&self, cg: &CylGroup, delta: i32) -> IoResult<(i32, i64)> {
-		let local = cg.cs.ndir.checked_add(delta)
+		let local = cg
+			.cs
+			.ndir
+			.checked_add(delta)
 			.filter(|&n| cg.cs.ndir >= 0 && n >= 0 && n as u32 <= self.superblock.ipg)
 			.ok_or_else(|| err!(EIO))?;
 		let max = u64::from(self.superblock.ipg) * u64::from(self.superblock.ncg);
-		let total = self.superblock.cstotal.ndir.checked_add(i64::from(delta))
+		let total = self
+			.superblock
+			.cstotal
+			.ndir
+			.checked_add(i64::from(delta))
 			.filter(|&n| self.superblock.cstotal.ndir >= 0 && n >= 0 && n as u64 <= max)
 			.ok_or_else(|| err!(EIO))?;
 		Ok((local, total))
@@ -331,7 +338,8 @@ impl<R: Backend> Ufs<R> {
 			.checked_add(1)
 			.ok_or_else(|| err!(EIO))?;
 
-		let (ndir, total_ndir) = self.directory_count_delta(&cg, -i32::from(ino.kind() == InodeType::Directory))?;
+		let (ndir, total_ndir) =
+			self.directory_count_delta(&cg, -i32::from(ino.kind() == InodeType::Directory))?;
 
 		// Validate external attribute pointers before changing any data.
 		let extents = self.xattr_extents(inr, &ino)?;
@@ -1572,7 +1580,10 @@ fn cylinder_group_summary_follows_allocator() {
 		check_dirs(&mut ufs, 1);
 		// Corrupt the global count: reject reclamation before clearing inode.
 		ufs.superblock.cstotal.ndir = 0;
-		assert_eq!(ufs.inode_free(dinr).unwrap_err().raw_os_error(), Some(libc::EIO));
+		assert_eq!(
+			ufs.inode_free(dinr).unwrap_err().raw_os_error(),
+			Some(libc::EIO)
+		);
 		assert_eq!(ufs.read_inode(dinr).unwrap().nlink, 1);
 		ufs.superblock.cstotal.ndir = 1;
 		ufs.inode_free(dinr).unwrap();

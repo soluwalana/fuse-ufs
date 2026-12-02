@@ -91,7 +91,8 @@ fn apply_fragment_delta(cg: &mut CylGroup, before: u8, after: u8, frag: u64) -> 
 	let new = fragment_runs(after, frag as usize);
 	let mut next = cg.frsum;
 	for n in 1..frag as usize {
-		next[n] = next[n].checked_sub(old[n])
+		next[n] = next[n]
+			.checked_sub(old[n])
 			.and_then(|v| v.checked_add(new[n]))
 			.ok_or_else(|| err!(EIO))?;
 	}
@@ -216,11 +217,14 @@ impl<R: Backend> Ufs<R> {
 		let map = u64::from(cg.clusteroff);
 		let free_end = u64::from(cg.freeoff) + (sb.fpg as u64).div_ceil(8);
 		let limit = u64::try_from(sb.cgsize).map_err(|_| err!(EIO))?;
-		if sb.frag <= 0 || count != cg.ndblk as usize / sb.frag as usize ||
-			!sum.is_multiple_of(4) || sum + 4 < free_end ||
+		if sb.frag <= 0 ||
+			count != cg.ndblk as usize / sb.frag as usize ||
+			!sum.is_multiple_of(4) ||
+			sum + 4 < free_end ||
 			map != sum + (cap as u64 + 1) * 4 ||
 			map + (count as u64).div_ceil(8) > u64::from(cg.nextfreeoff) ||
-			u64::from(cg.nextfreeoff) > limit || limit > sb.bsize as u64
+			u64::from(cg.nextfreeoff) > limit ||
+			limit > sb.bsize as u64
 		{
 			return Err(err!(EIO));
 		}
@@ -228,11 +232,14 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub(super) fn cg_check_clusters(&mut self, idx: u64, cg: &CylGroup) -> IoResult<()> {
-		let Some((cap, count, sum, map)) = self.cluster_layout(cg)? else { return Ok(()); };
+		let Some((cap, count, sum, map)) = self.cluster_layout(cg)? else {
+			return Ok(());
+		};
 		let cgo = self.cg_addr(idx);
 		let frag = self.superblock.frag as usize;
 		let mut bitmap = vec![0u8; (cg.ndblk as usize).div_ceil(8)];
-		self.file.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
+		self.file
+			.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
 		let mut clusters = vec![0u8; count.div_ceil(8)];
 		self.file.read_at(cgo + map, &mut clusters)?;
 		let full = ((1u16 << frag) - 1) as u8;
@@ -254,8 +261,16 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
-	fn cg_update_cluster(&mut self, cgo: u64, cg: &CylGroup, local: u64, free: bool) -> IoResult<()> {
-		let Some((cap, count, sum, map)) = self.cluster_layout(cg)? else { return Ok(()); };
+	fn cg_update_cluster(
+		&mut self,
+		cgo: u64,
+		cg: &CylGroup,
+		local: u64,
+		free: bool,
+	) -> IoResult<()> {
+		let Some((cap, count, sum, map)) = self.cluster_layout(cg)? else {
+			return Ok(());
+		};
 		let block = (local / self.superblock.frag as u64) as usize;
 		if block >= count {
 			return Err(err!(EIO));
@@ -296,16 +311,20 @@ impl<R: Backend> Ufs<R> {
 		let fpg = self.superblock.fpg as u64;
 		let size = self.superblock.size as u64;
 		let len = ndblk.div_ceil(8);
-		if !matches!(frag, 1 | 2 | 4 | 8) || !fpg.is_multiple_of(frag) ||
-			ndblk > fpg || ndblk > size.saturating_sub(idx * fpg) ||
+		if !matches!(frag, 1 | 2 | 4 | 8) ||
+			!fpg.is_multiple_of(frag) ||
+			ndblk > fpg ||
+			ndblk > size.saturating_sub(idx * fpg) ||
 			u64::from(cg.freeoff) + len > self.superblock.bsize as u64
 		{
 			return Err(err!(EIO));
 		}
 		let mut bitmap = vec![0; len as usize];
-		self.file.read_at(self.cg_addr(idx) + u64::from(cg.freeoff), &mut bitmap)?;
+		self.file
+			.read_at(self.cg_addr(idx) + u64::from(cg.freeoff), &mut bitmap)?;
 		let (blocks, frags, runs) = fragment_summary(&bitmap, ndblk, frag);
-		if blocks != i64::from(cg.cs.nbfree) || frags != i64::from(cg.cs.nffree) ||
+		if blocks != i64::from(cg.cs.nbfree) ||
+			frags != i64::from(cg.cs.nffree) ||
 			runs[1..frag as usize] != cg.frsum[1..frag as usize]
 		{
 			log::error!("CG{idx}: fragment accounting differs from bitmap; native fsck required");
@@ -861,7 +880,9 @@ mod reclamation_tests {
 #[cfg(test)]
 #[test]
 fn exhaustive_fragment_histogram_transitions() {
-	let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), Config::little()).decode().unwrap();
+	let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), Config::little())
+		.decode()
+		.unwrap();
 	for frag in [1u64, 2, 4, 8] {
 		let full = ((1u16 << frag) - 1) as u8;
 		for width in 1..=frag {
@@ -874,8 +895,22 @@ fn exhaustive_fragment_histogram_transitions() {
 					assert_eq!(cg.frsum, summary);
 					let complete = width == frag && after == full;
 					assert_eq!(blocks, i64::from(complete));
-					assert_eq!(frags, if complete { 0 } else { i64::from(after.count_ones()) });
-					assert_eq!(summary.iter().enumerate().map(|(i, &n)| i as i64 * i64::from(n)).sum::<i64>(), frags);
+					assert_eq!(
+						frags,
+						if complete {
+							0
+						} else {
+							i64::from(after.count_ones())
+						}
+					);
+					assert_eq!(
+						summary
+							.iter()
+							.enumerate()
+							.map(|(i, &n)| i as i64 * i64::from(n))
+							.sum::<i64>(),
+						frags
+					);
 				}
 			}
 		}
@@ -915,7 +950,9 @@ fn cluster_metadata_tracks_full_block_transitions() {
 		sb.contigsumsize = 4;
 		sb.cstotal.nbfree = 3;
 		let cgo = sb.cblkno as u64 * fs;
-		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
+			.decode()
+			.unwrap();
 		cg.magic = CG_MAGIC;
 		cg.ndblk = 256;
 		cg.freeoff = 1024;
@@ -933,8 +970,11 @@ fn cluster_metadata_tracks_full_block_transitions() {
 		d.write_at(map + 1, &[7]).unwrap();
 		d.encode_at(sum + 12, &1u32).unwrap();
 		let mut ufs = Ufs {
-			pins: Default::default(),
-			file: Decoder::new(BlockReader::new(Cursor::new(img), fs as usize, true), config),
+			pins:       Default::default(),
+			file:       Decoder::new(
+				BlockReader::new(Cursor::new(img), fs as usize, true),
+				config,
+			),
 			superblock: sb,
 		};
 		let check = |ufs: &mut Ufs<Cursor<Vec<u8>>>, blocks| {
