@@ -540,9 +540,12 @@ impl<R: Backend> Ufs<R> {
 	fn dir_require_empty(&mut self, inr: InodeNum, parent: InodeNum) -> IoResult<()> {
 		let ino = self.read_inode(inr)?;
 		ino.assert_dir()?;
-		if self.dir_iter_bytes(inr, |name, _, _| {
-			(name != b"." && name != b"..").then_some(())
-		})?.is_some() {
+		if self
+			.dir_iter_bytes(inr, |name, _, _| {
+				(name != b"." && name != b"..").then_some(())
+			})?
+			.is_some()
+		{
 			return Err(err!(ENOTEMPTY));
 		}
 		if ino.nlink != 2 ||
@@ -577,8 +580,7 @@ impl<R: Backend> Ufs<R> {
 		}
 		let mut ino = self.read_inode(inr)?;
 		ino.assert_dir()?;
-		ino.nlink = u16::try_from(i32::from(ino.nlink) + delta)
-			.map_err(|_| err!(EMLINK))?;
+		ino.nlink = u16::try_from(i32::from(ino.nlink) + delta).map_err(|_| err!(EMLINK))?;
 		self.write_inode(inr, &ino)
 	}
 

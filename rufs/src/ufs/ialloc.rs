@@ -680,7 +680,7 @@ fn pointer_block_bulk_io_preserves_layout() {
 		let bno = 64u64;
 		let start = bno as usize * fs;
 		let mut ufs = Ufs {
-			pins: Default::default(),
+			pins:       Default::default(),
 			file:       Decoder::new(
 				BlockReader::new(Cursor::new(vec![0xa5; start + bs + fs]), fs, true),
 				config,
@@ -742,7 +742,7 @@ fn indirect_allocation_accounting_persists() {
 			.unwrap();
 	}
 	let mut ufs = Ufs {
-		pins: Default::default(),
+		pins:       Default::default(),
 		file:       Decoder::new(
 			BlockReader::new(Cursor::new(img), fs, true),
 			Config::little(),
@@ -822,7 +822,7 @@ fn fragment_growth_relocation_and_reclamation() {
 	// Stale on-disk contents must never become visible when files grow.
 	img[(64 * fs) as usize..(96 * fs) as usize].fill(0xa5);
 	let mut ufs = Ufs {
-		pins: Default::default(),
+		pins:       Default::default(),
 		file:       Decoder::new(
 			BlockReader::new(Cursor::new(img), fs as usize, true),
 			Config::little(),
@@ -937,7 +937,7 @@ fn unlink_reclaims_data_and_external_attributes() {
 			d.encode_at(bitmap_off + bno / 8, &0xffu8).unwrap();
 		}
 		let mut ufs = Ufs {
-			pins: Default::default(),
+			pins:       Default::default(),
 			file:       Decoder::new(
 				BlockReader::new(Cursor::new(img), fs as usize, true),
 				config,
@@ -1025,7 +1025,7 @@ fn truncate_sparse_indirect_boundaries() {
 				.unwrap();
 		}
 		let mut ufs = Ufs {
-			pins: Default::default(),
+			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 			superblock: sb,
 		};
@@ -1129,7 +1129,7 @@ fn sparse_growth_and_hole_writes_preserve_zeroes() {
 		// Fill free data with nonzero bytes to catch accidental disclosure.
 		img[64 * fs..].fill(0xa5);
 		let mut ufs = Ufs {
-			pins: Default::default(),
+			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 			superblock: sb,
 		};
@@ -1253,7 +1253,7 @@ mod lazy_inode_tests {
 		d.write_at(bitmap, &[0xff; 16]).unwrap();
 		(
 			Ufs {
-				pins: Default::default(),
+				pins:       Default::default(),
 				file:       Decoder::new(
 					BlockReader::new(Cursor::new(img), fs as usize, true),
 					config,
@@ -1438,5 +1438,4 @@ mod lazy_inode_tests {
 			assert_ne!(reuse.gen, ino.gen);
 		}
 	}
-
 }

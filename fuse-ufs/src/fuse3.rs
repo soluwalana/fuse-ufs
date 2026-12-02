@@ -15,7 +15,11 @@ const MAX_CACHE: Duration = Duration::MAX;
 
 impl Fs {
 	fn attr_ttl(&self) -> Duration {
-		if self.ufs.write_enabled() { Duration::ZERO } else { MAX_CACHE }
+		if self.ufs.write_enabled() {
+			Duration::ZERO
+		} else {
+			MAX_CACHE
+		}
 	}
 }
 
@@ -257,7 +261,8 @@ impl Filesystem for Fs {
 	) {
 		let f = || {
 			let inr = transino(inr)?;
-			self.ufs.inode_write(inr, u64::try_from(offset).map_err(|_| err!(EINVAL))?, data)
+			self.ufs
+				.inode_write(inr, u64::try_from(offset).map_err(|_| err!(EINVAL))?, data)
 		};
 
 		match run(f) {

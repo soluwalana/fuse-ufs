@@ -757,13 +757,18 @@ fn rename_directory_and_replace(#[case] harness: Harness) {
 	let source = left.join("source");
 	let dest = right.join("dest");
 	fs::create_dir(&source).unwrap();
-	mkfile(&source.join("child")).write_all(b"contents").unwrap();
+	mkfile(&source.join("child"))
+		.write_all(b"contents")
+		.unwrap();
 	let left_links = fs::metadata(&left).unwrap().nlink();
 	let right_links = fs::metadata(&right).unwrap().nlink();
 	fs::rename(&source, &dest).unwrap();
 	assert!(!source.exists());
 	assert_eq!(fs::read(dest.join("child")).unwrap(), b"contents");
-	assert_eq!(fs::metadata(dest.join("..")).unwrap().ino(), fs::metadata(&right).unwrap().ino());
+	assert_eq!(
+		fs::metadata(dest.join("..")).unwrap().ino(),
+		fs::metadata(&right).unwrap().ino()
+	);
 	assert_eq!(fs::metadata(&left).unwrap().nlink(), left_links - 1);
 	assert_eq!(fs::metadata(&right).unwrap().nlink(), right_links + 1);
 	assert!(fs::rename(&right, dest.join("cycle")).is_err());
@@ -782,7 +787,10 @@ fn rename_directory_and_replace(#[case] harness: Harness) {
 	fs::rename(&dest, &empty).unwrap();
 	assert_eq!(fs::metadata(&left).unwrap().nlink(), left_links);
 	assert_eq!(fs::read(empty.join("child")).unwrap(), b"contents");
-	assert_eq!(fs::metadata(empty.join("..")).unwrap().ino(), fs::metadata(&left).unwrap().ino());
+	assert_eq!(
+		fs::metadata(empty.join("..")).unwrap().ino(),
+		fs::metadata(&left).unwrap().ino()
+	);
 
 	let old = root.join("rename-old");
 	let new = root.join("rename-new");
