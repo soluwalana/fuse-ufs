@@ -271,31 +271,26 @@ impl<R: Backend> Ufs<R> {
 		let lbn = old_size / bs;
 		let used = old_size % bs;
 		let mut release = None;
-		let old_block = if used != 0
-			&& lbn < UFS_NDADDR as u64
-			&& matches!(ino.data, InodeData::Blocks(_))
-		{
-			self.inode_resolve_block(inr, ino, lbn)?
-		} else {
-			None
-		};
+		let old_block =
+			if used != 0 && lbn < UFS_NDADDR as u64 && matches!(ino.data, InodeData::Blocks(_)) {
+				self.inode_resolve_block(inr, ino, lbn)?
+			} else {
+				None
+			};
 		if let Some(block) = old_block {
 			let old_alloc = used.next_multiple_of(fs);
 			let new_alloc = (new_size - lbn * bs).min(bs).next_multiple_of(fs);
 			let old_bno = block.get();
 			let extra = (new_alloc - old_alloc) / STAT_BLKSIZE;
 			let new_blocks = ino.blocks.checked_add(extra).ok_or_else(|| err!(EIO))?;
-			if new_alloc == old_alloc
-				|| self.blk_expand_fragments(old_bno, old_alloc, new_alloc)?
-			{
-				self.file.write_at(
-					old_bno * fs + used,
-					&vec![0; (new_alloc - used) as usize],
-				)?;
+			if new_alloc == old_alloc || self.blk_expand_fragments(old_bno, old_alloc, new_alloc)? {
+				self.file
+					.write_at(old_bno * fs + used, &vec![0; (new_alloc - used) as usize])?;
 			} else {
 				// Copy only the live bytes; never read adjacent fragments.
 				let mut data = vec![0; new_alloc as usize];
-				self.file.read_at(old_bno * fs, &mut data[..used as usize])?;
+				self.file
+					.read_at(old_bno * fs, &mut data[..used as usize])?;
 				let (new_block, _) = self.blk_alloc(new_alloc)?;
 				self.file.write_at(new_block.get() * fs, &data)?;
 				let InodeData::Blocks(blocks) = &mut ino.data else {
@@ -442,7 +437,8 @@ impl<R: Backend> Ufs<R> {
 				let old_alloc = self.inode_get_block_size(ino, lbn)? as u64;
 				let new_alloc = used.next_multiple_of(fs);
 				if new_alloc > used {
-					self.file.write_at(bno * fs + used, &vec![0; (new_alloc - used) as usize])?;
+					self.file
+						.write_at(bno * fs + used, &vec![0; (new_alloc - used) as usize])?;
 				}
 				if new_alloc < old_alloc {
 					self.inode_free_block(ino, bno + new_alloc / fs, old_alloc - new_alloc)?;
@@ -758,7 +754,13 @@ fn fragment_growth_relocation_and_reclamation() {
 	let check = |ufs: &mut Ufs<Cursor<Vec<u8>>>, inr, blocks, bno| {
 		let ino = ufs.read_inode(inr).unwrap();
 		assert_eq!(ino.blocks, blocks * sectors);
-		assert_eq!(ufs.inode_resolve_block(inr, &ino, 0).unwrap().unwrap().get(), bno);
+		assert_eq!(
+			ufs.inode_resolve_block(inr, &ino, 0)
+				.unwrap()
+				.unwrap()
+				.get(),
+			bno
+		);
 	};
 	ufs.inode_write(first, 0, b"abc").unwrap();
 	check(&mut ufs, first, 1, 64);

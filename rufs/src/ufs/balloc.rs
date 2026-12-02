@@ -93,8 +93,7 @@ fn find_free_fragments(bitmap: &[u8], ndblk: u64, frag: u64, count: u64) -> Opti
 		if width < count {
 			continue;
 		}
-		let bits = (bitmap[(start / 8) as usize] >> (start % 8))
-			& (((1u16 << width) - 1) as u8);
+		let bits = (bitmap[(start / 8) as usize] >> (start % 8)) & (((1u16 << width) - 1) as u8);
 		if bits == full {
 			continue;
 		}
@@ -112,7 +111,10 @@ fn find_free_fragments(bitmap: &[u8], ndblk: u64, frag: u64, count: u64) -> Opti
 #[test]
 fn fragment_runs_do_not_cross_block_boundaries() {
 	assert_eq!(find_free_fragments(&[0xff, 0b11110000], 16, 8, 3), Some(12));
-	assert_eq!(find_free_fragments(&[0b11110000, 0b00001111], 16, 8, 5), None);
+	assert_eq!(
+		find_free_fragments(&[0b11110000, 0b00001111], 16, 8, 5),
+		None
+	);
 	assert_eq!(find_free_fragments(&[0b11111100], 5, 8, 4), None);
 	assert_eq!(find_free_fragments(&[0b11111100], 5, 8, 3), Some(2));
 	assert_eq!(find_free_fragments(&[0b11000010], 8, 4, 2), Some(6));
@@ -390,8 +392,12 @@ impl<R: Backend> Ufs<R> {
 		let frag = self.superblock.frag as u64;
 		let fpg = self.superblock.fpg as u64;
 		let size = self.superblock.size as u64;
-		if bno == 0 || count == 0 || count >= frag || bno >= size
-			|| count > size - bno || bno % frag + count > frag
+		if bno == 0 ||
+			count == 0 ||
+			count >= frag ||
+			bno >= size ||
+			count > size - bno ||
+			bno % frag + count > frag
 		{
 			return Err(err!(EIO));
 		}
@@ -404,8 +410,10 @@ impl<R: Backend> Ufs<R> {
 		let local = bno % fpg;
 		let start = local / frag * frag;
 		let ndblk = cg.ndblk as u64;
-		if cg.magic != CG_MAGIC || ndblk > fpg || local + count > ndblk
-			|| u64::from(cg.freeoff) + ndblk.div_ceil(8) > self.superblock.bsize as u64
+		if cg.magic != CG_MAGIC ||
+			ndblk > fpg ||
+			local + count > ndblk ||
+			u64::from(cg.freeoff) + ndblk.div_ceil(8) > self.superblock.bsize as u64
 		{
 			return Err(err!(EIO));
 		}
@@ -476,8 +484,9 @@ impl<R: Backend> Ufs<R> {
 				let cgo = self.cg_addr(cgi);
 				let cg: CylGroup = self.file.decode_at(cgo)?;
 				let ndblk = cg.ndblk as u64;
-				if cg.magic != CG_MAGIC || ndblk > fpg
-					|| u64::from(cg.freeoff) + ndblk.div_ceil(8) > bs
+				if cg.magic != CG_MAGIC ||
+					ndblk > fpg ||
+					u64::from(cg.freeoff) + ndblk.div_ceil(8) > bs
 				{
 					return Err(err!(EIO));
 				}
@@ -485,7 +494,8 @@ impl<R: Backend> Ufs<R> {
 					continue;
 				}
 				let mut bitmap = vec![0; ndblk.div_ceil(8) as usize];
-				self.file.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
+				self.file
+					.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
 				if let Some(local) = find_free_fragments(&bitmap, ndblk, frag, count) {
 					let bno = cgi * fpg + local;
 					let block = NonZeroU64::new(bno).ok_or_else(|| err!(EIO))?;

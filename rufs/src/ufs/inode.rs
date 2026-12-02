@@ -68,7 +68,9 @@ impl<R: Backend> Ufs<R> {
 		if buffer.is_empty() {
 			return Ok(0);
 		}
-		let end = offset.checked_add(buffer.len() as u64).ok_or_else(|| err!(EINVAL))?;
+		let end = offset
+			.checked_add(buffer.len() as u64)
+			.ok_or_else(|| err!(EINVAL))?;
 		if end > ino.size {
 			self.inode_grow(inr, &mut ino, end)?;
 		}

@@ -636,7 +636,9 @@ fn fragment_growth(#[case] harness: Harness) {
 	let d = &harness.d;
 	let path = d.path().join("fragment-first");
 	let neighbor = d.path().join("fragment-neighbor");
-	let fs = nix::sys::statvfs::statvfs(d.path()).unwrap().fragment_size() as usize;
+	let fs = nix::sys::statvfs::statvfs(d.path())
+		.unwrap()
+		.fragment_size() as usize;
 	let mut first = mkfile(&path);
 	first.write_all(b"abc").unwrap();
 	mkfile(&neighbor).write_all(b"neighbor").unwrap();
