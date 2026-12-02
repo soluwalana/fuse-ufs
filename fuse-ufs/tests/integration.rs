@@ -1,7 +1,7 @@
 #[cfg(target_os = "freebsd")]
-use std::os::fd::AsRawFd;
+use std::{ffi::CStr, os::fd::AsRawFd};
 use std::{
-	ffi::{CStr, OsStr, OsString},
+	ffi::{OsStr, OsString},
 	fmt,
 	fs::{self, File},
 	io::{Error, ErrorKind, Read, Seek, SeekFrom, Write},
