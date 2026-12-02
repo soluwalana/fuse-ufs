@@ -840,6 +840,38 @@ fn hard_links_and_directory_counts(#[case] harness: Harness) {
 	assert_eq!(fs::metadata(root).unwrap().nlink(), before);
 }
 
+#[cfg(feature = "fuse3")]
+#[apply(all_images_rw)]
+fn cache_coherence(#[case] harness: Harness) {
+	let path = harness.d.path().join("cache-coherence");
+	let alias = harness.d.path().join("cache-alias");
+	let mut writer = mkfile(&path);
+	writer.write_all(b"abcdef").unwrap();
+	fs::hard_link(&path, &alias).unwrap();
+	let mut reader = File::open(&alias).unwrap();
+	let mut data = [0; 6];
+	reader.read_exact(&mut data).unwrap();
+	assert_eq!(&data, b"abcdef");
+	writer.seek(SeekFrom::Start(1)).unwrap();
+	writer.write_all(b"XYZ").unwrap();
+	reader.seek(SeekFrom::Start(0)).unwrap();
+	reader.read_exact(&mut data).unwrap();
+	assert_eq!(&data, b"aXYZef");
+	writer.set_len(2).unwrap();
+	assert_eq!(reader.metadata().unwrap().len(), 2);
+	reader.seek(SeekFrom::Start(0)).unwrap();
+	assert_eq!(reader.read(&mut data).unwrap(), 2);
+	assert_eq!(&data[..2], b"aX");
+	writer.set_len(6).unwrap();
+	reader.seek(SeekFrom::Start(0)).unwrap();
+	reader.read_exact(&mut data).unwrap();
+	assert_eq!(&data, b"aX\0\0\0\0");
+	fs::remove_file(&path).unwrap();
+	assert_eq!(reader.metadata().unwrap().nlink(), 1);
+	assert!(!path.exists());
+	assert_eq!(fs::read(&alias).unwrap(), b"aX\0\0\0\0");
+}
+
 #[apply(all_images_rw)]
 fn fragment_growth(#[case] harness: Harness) {
 	let d = &harness.d;

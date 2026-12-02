@@ -43,7 +43,12 @@ fn transino(inr: u64) -> IoResult<InodeNum> {
 }
 
 impl Filesystem for Fs {
-	fn init(&mut self, _req: &Request<'_>, _config: &mut KernelConfig) -> Result<(), c_int> {
+	fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), c_int> {
+		// Revalidate cached pages against fresh size and mtime on writable
+		// mounts. Older kernels may not support this optional capability.
+		if self.ufs.write_enabled() {
+			let _ = config.add_capabilities(fuser::consts::FUSE_AUTO_INVAL_DATA);
+		}
 		Ok(())
 	}
 
@@ -118,7 +123,16 @@ impl Filesystem for Fs {
 			self.ufs.inode_pin(inr, 1);
 			Ok(())
 		}) {
-			Ok(()) => reply.opened(0, 0),
+			Ok(()) => {
+				// The default open flags invalidate cached data on reopen.
+				// Do not request KEEP_CACHE on a writable image.
+				let flags = if self.ufs.write_enabled() {
+					0
+				} else {
+					fuser::consts::FOPEN_KEEP_CACHE
+				};
+				reply.opened(0, flags);
+			}
 			Err(e) => reply.error(e),
 		}
 	}
@@ -211,7 +225,7 @@ impl Filesystem for Fs {
 		};
 
 		match f() {
-			Ok((gen, st)) => reply.entry(&Duration::ZERO, &st, gen.into()),
+			Ok((gen, st)) => reply.entry(&self.attr_ttl(), &st, gen.into()),
 			Err(e) => {
 				if e.kind() != ErrorKind::NotFound {
 					log::error!("Error: {e}");
