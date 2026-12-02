@@ -418,7 +418,11 @@ impl Filesystem for Fs {
 			if position != 0 {
 				return Err(err!(EINVAL));
 			}
-			let acl = cfg!(target_os = "linux") && matches!(name.as_encoded_bytes(), b"system.posix_acl_access" | b"system.posix_acl_default");
+			let acl = cfg!(target_os = "linux") &&
+				matches!(
+					name.as_encoded_bytes(),
+					b"system.posix_acl_access" | b"system.posix_acl_default"
+				);
 			if !acl && !name.as_encoded_bytes().starts_with(b"user.") {
 				return Err(err!(EOPNOTSUPP));
 			}
@@ -451,7 +455,8 @@ impl Filesystem for Fs {
 				// This ABI lacks FUSE_SETXATTR_ACL_KILL_SGID. Without
 				// supplementary-group/capability information, conservatively
 				// clear setgid on non-root access ACL changes.
-				self.ufs.acl_set(inr, name, value, create, replace, req.uid() != 0)
+				self.ufs
+					.acl_set(inr, name, value, create, replace, req.uid() != 0)
 			} else {
 				self.ufs.xattr_set(inr, name, value, create, replace)
 			}
@@ -467,7 +472,11 @@ impl Filesystem for Fs {
 			if !self.ufs.write_enabled() {
 				return Err(err!(EROFS));
 			}
-			let acl = cfg!(target_os = "linux") && matches!(name.as_encoded_bytes(), b"system.posix_acl_access" | b"system.posix_acl_default");
+			let acl = cfg!(target_os = "linux") &&
+				matches!(
+					name.as_encoded_bytes(),
+					b"system.posix_acl_access" | b"system.posix_acl_default"
+				);
 			if !acl && !name.as_encoded_bytes().starts_with(b"user.") {
 				return Err(err!(EOPNOTSUPP));
 			}
@@ -615,7 +624,9 @@ impl Filesystem for Fs {
 			let perm = (mode & !S_IFMT) as u16;
 
 			let perm = self.ufs.creation_permissions(dinr, perm, umask as u16)?;
-			let attr = self.ufs.mknod(dinr, name, kind, perm, req.uid(), req.gid())?;
+			let attr = self
+				.ufs
+				.mknod(dinr, name, kind, perm, req.uid(), req.gid())?;
 			self.ufs.inode_pin(attr.inr, 1);
 			Ok((attr.gen, attr))
 		};
@@ -651,7 +662,9 @@ impl Filesystem for Fs {
 			let perm = (mode & !S_IFMT) as u16;
 
 			let perm = self.ufs.creation_permissions(dinr, perm, umask as u16)?;
-			let attr = self.ufs.mknod(dinr, name, kind, perm, req.uid(), req.gid())?;
+			let attr = self
+				.ufs
+				.mknod(dinr, name, kind, perm, req.uid(), req.gid())?;
 			self.ufs.inode_pin(attr.inr, 2);
 			Ok((attr.gen, attr))
 		};
@@ -696,7 +709,9 @@ impl Filesystem for Fs {
 	) {
 		let f = || {
 			let dinr = transino(parent)?;
-			let perm = self.ufs.creation_permissions(dinr, (mode & !S_IFMT) as u16, umask as u16)?;
+			let perm =
+				self.ufs
+					.creation_permissions(dinr, (mode & !S_IFMT) as u16, umask as u16)?;
 			let attr = self.ufs.mkdir(dinr, name, perm, req.uid(), req.gid())?;
 			self.ufs.inode_pin(attr.inr, 1);
 			Ok((attr.gen, attr))

@@ -1322,7 +1322,13 @@ fn posix_acl_mutation_inheritance_and_chmod() {
 	// Linux ACL xattr encoding is little-endian regardless of UFS byte order.
 	let make_acl = |owner: u16, group: u16, mask: u16, other: u16| {
 		let mut value = 2u32.to_le_bytes().to_vec();
-		for (tag, perm, id) in [(1u16, owner, u32::MAX), (2, 7, 12345), (4, group, u32::MAX), (16, mask, u32::MAX), (32, other, u32::MAX)] {
+		for (tag, perm, id) in [
+			(1u16, owner, u32::MAX),
+			(2, 7, 12345),
+			(4, group, u32::MAX),
+			(16, mask, u32::MAX),
+			(32, other, u32::MAX),
+		] {
 			value.extend_from_slice(&tag.to_le_bytes());
 			value.extend_from_slice(&perm.to_le_bytes());
 			value.extend_from_slice(&id.to_le_bytes());
@@ -1340,12 +1346,23 @@ fn posix_acl_mutation_inheritance_and_chmod() {
 		xattr::set(&dir, default, &acl).unwrap();
 		assert_eq!(xattr::get(&dir, default).unwrap().unwrap(), acl);
 		let path = dir.join("child");
-		let file = File::options().create_new(true).write(true).mode(0o660).open(&path).unwrap();
+		let file = File::options()
+			.create_new(true)
+			.write(true)
+			.mode(0o660)
+			.open(&path)
+			.unwrap();
 		assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o660);
-		assert_eq!(xattr::get(&path, access).unwrap().unwrap(), make_acl(6, 5, 6, 0));
+		assert_eq!(
+			xattr::get(&path, access).unwrap().unwrap(),
+			make_acl(6, 5, 6, 0)
+		);
 		assert_eq!(xattr::get(&path, default).unwrap(), None);
 		fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-		assert_eq!(xattr::get(&path, access).unwrap().unwrap(), make_acl(6, 5, 4, 0));
+		assert_eq!(
+			xattr::get(&path, access).unwrap().unwrap(),
+			make_acl(6, 5, 4, 0)
+		);
 		xattr::set(&path, "user.keep", b"value").unwrap();
 		xattr::set(&path, access, &make_acl(4, 5, 4, 0)).unwrap();
 		assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o440);

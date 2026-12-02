@@ -368,15 +368,26 @@ impl<R: Backend> Ufs<R> {
 	/// For a raw FUSE creation request, apply umask only when the parent
 	/// has no default ACL. The core creation operation then inherits ACLs
 	/// using the resulting requested mode.
-	pub fn creation_permissions(&mut self, parent: InodeNum, perm: u16, umask: u16) -> IoResult<u16> {
-		Ok(if self.default_acl(parent)?.is_some() { perm } else { perm & !umask })
+	pub fn creation_permissions(
+		&mut self,
+		parent: InodeNum,
+		perm: u16,
+		umask: u16,
+	) -> IoResult<u16> {
+		Ok(if self.default_acl(parent)?.is_some() {
+			perm
+		} else {
+			perm & !umask
+		})
 	}
 
 	// Install inherited ACLs while the inode is still unpublished. Only
 	// directories inherit a default ACL; both files and directories may
 	// inherit an access ACL. Symlinks do not inherit ACLs.
 	pub(super) fn inherit_creation_acl(&mut self, parent: InodeNum, inr: InodeNum) -> IoResult<()> {
-		let Some(default) = self.default_acl(parent)? else { return Ok(()); };
+		let Some(default) = self.default_acl(parent)? else {
+			return Ok(());
+		};
 		let mut ino = self.read_inode(inr)?;
 		if ino.kind() == InodeType::Symlink {
 			return Ok(());
@@ -385,14 +396,14 @@ impl<R: Backend> Ufs<R> {
 		ino.mode = (ino.mode & !0o777) | mode;
 		let mut attrs = vec![Attribute {
 			namespace: 2,
-			name: b"posix1e.acl_access".to_vec(),
-			value: access,
+			name:      b"posix1e.acl_access".to_vec(),
+			value:     access,
 		}];
 		if ino.kind() == InodeType::Directory {
 			attrs.push(Attribute {
 				namespace: 2,
-				name: b"posix1e.acl_default".to_vec(),
-				value: default,
+				name:      b"posix1e.acl_default".to_vec(),
+				value:     default,
 			});
 		}
 		self.xattr_replace(inr, ino, &attrs)
@@ -401,13 +412,30 @@ impl<R: Backend> Ufs<R> {
 	/// Set a Linux POSIX ACL, translating to native FreeBSD oldacl storage.
 	/// The caller must enforce owner/root authorization. For a nonprivileged
 	/// caller the adapter can conservatively request setgid clearing.
-	pub fn acl_set(&mut self, inr: InodeNum, name: &OsStr, value: &[u8], create: bool, replace: bool, clear_sgid: bool) -> IoResult<()> {
+	pub fn acl_set(
+		&mut self,
+		inr: InodeNum,
+		name: &OsStr,
+		value: &[u8],
+		create: bool,
+		replace: bool,
+		clear_sgid: bool,
+	) -> IoResult<()> {
 		self.mutation(|fs| fs.acl_set_inner(inr, name, value, create, replace, clear_sgid))
 	}
 
-	fn acl_set_inner(&mut self, inr: InodeNum, name: &OsStr, value: &[u8], create: bool, replace: bool, clear_sgid: bool) -> IoResult<()> {
+	fn acl_set_inner(
+		&mut self,
+		inr: InodeNum,
+		name: &OsStr,
+		value: &[u8],
+		create: bool,
+		replace: bool,
+		clear_sgid: bool,
+	) -> IoResult<()> {
 		self.assert_rw()?;
-		let (native, default) = super::acl::native_acl_name(name.as_encoded_bytes()).ok_or_else(|| err!(EOPNOTSUPP))?;
+		let (native, default) =
+			super::acl::native_acl_name(name.as_encoded_bytes()).ok_or_else(|| err!(EOPNOTSUPP))?;
 		if self.superblock.flags & 0x10 == 0 {
 			return Err(err!(EOPNOTSUPP));
 		}
@@ -420,12 +448,20 @@ impl<R: Backend> Ufs<R> {
 		}
 		let (data, mode) = super::acl::encode_linux_acl(value, self.file.config())?;
 		let mut attrs = self.xattr_records(inr, &ino)?;
-		let found = attrs.iter().position(|a| a.namespace == 2 && a.name == native);
+		let found = attrs
+			.iter()
+			.position(|a| a.namespace == 2 && a.name == native);
 		match found {
 			Some(_) if create => return Err(err!(EEXIST)),
 			None if replace => return Err(IoError::from_raw_os_error(crate::ENOATTR)),
 			Some(i) => attrs[i].value = data,
-			None => attrs.push(Attribute { namespace: 2, name: native.to_vec(), value: data }),
+			None => {
+				attrs.push(Attribute {
+					namespace: 2,
+					name:      native.to_vec(),
+					value:     data,
+				})
+			}
 		}
 		if !default {
 			ino.mode = (ino.mode & !0o777) | mode;
@@ -506,7 +542,9 @@ impl<R: Backend> Ufs<R> {
 				return Err(err!(EOPNOTSUPP));
 			}
 			let mut attrs = self.xattr_records(inr, &ino)?;
-			let i = attrs.iter().position(|a| a.namespace == 2 && a.name == native)
+			let i = attrs
+				.iter()
+				.position(|a| a.namespace == 2 && a.name == native)
 				.ok_or_else(|| IoError::from_raw_os_error(crate::ENOATTR))?;
 			attrs.remove(i);
 			// FreeBSD mode remains authoritative when removing access ACLs.
@@ -617,7 +655,9 @@ mod t {
 			let parent = InodeNum::ROOT;
 			let child = unsafe { InodeNum::new(3) };
 			let subdir = unsafe { InodeNum::new(4) };
-			let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+			let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
+				.decode()
+				.unwrap();
 			cg.magic = CG_MAGIC;
 			cg.ndblk = sb.fpg as u32;
 			cg.cs.nbfree = 24;
@@ -627,35 +667,54 @@ mod t {
 			d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
 			d.encode_at(cgo, &cg).unwrap();
 			d.write_at(cgo + 1032, &[0xff; 24]).unwrap();
-			for (inr, kind, mode) in [(parent, InodeType::Directory, 0o755), (child, InodeType::RegularFile, 0o660), (subdir, InodeType::Directory, 0o750)] {
+			for (inr, kind, mode) in [
+				(parent, InodeType::Directory, 0o755),
+				(child, InodeType::RegularFile, 0o660),
+				(subdir, InodeType::Directory, 0o750),
+			] {
 				let mut ino = Inode::new(kind, mode, 0, 0, bs);
 				ino.nlink = 1;
 				d.encode_at(sb.ino_to_fso(inr), &ino).unwrap();
 			}
 			let mut ufs = Ufs {
-				session: Default::default(),
-				pins: Default::default(),
-				file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+				session:    Default::default(),
+				pins:       Default::default(),
+				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 				superblock: sb,
 			};
 			let access = OsStr::new("system.posix_acl_access");
 			let default = OsStr::new("system.posix_acl_default");
 			let mut acl = 2u32.to_le_bytes().to_vec();
-			for (tag, id, perm) in [(1u16, u32::MAX, 7u16), (2, 1234, 7), (4, u32::MAX, 5), (16, u32::MAX, 7), (32, u32::MAX, 0)] {
+			for (tag, id, perm) in [
+				(1u16, u32::MAX, 7u16),
+				(2, 1234, 7),
+				(4, u32::MAX, 5),
+				(16, u32::MAX, 7),
+				(32, u32::MAX, 0),
+			] {
 				acl.extend_from_slice(&tag.to_le_bytes());
 				acl.extend_from_slice(&perm.to_le_bytes());
 				acl.extend_from_slice(&id.to_le_bytes());
 			}
-			assert_eq!(ufs.creation_permissions(parent, 0o666, 0o077).unwrap(), 0o600);
+			assert_eq!(
+				ufs.creation_permissions(parent, 0o666, 0o077).unwrap(),
+				0o600
+			);
 			ufs.xattr_set(parent, default, &acl, true, false).unwrap();
 			assert_eq!(ufs.inode_attr(parent).unwrap().perm & 0o777, 0o755);
-			assert_eq!(ufs.creation_permissions(parent, 0o666, 0o077).unwrap(), 0o666);
+			assert_eq!(
+				ufs.creation_permissions(parent, 0o666, 0o077).unwrap(),
+				0o666
+			);
 			ufs.inherit_creation_acl(parent, child).unwrap();
 			ufs.inherit_creation_acl(parent, subdir).unwrap();
 			assert_eq!(ufs.inode_attr(child).unwrap().perm & 0o777, 0o660);
 			assert_eq!(ufs.inode_attr(subdir).unwrap().perm & 0o777, 0o750);
 			assert_eq!(ufs.xattr_read(subdir, default).unwrap(), acl);
-			assert_eq!(ufs.xattr_read(child, default).unwrap_err().raw_os_error(), Some(crate::ENOATTR));
+			assert_eq!(
+				ufs.xattr_read(child, default).unwrap_err().raw_os_error(),
+				Some(crate::ENOATTR)
+			);
 
 			let expected = {
 				let mut copy = acl.clone();
@@ -666,7 +725,9 @@ mod t {
 			assert_eq!(ufs.xattr_read(child, access).unwrap(), expected);
 			// Verify that on-disk bytes are the fixed oldacl layout, not the
 			// Linux xattr blob, and honor the filesystem's endianness.
-			let raw = ufs.xattr_read(child, OsStr::new("system.posix1e.acl_access")).unwrap();
+			let raw = ufs
+				.xattr_read(child, OsStr::new("system.posix1e.acl_access"))
+				.unwrap();
 			assert_eq!(raw.len(), 388);
 			let mut reader = Decoder::new(Cursor::new(&raw[..]), config);
 			assert_eq!(reader.decode::<u32>().unwrap(), 5);
@@ -674,17 +735,28 @@ mod t {
 			assert_eq!(reader.decode::<u32>().unwrap(), u32::MAX);
 			assert_eq!(reader.decode::<u16>().unwrap(), 6);
 
-			ufs.inode_modify(child, |mut attr| { attr.perm = 0o640; attr }).unwrap();
+			ufs.inode_modify(child, |mut attr| {
+				attr.perm = 0o640;
+				attr
+			})
+			.unwrap();
 			let mut expected = expected;
 			expected[30] = 4;
 			assert_eq!(ufs.xattr_read(child, access).unwrap(), expected);
-			ufs.xattr_set(child, OsStr::new("user.keep"), b"x", false, false).unwrap();
+			ufs.xattr_set(child, OsStr::new("user.keep"), b"x", false, false)
+				.unwrap();
 			ufs.xattr_set(child, access, &acl, false, true).unwrap();
 			assert_eq!(ufs.inode_attr(child).unwrap().perm & 0o777, 0o770);
-			assert_eq!(ufs.xattr_read(child, OsStr::new("user.keep")).unwrap(), b"x");
+			assert_eq!(
+				ufs.xattr_read(child, OsStr::new("user.keep")).unwrap(),
+				b"x"
+			);
 			ufs.xattr_remove(child, access).unwrap();
 			assert_eq!(ufs.inode_attr(child).unwrap().perm & 0o777, 0o770);
-			assert_eq!(ufs.xattr_read(child, access).unwrap_err().raw_os_error(), Some(crate::ENOATTR));
+			assert_eq!(
+				ufs.xattr_read(child, access).unwrap_err().raw_os_error(),
+				Some(crate::ENOATTR)
+			);
 			ufs.xattr_remove(child, OsStr::new("user.keep")).unwrap();
 			ufs.xattr_remove(parent, default).unwrap();
 			ufs.xattr_remove(subdir, access).unwrap();

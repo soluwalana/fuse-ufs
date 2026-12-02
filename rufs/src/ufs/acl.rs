@@ -92,7 +92,8 @@ pub(super) fn translate_native_acl(
 type Entry = (u16, u32, u16);
 
 fn linux_entries(value: &[u8]) -> IoResult<Vec<Entry>> {
-	if value.len() < 4 || value[..4] != 2u32.to_le_bytes() ||
+	if value.len() < 4 ||
+		value[..4] != 2u32.to_le_bytes() ||
 		!(value.len() - 4).is_multiple_of(8) ||
 		!(3..=32).contains(&((value.len() - 4) / 8))
 	{
@@ -104,15 +105,21 @@ fn linux_entries(value: &[u8]) -> IoResult<Vec<Entry>> {
 		let perm = u16::from_le_bytes([entry[2], entry[3]]);
 		let id = u32::from_le_bytes(entry[4..8].try_into().unwrap());
 		if !matches!(tag, USER_OBJ | USER | GROUP_OBJ | GROUP | MASK | OTHER) ||
-			perm > 7 || (matches!(tag, USER | GROUP) == (id == UNDEFINED_ID))
+			perm > 7 ||
+			(matches!(tag, USER | GROUP) == (id == UNDEFINED_ID))
 		{
 			return Err(err!(EINVAL));
 		}
 		entries.push((tag, id, perm));
 	}
-	if entries.windows(2).any(|w| (w[0].0, w[0].1) >= (w[1].0, w[1].1)) ||
-		[USER_OBJ, GROUP_OBJ, OTHER].iter().any(|tag| !entries.iter().any(|e| e.0 == *tag)) ||
-		(entries.iter().any(|e| matches!(e.0, USER | GROUP)) && !entries.iter().any(|e| e.0 == MASK))
+	if entries
+		.windows(2)
+		.any(|w| (w[0].0, w[0].1) >= (w[1].0, w[1].1)) ||
+		[USER_OBJ, GROUP_OBJ, OTHER]
+			.iter()
+			.any(|tag| !entries.iter().any(|e| e.0 == *tag)) ||
+		(entries.iter().any(|e| matches!(e.0, USER | GROUP)) &&
+			!entries.iter().any(|e| e.0 == MASK))
 	{
 		return Err(err!(EINVAL));
 	}
@@ -197,7 +204,10 @@ mod t {
 			assert_eq!(mode, 0o777);
 			let (inherited, mode) = inherit_acl(&encoded, config, 0o640).unwrap();
 			assert_eq!(mode, 0o640);
-			assert_eq!(translate_native_acl(&inherited, config, None).unwrap(), translate_native_acl(&raw, config, Some(0o640)).unwrap());
+			assert_eq!(
+				translate_native_acl(&inherited, config, None).unwrap(),
+				translate_native_acl(&raw, config, Some(0o640)).unwrap()
+			);
 			let mut malformed = linux.clone();
 			malformed[4] = 2;
 			assert!(encode_linux_acl(&malformed, config).is_err());
