@@ -330,12 +330,70 @@ fn soft_updates_guard_and_fixture_preparation() {
 	}
 }
 
+// Run the actual FreeBSD checker, not the driver's own consistency checks.
+// A vnode md device avoids fsck_ffs rejecting ordinary files under -n.
+// Read-only GEOM attachment is a second safeguard against modifications.
+#[cfg(target_os = "freebsd")]
+fn native_fsck(img: &Path, stage: &str) -> Result<(), String> {
+	if std::env::var_os("RUFS_NATIVE_FSCK").is_none() {
+		return Ok(());
+	}
+	let mut file = File::open(img).map_err(|e| e.to_string())?;
+	file.seek(SeekFrom::Start(65536 + 1372)).map_err(|e| e.to_string())?;
+	let mut magic = [0; 4];
+	file.read_exact(&mut magic).map_err(|e| e.to_string())?;
+	// FreeBSD fsck_ffs interprets native structures, not byte-swapped ones.
+	if i32::from_ne_bytes(magic) != 0x19540119 {
+		eprintln!("native fsck skipped for opposite-endian image: {}", img.display());
+		return Ok(());
+	}
+	let attach = sudo("mdconfig").args(["-a", "-t", "vnode", "-o", "readonly", "-f"])
+		.arg(img).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+	if !attach.status.success() {
+		return Err(format!("mdconfig attach: {}", String::from_utf8_lossy(&attach.stderr)));
+	}
+	let unit = String::from_utf8_lossy(&attach.stdout).trim().to_owned();
+	let Some(number) = unit.strip_prefix("md").filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) else {
+		return Err(format!("unexpected mdconfig output: {unit:?}"));
+	};
+	let check = sudo("fsck_ffs").args(["-f", "-n"])
+		.arg(format!("/dev/{unit}")).env("LC_ALL", "C")
+		.stdin(Stdio::null()).output();
+	// Always detach, even if the checker exits unsuccessfully.
+	let detach = sudo("mdconfig").args(["-d", "-u", number])
+		.stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+	if !detach.status.success() {
+		return Err(format!("mdconfig detach: {}", String::from_utf8_lossy(&detach.stderr)));
+	}
+	let check = check.map_err(|e| e.to_string())?;
+	let report = format!("{}\n{}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+	if !check.status.success() || !report.contains("** Phase 5") ||
+		report.contains("UNEXPECTED INCONSISTENCY") ||
+		report.contains("FILE SYSTEM STILL DIRTY") ||
+		report.contains("PLEASE RERUN FSCK") ||
+		report.lines().any(|line| line.trim_end().ends_with("? no"))
+	{
+		return Err(format!("{stage}: native fsck failed on {} ({}):\n{report}", img.display(), check.status));
+	}
+	eprintln!("{stage}: native fsck passed on {}", img.display());
+	Ok(())
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn native_fsck(_img: &Path, _stage: &str) -> Result<(), String> {
+	if std::env::var_os("RUFS_NATIVE_FSCK").is_some() {
+		return Err("native validation requires FreeBSD; Linux fsck wrappers are not equivalent".to_owned());
+	}
+	Ok(())
+}
+
 fn harness_rw(img: &Path) -> Harness {
 	let stem = img.file_stem().unwrap().to_string_lossy();
 	let suffix = rand_str(6);
 	let img_copy = img.with_file_name(format!("{stem}-{suffix}.img"));
 
 	std::fs::copy(img, &img_copy).unwrap();
+	native_fsck(&img_copy, "baseline").unwrap_or_else(|e| panic!("{e}"));
 	disable_fixture_soft_updates(&img_copy);
 	let h = harness(&img_copy, true);
 
@@ -445,6 +503,12 @@ impl Drop for Harness {
 		}
 
 		if self.delete {
+			// Do not delete evidence when a native validation fails.
+			if !std::thread::panicking() && status.as_ref().is_ok_and(|s| s.success()) {
+				if let Err(e) = native_fsck(&self.img, "after writable unmount") {
+					panic!("{e}");
+				}
+			}
 			let _ = std::fs::remove_file(&self.img);
 		}
 	}
