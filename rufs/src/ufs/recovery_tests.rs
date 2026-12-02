@@ -559,7 +559,7 @@ fn async_threshold_pipeline_drains_on_sync_and_conflicting_truncate() {
 #[test]
 fn ordered_indirect_growth_crosses_leaf_and_root_boundaries_without_draining() {
 	for config in [Config::little(), Config::big()] {
-		let (sb, img, cgo) = fixture(config);
+		let (sb, _, _) = fixture(config);
 		let fs = sb.fsize as usize;
 		let bs = sb.bsize as usize;
 		let n = sb.nindir as u64;
@@ -570,7 +570,8 @@ fn ordered_indirect_growth_crosses_leaf_and_root_boundaries_without_draining() {
 			UFS_NDADDR as u64 + 2 * n,
 			UFS_NDADDR as u64 + n + n * n,
 		] {
-			let bytes = Rc::new(RefCell::new(img.clone()));
+			let (sb, img, cgo) = fixture(config);
+			let bytes = Rc::new(RefCell::new(img));
 			let writes = Rc::new(Cell::new(0));
 			let disk = FaultDisk {
 				bytes: bytes.clone(),
@@ -583,7 +584,7 @@ fn ordered_indirect_growth_crosses_leaf_and_root_boundaries_without_draining() {
 				session: Default::default(),
 				pins: Default::default(),
 				file: Decoder::new(BlockReader::new(disk, fs, true), config),
-				superblock: sb.clone(),
+				superblock: sb,
 			};
 			ufs.set_writeback_limit(128 * 1024 * 1024).unwrap();
 			let offset = (boundary - 1) * bs as u64;
