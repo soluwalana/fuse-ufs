@@ -44,6 +44,11 @@ fn transino(inr: u64) -> IoResult<InodeNum> {
 
 impl Filesystem for Fs {
 	fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), c_int> {
+		#[cfg(target_os = "linux")]
+		if self.ufs.info().flags & 0x10 != 0 {
+			config.add_capabilities(fuser::consts::FUSE_POSIX_ACL)
+				.map_err(|_| libc::EOPNOTSUPP)?;
+		}
 		// Revalidate cached pages against fresh size and mtime on writable
 		// mounts. Older kernels may not support this optional capability.
 		if self.ufs.write_enabled() {

@@ -147,8 +147,22 @@ impl<R: Backend> Ufs<R> {
 	pub fn xattr_list(&mut self, inr: InodeNum) -> IoResult<Vec<u8>> {
 		let ino = self.read_inode(inr)?;
 		let mut data = Vec::new();
+		let acl_enabled = self.superblock.flags & 0x10 != 0;
 		self.iter_xattr(inr, &ino, |hdr, name, _data| {
 			let ns = hdr.namespace()?;
+			if acl_enabled && hdr.namespace == 2 {
+				match name {
+					b"posix1e.acl_access" => {
+						data.extend(b"system.posix_acl_access\0");
+						return None;
+					}
+					b"posix1e.acl_default" if ino.kind() == InodeType::Directory => {
+						data.extend(b"system.posix_acl_default\0");
+						return None;
+					}
+					_ => {}
+				}
+			}
 			data.extend(ns.with_name(name));
 			data.push(0);
 			None::<()>
@@ -158,6 +172,9 @@ impl<R: Backend> Ufs<R> {
 
 	/// Get the size of an extended attribute.
 	pub fn xattr_len(&mut self, inr: InodeNum, name: &OsStr) -> IoResult<u32> {
+		if super::acl::native_acl_name(name.as_encoded_bytes()).is_some() {
+			return Ok(self.xattr_read(inr, name)?.len() as u32);
+		}
 		let ino = self.read_inode(inr)?;
 		let len = self.read_xattr(inr, &ino, name.as_encoded_bytes(), |_hdr, data| data.len())?;
 		Ok(len as u32)
@@ -166,6 +183,17 @@ impl<R: Backend> Ufs<R> {
 	/// Read the value of an extended attribute.
 	pub fn xattr_read(&mut self, inr: InodeNum, name: &OsStr) -> IoResult<Vec<u8>> {
 		let ino = self.read_inode(inr)?;
+		if let Some((native, default)) = super::acl::native_acl_name(name.as_encoded_bytes()) {
+			if self.superblock.flags & 0x10 == 0 || (default && ino.kind() != InodeType::Directory) {
+				return Err(IoError::from_raw_os_error(crate::ENOATTR));
+			}
+			let attrs = self.xattr_records(inr, &ino)?;
+			let attr = attrs.iter().find(|a| a.namespace == 2 && a.name == native)
+				.ok_or_else(|| IoError::from_raw_os_error(crate::ENOATTR))?;
+			return super::acl::translate_native_acl(
+				&attr.value, self.file.config(), (!default).then_some(ino.mode),
+			);
+		}
 		let data = self.read_xattr(inr, &ino, name.as_encoded_bytes(), |_hdr, data| data.into())?;
 		Ok(data)
 	}

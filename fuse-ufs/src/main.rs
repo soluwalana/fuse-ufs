@@ -72,6 +72,15 @@ fn main() -> Result<()> {
 		atime,
 	};
 
+	// Until ACL mutation and default inheritance are implemented, do not
+	// silently mount a filesystem requiring ACL enforcement in write mode.
+	let flags = fs.ufs.info().flags;
+	if flags & 0x100 != 0 {
+		anyhow::bail!("NFSv4 ACL enforcement is unsupported");
+	}
+	if flags & 0x10 != 0 && (rw || !cfg!(all(target_os = "linux", feature = "fuse3"))) {
+		anyhow::bail!("POSIX ACL filesystems currently require read-only Linux FUSE3 with kernel ACL support");
+	}
 	let mp = &cli.mountpoint;
 	cfg_if! {
 		if #[cfg(all(feature = "fuse3", feature = "fuse2"))] {

@@ -7,6 +7,7 @@ use std::{
 	path::Path,
 };
 
+mod acl;
 mod balloc;
 mod dir;
 mod ialloc;
