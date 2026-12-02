@@ -21,6 +21,8 @@ pub struct BlockReader<T: Backend> {
 	inner:        T,
 	block:        Vec<u8>,
 	idx:          usize,
+	// Absolute start of a successfully filled, explicitly sought block.
+	cached_start: Option<u64>,
 	dirty:        bool,
 	rw:           bool,
 	// After a failed backend write its cursor and on-disk contents are uncertain.
@@ -80,6 +82,7 @@ impl<T: Backend> BlockReader<T> {
 			inner,
 			block,
 			idx: bs,
+			cached_start: None,
 			dirty: false,
 			rw,
 			write_failed: false,
@@ -128,7 +131,9 @@ impl<T: Backend> BlockReader<T> {
 		if self.dirty {
 			panic!("Cannot refill dirty BlockReader");
 		}
-		// Nothing is buffered until the read succeeds.
+		// Nothing is buffered until the read succeeds. Sequential refills
+		// and failed reads invalidate the explicit seek cache.
+		self.cached_start = None;
 		self.idx = self.block.len();
 		self.block.fill(0u8);
 		let mut num = 0;
@@ -239,14 +244,22 @@ impl<T: Backend> Seek for BlockReader<T> {
 		match pos {
 			SeekFrom::Start(pos) => {
 				self.flush()?;
+				let aligned = pos / bs * bs;
+				if self.cached_start == Some(aligned) {
+					self.idx = (pos - aligned) as usize;
+					return Ok(pos);
+				}
+				self.cached_start = None;
+				self.idx = self.block.len();
 				let real = self
 					.inner
-					.seek(SeekFrom::Start(pos / bs * bs))
+					.seek(SeekFrom::Start(aligned))
 					.map_err(backend_err)?;
 				let rem = pos - real;
 				assert!(rem < bs);
 
 				self.refill()?;
+				self.cached_start = Some(real);
 				self.idx = rem as usize;
 
 				Ok(real + rem)
@@ -507,6 +520,28 @@ mod t {
 		fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> {
 			self.data.seek(pos)
 		}
+	}
+
+	#[test]
+	fn repeated_absolute_seeks_reuse_current_block() {
+		let flaky = Flaky {
+			data: io::Cursor::new(vec![0xa5; 2048]),
+			fail: false,
+		};
+		let mut br = BlockReader::new(flaky, 512, true);
+		br.seek(SeekFrom::Start(528)).unwrap();
+		br.write_all(&[0x55; 4]).unwrap();
+		br.inner.fail = true;
+		br.seek(SeekFrom::Start(528)).unwrap();
+		let mut buf = [0; 4];
+		br.read_exact(&mut buf).unwrap();
+		assert_eq!(buf, [0x55; 4]);
+		assert!(br.seek(SeekFrom::Start(1024)).is_err());
+		assert!(br.seek(SeekFrom::Start(528)).is_err());
+		br.inner.fail = false;
+		br.seek(SeekFrom::Start(528)).unwrap();
+		br.read_exact(&mut buf).unwrap();
+		assert_eq!(buf, [0x55; 4]);
 	}
 
 	/// After a failed refill the next read goes to the backend again.

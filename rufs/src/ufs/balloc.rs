@@ -3,6 +3,7 @@ use crate::err;
 
 // Scan complete blocks, starting at the allocation hint and wrapping once.
 // Incomplete blocks at the end of a cylinder group are never candidates.
+#[cfg(test)]
 fn find_free_block(bitmap: &[u8], ndblk: u64, frag: u64, rotor: u64) -> Option<u64> {
 	let nblocks = ndblk / frag;
 	if nblocks == 0 {
@@ -17,6 +18,66 @@ fn find_free_block(bitmap: &[u8], ndblk: u64, frag: u64, rotor: u64) -> Option<u
 		}
 	}
 	None
+}
+
+// Read only the bitmap windows actually needed by the rotor scan.
+// Preserve candidate order, including a wrap in the middle of a byte.
+fn find_free_block_windowed(
+	ndblk: u64, frag: u64, rotor: u64, window: usize,
+	mut read: impl FnMut(u64, &mut [u8]) -> IoResult<()>,
+) -> IoResult<Option<u64>> {
+	if !matches!(frag, 1 | 2 | 4 | 8) || window == 0 {
+		return Err(err!(EIO));
+	}
+	let nblocks = ndblk / frag;
+	if nblocks == 0 {
+		return Ok(None);
+	}
+	let start = (rotor / frag) % nblocks;
+	let mut bitmap = vec![0; window];
+	for (mut idx, end) in [(start, nblocks), (0, start)] {
+		while idx < end {
+			let first_byte = idx * frag / 8;
+			let len = window.min(((end * frag).div_ceil(8) - first_byte) as usize);
+			read(first_byte, &mut bitmap[..len])?;
+			let stop = end.min((first_byte + len as u64) * 8 / frag);
+			while idx < stop {
+				let bno = idx * frag;
+				let mask = (((1u16 << frag) - 1) << (bno % 8)) as u8;
+				if bitmap[(bno / 8 - first_byte) as usize] & mask == mask {
+					return Ok(Some(bno));
+				}
+				idx += 1;
+			}
+		}
+	}
+	Ok(None)
+}
+
+#[cfg(test)]
+#[test]
+fn windowed_bitmap_search_matches_reference() {
+	for frag in [1, 2, 4, 8] {
+		for ndblk in 1..=32 {
+			for rotor in 0..40 {
+				for bitmap in [[0, 0, 0, 0], [0x19, 0xff, 0x81, 0x70], [0xff, 0, 0, 0xff], [0xff; 4]] {
+					let actual = find_free_block_windowed(ndblk, frag, rotor, 2, |off, out| {
+						out.copy_from_slice(&bitmap[off as usize..off as usize + out.len()]);
+						Ok(())
+					}).unwrap();
+					assert_eq!(actual, find_free_block(&bitmap, ndblk, frag, rotor));
+				}
+			}
+		}
+	}
+	let mut reads = 0;
+	let found = find_free_block_windowed(425984, 8, 4096, 4096, |_, out| {
+		reads += 1;
+		out.fill(0xff);
+		Ok(())
+	}).unwrap();
+	assert_eq!(found, Some(4096));
+	assert_eq!(reads, 1);
 }
 
 #[cfg(test)]
@@ -520,11 +581,13 @@ impl<R: Backend> Ufs<R> {
 			if u64::from(cg.freeoff) + bitmap_len > bsize {
 				return Err(err!(EIO));
 			}
-			// Read the bitmap once, instead of seeking/refilling for each bit.
-			let mut bitmap = vec![0; bitmap_len as usize];
-			self.file
-				.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
-			if let Some(bno) = find_free_block(&bitmap, ndblk, frag, u64::from(cg.rotor)) {
+			// Sequential allocation usually finds a free block close to
+			// the rotor. Do not read the entire CG bitmap for each block.
+			let bitmap_off = cgo + u64::from(cg.freeoff);
+			let window = self.file.inner().blksize().min(bitmap_len as usize);
+			if let Some(bno) = find_free_block_windowed(ndblk, frag, u64::from(cg.rotor), window.max(1), |off, out| {
+				self.file.read_at(bitmap_off + off, out)
+			})? {
 				let global = i * fpg + bno;
 				let blkno = NonZeroU64::new(global).ok_or_else(|| err!(EIO))?;
 				if global >= size || frag > size - global {
