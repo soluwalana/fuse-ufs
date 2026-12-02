@@ -255,7 +255,7 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
-	// Grow the old direct EOF block before publishing a larger inode size.
+	// Sanitize the old EOF block before publishing a larger inode size.
 	// Only the last direct block can be fragment-sized; holes stay holes.
 	pub(super) fn inode_grow(
 		&mut self,
@@ -265,19 +265,25 @@ impl<R: Backend> Ufs<R> {
 	) -> IoResult<()> {
 		let bs = self.superblock.bsize as u64;
 		let fs = self.superblock.fsize as u64;
+		self.inode_check_size(new_size)?;
 		let old_size = ino.size;
 		let lbn = old_size / bs;
 		let used = old_size % bs;
 		let mut release = None;
 		let old_block =
-			if used != 0 && lbn < UFS_NDADDR as u64 && matches!(ino.data, InodeData::Blocks(_)) {
+			if used != 0 && matches!(ino.data, InodeData::Blocks(_)) {
 				self.inode_resolve_block(inr, ino, lbn)?
 			} else {
 				None
 			};
 		if let Some(block) = old_block {
-			let old_alloc = used.next_multiple_of(fs);
-			let new_alloc = (new_size - lbn * bs).min(bs).next_multiple_of(fs);
+			let (old_alloc, new_alloc) = if lbn < UFS_NDADDR as u64 {
+				(used.next_multiple_of(fs), (new_size - lbn * bs).min(bs).next_multiple_of(fs))
+			} else {
+				// Native indirect EOF blocks are full blocks. Their bytes past
+				// the previous EOF need not have been initialized by another OS.
+				(bs, bs)
+			};
 			let old_bno = block.get();
 			let extra = (new_alloc - old_alloc) / STAT_BLKSIZE;
 			let new_blocks = ino.blocks.checked_add(extra).ok_or_else(|| err!(EIO))?;
@@ -390,8 +396,10 @@ impl<R: Backend> Ufs<R> {
 				bs
 			};
 			if new_alloc > used {
-				self.file
-					.fill_at(bno.get() * fs + used, 0u8, (new_alloc - used) as usize)?;
+				self.file.write_at(
+					bno.get() * fs + used,
+					&vec![0u8; (new_alloc - used) as usize],
+				)?;
 			}
 			if new_alloc < old_alloc {
 				self.inode_free_block(ino, bno.get() + new_alloc / fs, old_alloc - new_alloc)?;
@@ -534,9 +542,13 @@ impl<R: Backend> Ufs<R> {
 		inr: InodeNum,
 		ino: &mut Inode,
 		blkidx: u64,
-		size: u64,
+		data: &[u8],
 	) -> IoResult<(NonZeroU64, u64)> {
+		let size = data.len() as u64;
 		let (block, block_size) = self.blk_alloc(size)?;
+		// The caller supplies the entire physical extent, including zeroed
+		// gaps. Initialize it before publishing any pointer to it.
+		self.file.write_at(block.get() * self.superblock.fsize as u64, data)?;
 		log::trace!(
 			"inode_alloc_block({inr}): old_blocks: {}, block_size={block_size}",
 			ino.blocks
@@ -973,5 +985,102 @@ fn truncate_sparse_indirect_boundaries() {
 		assert_eq!(&bitmap[..8], &[0; 8]);
 		assert_eq!(&bitmap[8..], &[0xff; 24]);
 		assert_eq!(ufs.superblock.cstotal.nbfree, 24);
+	}
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_growth_and_hole_writes_preserve_zeroes() {
+	use crate::ufs::testfs::{image, superblock};
+	for config in [Config::little(), Config::big()] {
+		let mut sb = superblock();
+		let bs = sb.bsize as u64;
+		let fs = sb.fsize as usize;
+		let sectors = bs / STAT_BLKSIZE;
+		let inr = InodeNum::ROOT;
+		let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
+		ino.nlink = 1;
+		sb.cstotal.nbfree = 24;
+		let mut img = image(&sb);
+
+		let cgo = sb.cblkno as usize * fs;
+		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
+			.decode()
+			.unwrap();
+		cg.magic = CG_MAGIC;
+		cg.ndblk = sb.fpg as u32;
+		cg.cs.nbfree = 24;
+		cg.freeoff = 1024;
+		let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
+		d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
+		d.encode_at(sb.ino_to_fso(inr), &ino).unwrap();
+		d.encode_at(cgo as u64, &cg).unwrap();
+		for bno in (64..256).step_by(8) {
+			d.encode_at((cgo + cg.freeoff as usize + bno / 8) as u64, &0xffu8)
+				.unwrap();
+		}
+		// Fill free data with nonzero bytes to catch accidental disclosure.
+		img[64 * fs..].fill(0xa5);
+		let mut ufs = Ufs {
+			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock: sb,
+		};
+
+		let (single, double, triple, limit) = ufs.inode_data_zones();
+
+		// Growing an empty file all the way to its addressable limit
+		// must allocate no data or pointer blocks.
+		let max = limit * bs;
+		ufs.inode_truncate(inr, max).unwrap();
+		assert_eq!(ufs.read_inode(inr).unwrap().blocks, 0);
+		assert_eq!(ufs.superblock.cstotal.nbfree, 24);
+		let mut hole = [0xff; 32];
+		assert_eq!(ufs.inode_read(inr, max - 32, &mut hole).unwrap(), 32);
+		assert_eq!(hole, [0; 32]);
+		assert_eq!(ufs.inode_write(inr, max, b"x").unwrap_err().raw_os_error(), Some(libc::EFBIG));
+		assert_eq!(ufs.inode_truncate(inr, max + 1).unwrap_err().raw_os_error(), Some(libc::EFBIG));
+		assert_eq!(ufs.inode_write(inr, u64::MAX, b"x").unwrap_err().raw_os_error(), Some(libc::EFBIG));
+		assert_eq!(ufs.inode_write(inr, u64::MAX, b"").unwrap(), 0);
+		assert_eq!(ufs.read_inode(inr).unwrap().size, max);
+		assert_eq!(ufs.read_inode(inr).unwrap().blocks, 0);
+		ufs.inode_truncate(inr, 0).unwrap();
+
+		// Partial writes into holes on either side of addressing boundaries.
+		// Check exact allocations, including any new indirect tables.
+		for (lbn, count) in [(0, 1), (single, 3), (double, 6), (triple, 10)] {
+			ufs.inode_write(inr, lbn * bs + 11, b"abc").unwrap();
+			// Direct EOF initially occupies only one fragment, and becomes
+			// a full block on the next sparse write.
+			let expected = if lbn == 0 { fs as u64 / STAT_BLKSIZE } else { count * sectors };
+			assert_eq!(ufs.read_inode(inr).unwrap().blocks, expected);
+			let mut actual = [0xff; 14];
+			assert_eq!(ufs.inode_read(inr, lbn * bs, &mut actual).unwrap(), 14);
+			assert_eq!(&actual[..11], &[0; 11]);
+			assert_eq!(&actual[11..], b"abc");
+		}
+		let ino = ufs.read_inode(inr).unwrap();
+		let eof = ufs.inode_resolve_block(inr, &ino, triple).unwrap().unwrap().get();
+		// Simulate a native image containing stale bytes past an indirect EOF.
+		ufs.file.write_at(eof * fs as u64 + 14, &vec![0xa5; bs as usize - 14]).unwrap();
+		ufs.inode_truncate(inr, (triple + 2) * bs).unwrap();
+		assert_eq!(ufs.read_inode(inr).unwrap().blocks, 10 * sectors);
+		let mut actual = vec![0xff; (2 * bs) as usize];
+		assert_eq!(ufs.inode_read(inr, triple * bs, &mut actual).unwrap(), actual.len());
+		assert_eq!(&actual[..11], &[0; 11]);
+		assert_eq!(&actual[11..14], b"abc");
+		assert!(actual[14..].iter().all(|&v| v == 0));
+
+		// A write spanning a block boundary allocates only the touched blocks.
+		ufs.inode_write(inr, 3 * bs - 2, b"abcd").unwrap();
+		assert_eq!(ufs.read_inode(inr).unwrap().blocks, 12 * sectors);
+		let mut actual = [0xff; 8];
+		ufs.inode_read(inr, 3 * bs - 4, &mut actual).unwrap();
+		assert_eq!(&actual, b"\0\0abcd\0\0");
+		assert_eq!(ufs.superblock.cstotal.nbfree, 12);
+		assert_eq!(ufs.superblock.cstotal.nffree, 0);
+		ufs.inode_truncate(inr, 0).unwrap();
+		assert_eq!(ufs.read_inode(inr).unwrap().blocks, 0);
+		assert_eq!(ufs.superblock.cstotal.nbfree, 24);
+		assert_eq!(ufs.superblock.cstotal.nffree, 0);
 	}
 }

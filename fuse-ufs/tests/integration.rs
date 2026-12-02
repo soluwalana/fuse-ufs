@@ -729,6 +729,33 @@ fn fragment_growth(#[case] harness: Harness) {
 }
 
 #[apply(all_images_rw)]
+fn sparse_write_and_growth(#[case] harness: Harness) {
+	let path = harness.d.path().join("sparse-growth");
+	let mut file = mkfile(&path);
+	let bs = 32768u64; // Golden image geometry, both byte orders.
+	file.set_len(14 * bs).unwrap();
+	assert_eq!(file.metadata().unwrap().blocks(), 0);
+	file.seek(SeekFrom::Start(12 * bs + 7)).unwrap();
+	file.write_all(b"abc").unwrap();
+	// One full indirect data block and its pointer table.
+	assert_eq!(file.metadata().unwrap().blocks(), 2 * bs / 512);
+	file.seek(SeekFrom::Start(11 * bs + 1)).unwrap();
+	let mut data = vec![0xff; (2 * bs - 1) as usize];
+	file.read_exact(&mut data).unwrap();
+	assert!(data[..bs as usize + 6].iter().all(|&v| v == 0));
+	assert_eq!(&data[bs as usize + 6..bs as usize + 9], b"abc");
+	assert!(data[bs as usize + 9..].iter().all(|&v| v == 0));
+	file.set_len(12 * bs + 8).unwrap();
+	file.set_len(14 * bs).unwrap();
+	file.seek(SeekFrom::Start(12 * bs + 7)).unwrap();
+	let mut tail = [0xff; 8];
+	file.read_exact(&mut tail).unwrap();
+	assert_eq!(&tail, b"a\0\0\0\0\0\0\0");
+	file.set_len(0).unwrap();
+	assert_eq!(file.metadata().unwrap().blocks(), 0);
+}
+
+#[apply(all_images_rw)]
 fn new_dir(#[case] harness: Harness) {
 	let d = &harness.d;
 	let path = d

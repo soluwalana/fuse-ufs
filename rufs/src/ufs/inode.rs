@@ -70,26 +70,27 @@ impl<R: Backend> Ufs<R> {
 		}
 		let end = offset
 			.checked_add(buffer.len() as u64)
-			.ok_or_else(|| err!(EINVAL))?;
+			.ok_or_else(|| err!(EFBIG))?;
+		self.inode_check_size(end)?;
 		if end > ino.size {
 			self.inode_grow(inr, &mut ino, end)?;
 		}
 
 		let mut boff = 0;
-		let len = (buffer.len() as u64).min(ino.size - offset);
-		let end = offset + len;
-
 		while offset < end {
 			let block = self.inode_find_block(inr, &ino, offset)?;
 			let num = (block.size - block.off).min(end - offset);
 
-			// TODO: remove this read, if writing a full block
-			self.inode_read_block(
-				inr,
-				&ino,
-				block.blkidx,
-				&mut blockbuf[0..(block.size as usize)],
-			)?;
+			// A partial write preserves existing bytes, or starts from an
+			// all-zero buffer for a hole. A complete overwrite needs no read.
+			if block.off != 0 || num != block.size {
+				self.inode_read_block(
+					inr,
+					&ino,
+					block.blkidx,
+					&mut blockbuf[0..(block.size as usize)],
+				)?;
+			}
 
 			let off = block.off as usize;
 			blockbuf[off..(off + num as usize)]
@@ -250,12 +251,12 @@ impl<R: Backend> Ufs<R> {
 		let fs = self.superblock.fsize as u64;
 		let size = self.inode_get_block_size(ino, blkidx)?;
 
-		let blkno = match self.inode_resolve_block(inr, ino, blkidx)? {
-			Some(blkno) => blkno,
-			None => self.inode_alloc_block(inr, ino, blkidx, size as u64)?.0,
-		};
-
-		self.file.write_at(blkno.get() * fs, &buf[0..size])?;
+		match self.inode_resolve_block(inr, ino, blkidx)? {
+			Some(blkno) => self.file.write_at(blkno.get() * fs, &buf[..size])?,
+			None => {
+				self.inode_alloc_block(inr, ino, blkidx, &buf[..size])?;
+			}
+		}
 		Ok(())
 	}
 
@@ -307,6 +308,16 @@ impl<R: Backend> Ufs<R> {
 			nd + pbp + (pbp * pbp),
 			nd + pbp + (pbp * pbp) + (pbp * pbp * pbp),
 		)
+	}
+
+	// The end of the triple-indirect range is exclusive. Reject growth
+	// beyond it before altering the inode or allocator metadata.
+	pub(super) fn inode_check_size(&self, size: u64) -> IoResult<()> {
+		let (_, _, _, limit) = self.inode_data_zones();
+		if size.div_ceil(self.superblock.bsize as u64) > limit {
+			return Err(err!(EFBIG));
+		}
+		Ok(())
 	}
 
 	pub(super) fn decode_blkidx(&self, blkidx: u64) -> IoResult<InodeBlock> {
