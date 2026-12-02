@@ -6,8 +6,8 @@ use crate::{err, InodeNum};
 #[derive(Debug, PartialEq, Eq)]
 struct Attribute {
 	namespace: u8,
-	name: Vec<u8>,
-	value: Vec<u8>,
+	name:      Vec<u8>,
+	value:     Vec<u8>,
 }
 
 fn decode_attributes(area: &[u8], config: Config) -> IoResult<Vec<Attribute>> {
@@ -23,18 +23,18 @@ fn decode_attributes(area: &[u8], config: Config) -> IoResult<Vec<Attribute>> {
 		let namesz = hdr.namelen as usize;
 		let value_start = (7 + namesz).next_multiple_of(8);
 		let pad = hdr.contentpadlen as usize;
-		if namesz == 0
-			|| namesz > UFS_EXTATTR_MAXNAMELEN
-			|| !len.is_multiple_of(8)
-			|| len > tail.len()
-			|| pad >= 8
-			|| len < value_start + pad
+		if namesz == 0 ||
+			namesz > UFS_EXTATTR_MAXNAMELEN ||
+			!len.is_multiple_of(8) ||
+			len > tail.len() ||
+			pad >= 8 ||
+			len < value_start + pad
 		{
 			return Err(err!(EIO));
 		}
 		let name = tail[7..7 + namesz].to_vec();
-		if name.contains(&0)
-			|| attrs
+		if name.contains(&0) ||
+			attrs
 				.iter()
 				.any(|a: &Attribute| a.namespace == hdr.namespace && a.name == name)
 		{
@@ -93,11 +93,11 @@ impl<R: Backend> Ufs<R> {
 	) -> IoResult<Option<T>> {
 		for a in self.xattr_records(inr, ino)? {
 			let hdr = ExtattrHeader {
-				len: ((7 + a.name.len()).next_multiple_of(8) + a.value.len().next_multiple_of(8))
-					as u32,
-				namespace: a.namespace,
+				len:           ((7 + a.name.len()).next_multiple_of(8) +
+					a.value.len().next_multiple_of(8)) as u32,
+				namespace:     a.namespace,
 				contentpadlen: ((8 - a.value.len() % 8) % 8) as u8,
-				namelen: a.name.len() as u8,
+				namelen:       a.name.len() as u8,
 			};
 			if let Some(x) = f(&hdr, &a.name, &a.value) {
 				return Ok(Some(x));
@@ -287,11 +287,13 @@ impl<R: Backend> Ufs<R> {
 			Some(_) if create => return Err(err!(EEXIST)),
 			None if replace => return Err(IoError::from_raw_os_error(crate::ENOATTR)),
 			Some(i) => attrs[i].value = value.to_vec(),
-			None => attrs.push(Attribute {
-				namespace: 1,
-				name: name.to_vec(),
-				value: value.to_vec(),
-			}),
+			None => {
+				attrs.push(Attribute {
+					namespace: 1,
+					name:      name.to_vec(),
+					value:     value.to_vec(),
+				})
+			}
 		}
 		self.xattr_replace(inr, ino, &attrs)
 	}
@@ -342,18 +344,18 @@ mod t {
 		let attrs = vec![
 			Attribute {
 				namespace: 1,
-				name: b"foo".to_vec(),
-				value: b"bar".to_vec(),
+				name:      b"foo".to_vec(),
+				value:     b"bar".to_vec(),
 			},
 			Attribute {
 				namespace: 2,
-				name: b"native".to_vec(),
-				value: vec![0, 0xff, 1],
+				name:      b"native".to_vec(),
+				value:     vec![0, 0xff, 1],
 			},
 			Attribute {
 				namespace: 1,
-				name: b"empty".to_vec(),
-				value: vec![],
+				name:      b"empty".to_vec(),
+				value:     vec![],
 			},
 		];
 		for config in [Config::little(), Config::big()] {
@@ -391,7 +393,7 @@ mod t {
 				.unwrap();
 		}
 		let mut ufs = Ufs {
-			file: Decoder::new(
+			file:       Decoder::new(
 				BlockReader::new(Cursor::new(img), fs, true),
 				Config::little(),
 			),

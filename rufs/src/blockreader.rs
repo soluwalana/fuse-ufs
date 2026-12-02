@@ -18,11 +18,11 @@ fn backend_err(e: io::Error) -> io::Error {
 ///
 /// `BlockReader` maps random access reads and writes onto block operations.
 pub struct BlockReader<T: Backend> {
-	inner: T,
-	block: Vec<u8>,
-	idx: usize,
-	dirty: bool,
-	rw: bool,
+	inner:        T,
+	block:        Vec<u8>,
+	idx:          usize,
+	dirty:        bool,
+	rw:           bool,
 	// After a failed backend write its cursor and on-disk contents are uncertain.
 	write_failed: bool,
 }
@@ -370,7 +370,7 @@ mod t {
 	}
 
 	struct ShortWriter {
-		data: io::Cursor<Vec<u8>>,
+		data:      io::Cursor<Vec<u8>>,
 		remaining: usize,
 	}
 
@@ -403,7 +403,7 @@ mod t {
 	fn partial_backend_write_is_fatal() {
 		let mut br = BlockReader::new(
 			ShortWriter {
-				data: io::Cursor::new(vec![0; 1024]),
+				data:      io::Cursor::new(vec![0; 1024]),
 				remaining: 128,
 			},
 			512,

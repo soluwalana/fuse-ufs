@@ -37,12 +37,12 @@ fn full_block_bitmap_wraparound() {
 
 // Block addresses are in fragments, not bytes.
 fn valid_free_extent(bno: u64, size: u64, fsize: u64, bsize: u64, frag: u64) -> bool {
-	fsize != 0
-		&& frag != 0
-		&& size != 0
-		&& size <= bsize
-		&& size.is_multiple_of(fsize)
-		&& bno % frag + size / fsize <= frag
+	fsize != 0 &&
+		frag != 0 &&
+		size != 0 &&
+		size <= bsize &&
+		size.is_multiple_of(fsize) &&
+		bno % frag + size / fsize <= frag
 }
 
 // Histogram of maximal free runs in a partially free block; a completely
@@ -409,7 +409,7 @@ fn zeroed_indirect_block_has_no_length_prefix() {
 	// Exercise the allocator itself on a small in-memory fixture. Skip
 	// mount-time checks, which require unrelated cylinder-group metadata.
 	let mut ufs = Ufs {
-		file: Decoder::new(
+		file:       Decoder::new(
 			BlockReader::new(Cursor::new(img), fs, true),
 			Config::little(),
 		),

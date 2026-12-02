@@ -269,14 +269,14 @@ impl<R: Backend> Ufs<R> {
 		let x = if offset < (bs * blocks) {
 			BlockInfo {
 				blkidx: offset / bs,
-				off: offset % bs,
-				size: bs,
+				off:    offset % bs,
+				size:   bs,
 			}
 		} else if frags != 0 && offset - bs * blocks < fs * frags {
 			BlockInfo {
 				blkidx: blocks,
-				off: offset % bs,
-				size: if blocks >= UFS_NDADDR as u64 {
+				off:    offset % bs,
+				size:   if blocks >= UFS_NDADDR as u64 {
 					bs
 				} else {
 					frags * fs

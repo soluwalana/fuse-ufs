@@ -3,7 +3,8 @@ use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
 use bincode_next::{
 	config::{BigEndian, Configuration, Fixint, LittleEndian, MsbFirst, NoLimit, SkipBitPacking},
 	error::DecodeError,
-	Decode, Encode,
+	Decode,
+	Encode,
 };
 
 #[derive(Clone, Copy)]
@@ -32,9 +33,11 @@ impl Config {
 			Self::Little(cfg) => bincode_next::decode_from_std_read(rdr, *cfg),
 			Self::Big(cfg) => bincode_next::decode_from_std_read(rdr, *cfg),
 		}
-		.map_err(|e| match e {
-			DecodeError::Io { inner, .. } => inner,
-			_ => Error::new(ErrorKind::InvalidInput, "failed to decode"),
+		.map_err(|e| {
+			match e {
+				DecodeError::Io { inner, .. } => inner,
+				_ => Error::new(ErrorKind::InvalidInput, "failed to decode"),
+			}
 		})
 	}
 
@@ -49,7 +52,7 @@ impl Config {
 }
 
 pub struct Decoder<T: Read> {
-	inner: T,
+	inner:  T,
 	config: Config,
 }
 

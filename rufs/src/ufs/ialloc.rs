@@ -530,7 +530,7 @@ fn pointer_block_bulk_io_preserves_layout() {
 		let bno = 64u64;
 		let start = bno as usize * fs;
 		let mut ufs = Ufs {
-			file: Decoder::new(
+			file:       Decoder::new(
 				BlockReader::new(Cursor::new(vec![0xa5; start + bs + fs]), fs, true),
 				config,
 			),
@@ -591,7 +591,7 @@ fn indirect_allocation_accounting_persists() {
 			.unwrap();
 	}
 	let mut ufs = Ufs {
-		file: Decoder::new(
+		file:       Decoder::new(
 			BlockReader::new(Cursor::new(img), fs, true),
 			Config::little(),
 		),
