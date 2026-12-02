@@ -141,13 +141,19 @@ impl<R: Backend> Ufs<R> {
 					return Err(err!(EIO));
 				}
 
+				let directory = ino.kind() == InodeType::Directory;
+				let (ndir, total_ndir) = self.directory_count_delta(&cg, i32::from(directory))?;
 				self.inode_init_through(cgi, &mut cg, &bitmap, local)?;
 				log::trace!("inode_alloc(): {inr}");
 				self.inode_setup(inr, ino)?;
 				self.file.encode_at(off + i as u64, &(byte | (1 << j)))?;
 				cg.cs.nifree -= 1;
+				cg.cs.ndir = ndir;
 				self.write_cg_accounting(cgi, &cg)?;
-				self.update_sb(|sb| sb.cstotal.nifree -= 1)?;
+				self.update_sb(|sb| {
+					sb.cstotal.nifree -= 1;
+					sb.cstotal.ndir = total_ndir;
+				})?;
 				return Ok(inr);
 			}
 			// A positive free-inode count with a full bitmap is inconsistent.
@@ -254,6 +260,19 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
+	// Directories are counted by allocated inode, not by namespace links.
+	// An unlinked but pinned directory still occupies its inode.
+	fn directory_count_delta(&self, cg: &CylGroup, delta: i32) -> IoResult<(i32, i64)> {
+		let local = cg.cs.ndir.checked_add(delta)
+			.filter(|&n| cg.cs.ndir >= 0 && n >= 0 && n as u32 <= self.superblock.ipg)
+			.ok_or_else(|| err!(EIO))?;
+		let max = u64::from(self.superblock.ipg) * u64::from(self.superblock.ncg);
+		let total = self.superblock.cstotal.ndir.checked_add(i64::from(delta))
+			.filter(|&n| self.superblock.cstotal.ndir >= 0 && n >= 0 && n as u64 <= max)
+			.ok_or_else(|| err!(EIO))?;
+		Ok((local, total))
+	}
+
 	fn inode_release(&mut self, inr: InodeNum, reap: bool) -> IoResult<()> {
 		self.assert_rw()?;
 		let mut ino = self.read_inode(inr)?;
@@ -312,6 +331,8 @@ impl<R: Backend> Ufs<R> {
 			.checked_add(1)
 			.ok_or_else(|| err!(EIO))?;
 
+		let (ndir, total_ndir) = self.directory_count_delta(&cg, -i32::from(ino.kind() == InodeType::Directory))?;
+
 		// Validate external attribute pointers before changing any data.
 		let extents = self.xattr_extents(inr, &ino)?;
 		// Device numbers and inline symlink bytes are not disk addresses.
@@ -344,9 +365,13 @@ impl<R: Backend> Ufs<R> {
 		// very cylinder group. Reload its header, not the stale pre-free copy.
 		let mut cg: CylGroup = self.file.decode_at(cga)?;
 		cg.cs.nifree = nifree;
+		cg.cs.ndir = ndir;
 		self.file.encode_at(bitmap_off, &(byte & !mask))?;
 		self.write_cg_accounting(cgi, &cg)?;
-		self.update_sb(|sb| sb.cstotal.nifree = total_nifree)?;
+		self.update_sb(|sb| {
+			sb.cstotal.nifree = total_nifree;
+			sb.cstotal.ndir = total_ndir;
+		})?;
 		Ok(())
 	}
 
@@ -1521,6 +1546,37 @@ fn cylinder_group_summary_follows_allocator() {
 		check(&mut ufs, 3, 7, 252);
 		ufs.inode_free(inr).unwrap();
 		check(&mut ufs, 4, 0, 253);
+		let check_dirs = |ufs: &mut Ufs<Cursor<Vec<u8>>>, expected: i32| {
+			let cg: CylGroup = ufs.file.decode_at(cga).unwrap();
+			let sum: Csum = ufs.file.decode_at(summary).unwrap();
+			assert_eq!(cg.cs.ndir, expected);
+			assert_eq!(sum.ndir, expected);
+			assert_eq!(ufs.superblock.cstotal.ndir, i64::from(expected));
+			let disk: Superblock = ufs.file.decode_at(SBLOCK_UFS2 as u64).unwrap();
+			assert_eq!(disk.cstotal.ndir, i64::from(expected));
+		};
+		let mut dir = Inode::new(InodeType::Directory, 0o755, 0, 0, bs as u32);
+		let dinr = ufs.inode_alloc(&mut dir).unwrap();
+		check_dirs(&mut ufs, 1);
+		ufs.inode_bump(dinr).unwrap();
+		ufs.inode_pin(dinr, 1);
+		ufs.inode_free(dinr).unwrap();
+		check_dirs(&mut ufs, 1);
+		ufs.inode_free(dinr).unwrap();
+		check_dirs(&mut ufs, 1);
+		ufs.inode_unpin(dinr, 1).unwrap();
+		check_dirs(&mut ufs, 0);
+		check(&mut ufs, 4, 0, 253);
+		let mut dir = Inode::new(InodeType::Directory, 0o755, 0, 0, bs as u32);
+		let dinr = ufs.inode_alloc(&mut dir).unwrap();
+		check_dirs(&mut ufs, 1);
+		// Corrupt the global count: reject reclamation before clearing inode.
+		ufs.superblock.cstotal.ndir = 0;
+		assert_eq!(ufs.inode_free(dinr).unwrap_err().raw_os_error(), Some(libc::EIO));
+		assert_eq!(ufs.read_inode(dinr).unwrap().nlink, 1);
+		ufs.superblock.cstotal.ndir = 1;
+		ufs.inode_free(dinr).unwrap();
+		check_dirs(&mut ufs, 0);
 		assert!(ufs.cg_summary_addr(1).is_err());
 		ufs.superblock.cssize = 1;
 		assert!(ufs.cg_summary_addr(0).is_err());
