@@ -153,27 +153,50 @@ fn harness(img: &Path, delete: bool) -> Harness {
 		.spawn()
 		.unwrap();
 
-	if waitfor(Duration::from_secs(5), || {
-		let s = nix::sys::statfs::statfs(d.path()).expect("failed to statfs");
-		cfg_if! {
-			if #[cfg(any(target_os = "freebsd", target_os = "macos"))] {
-				s.filesystem_type_name() == "fusefs.ufs"
-			} else if #[cfg(target_os = "linux")] {
-				s.filesystem_type() == nix::sys::statfs::FUSE_SUPER_MAGIC
-			} else if #[cfg(target_os = "openbsd")] {
-				s.filesystem_type_name() == "fuse"
-			}
+	// A rejected FUSE INIT can leave a disconnected mount temporarily
+	// visible. Capture the daemon's error instead of panicking in statfs.
+	let deadline = Instant::now() + Duration::from_secs(5);
+	let startup_error = loop {
+		match child.try_wait() {
+			Ok(Some(status)) => break format!("daemon exited during startup: {status}"),
+			Err(e) => break format!("could not check daemon status: {e}"),
+			Ok(None) => {}
 		}
-	})
-	.is_err()
-	{
+		let probe = nix::sys::statfs::statfs(d.path());
+		match probe {
+			Ok(s) => {
+				cfg_if! {
+					if #[cfg(any(target_os = "freebsd", target_os = "macos"))] {
+						let mounted = s.filesystem_type_name() == "fusefs.ufs";
+					} else if #[cfg(target_os = "linux")] {
+						let mounted = s.filesystem_type() == nix::sys::statfs::FUSE_SUPER_MAGIC;
+					} else if #[cfg(target_os = "openbsd")] {
+						let mounted = s.filesystem_type_name() == "fuse";
+					}
+				}
+				if mounted {
+					break String::new();
+				}
+			}
+			Err(e) => break format!("mount statfs failed: {e}"),
+		}
+		if Instant::now() >= deadline {
+			break "timeout waiting for FUSE mount".to_string();
+		}
+		sleep(Duration::from_millis(50));
+	};
+	if !startup_error.is_empty() {
 		let _ = child.kill();
 		let status = child.wait();
+		let _ = umount(d.path());
 		let mut output = Vec::new();
 		log.rewind().unwrap();
 		log.read_to_end(&mut output).unwrap();
+		if delete {
+			let _ = fs::remove_file(img);
+		}
 		panic!(
-			"failed to wait for fuse-ufs ({status:?}):\n{}",
+			"failed to mount fuse-ufs: {startup_error} ({status:?}):\n{}",
 			String::from_utf8_lossy(&output)
 		);
 	}

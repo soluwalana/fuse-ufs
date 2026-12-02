@@ -187,7 +187,10 @@ impl Ufs<File> {
 		if sb.clean == 0 || sb.flags & (FS_UNCLEAN | FS_NEEDSFSCK) != 0 ||
 			sb.pendingblocks != 0 || sb.pendinginodes != 0 || sb.unrefs != 0
 		{
-			log::error!("filesystem requires native fsck before writable mount");
+			log::error!(
+				"filesystem requires native fsck before writable mount: clean={}, flags={:#x}, pendingblocks={}, pendinginodes={}, unrefs={}",
+				sb.clean, sb.flags, sb.pendingblocks, sb.pendinginodes, sb.unrefs
+			);
 			return Err(err!(EIO));
 		}
 		// Do not pretend that our write order implements soft dependencies,
@@ -195,7 +198,10 @@ impl Ufs<File> {
 		if sb.flags & (FS_DOSOFTDEP | FS_SUJ | FS_GJOURNAL) != 0 ||
 			sb.snapinum.iter().any(|&n| n != 0)
 		{
-			log::error!("soft updates, journals and snapshots require native write support");
+			log::error!(
+				"soft updates, journals and snapshots require native write support: flags={:#x}, snapshots={:?}",
+				sb.flags, sb.snapinum
+			);
 			return Err(err!(EOPNOTSUPP));
 		}
 		Ok(())
