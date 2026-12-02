@@ -218,12 +218,105 @@ fn rand_str(n: usize) -> String {
 		.collect()
 }
 
+// The golden images were created with non-journaled soft updates enabled.
+// The driver intentionally refuses that feature until #32. Change only the
+// primary superblock of each disposable writable copy, as tunefs -n disable
+// would, leaving the original images and their alternate superblocks intact.
+fn disable_fixture_soft_updates(img: &Path) {
+	const SBLOCK: u64 = 65536;
+	const SB_SIZE: usize = 104;
+	const SB_HASH: usize = 1304;
+	const SB_METACKHASH: usize = 1308;
+	const SB_FLAGS: usize = 1312;
+	const SB_MAGIC: usize = 1372;
+	const FS_DOSOFTDEP: u32 = 0x02;
+	const FS_SUJ: u32 = 0x08;
+	const FS_METACKHASH: u32 = 0x200;
+	const CK_SUPERBLOCK: u32 = 1;
+
+	// Independent bitwise CRC32C reference (FreeBSD seed, no final XOR).
+	fn checksum(bytes: &[u8]) -> u32 {
+		let mut crc = u32::MAX;
+		for (i, &byte) in bytes.iter().enumerate() {
+			let byte = if (SB_HASH..SB_HASH + 4).contains(&i) { 0 } else { byte };
+			crc ^= u32::from(byte);
+			for _ in 0..8 {
+				crc = (crc >> 1) ^ if crc & 1 != 0 { 0x82f6_3b78 } else { 0 };
+			}
+		}
+		crc
+	}
+
+	let mut file = File::options().read(true).write(true).open(img).unwrap();
+	let mut sb = [0u8; 8192];
+	file.seek(SeekFrom::Start(SBLOCK)).unwrap();
+	file.read_exact(&mut sb).unwrap();
+	let little = match &sb[SB_MAGIC..SB_MAGIC + 4] {
+		[0x19, 0x01, 0x54, 0x19] => true,
+		[0x19, 0x54, 0x01, 0x19] => false,
+		_ => panic!("invalid fixture UFS2 magic"),
+	};
+	let read = |off: usize| {
+		let raw: [u8; 4] = sb[off..off + 4].try_into().unwrap();
+		if little { u32::from_le_bytes(raw) } else { u32::from_be_bytes(raw) }
+	};
+	let encode = |value: u32| {
+		if little { value.to_le_bytes() } else { value.to_be_bytes() }
+	};
+	let len = read(SB_SIZE) as usize;
+	assert!((1376..=sb.len()).contains(&len));
+	let flags = read(SB_FLAGS);
+	if flags & FS_DOSOFTDEP == 0 {
+		return;
+	}
+	assert_eq!(flags & FS_SUJ, 0, "cannot disable an active journal this way");
+	let hashed = flags & FS_METACKHASH != 0 && read(SB_METACKHASH) & CK_SUPERBLOCK != 0;
+	if hashed {
+		assert_eq!(read(SB_HASH), checksum(&sb[..len]), "invalid original fixture checksum");
+	}
+	// The production mount guard must accept the image as initially clean,
+	// with no pending allocations, before any test may write data.
+	sb[SB_FLAGS..SB_FLAGS + 4].copy_from_slice(&encode(flags & !FS_DOSOFTDEP));
+	if hashed {
+		let hash = checksum(&sb[..len]);
+		sb[SB_HASH..SB_HASH + 4].copy_from_slice(&encode(hash));
+	}
+	file.seek(SeekFrom::Start(SBLOCK)).unwrap();
+	file.write_all(&sb[..len]).unwrap();
+	file.sync_all().unwrap();
+}
+
+#[test]
+fn soft_updates_guard_and_fixture_preparation() {
+	for img in [GOLDEN_LE.as_path(), GOLDEN_BE.as_path()] {
+		let copy = tempfile::NamedTempFile::new().unwrap();
+		fs::copy(img, copy.path()).unwrap();
+		let mut ufs = rufs::Ufs::open(copy.path(), true).unwrap();
+		let flags = ufs.info().flags;
+		assert!(ufs.info().clean);
+		assert_ne!(flags & 0x02, 0);
+		assert_eq!(
+			ufs.begin_write_session().unwrap_err().raw_os_error(),
+			Some(libc::EOPNOTSUPP)
+		);
+		assert!(ufs.info().clean);
+		drop(ufs);
+		disable_fixture_soft_updates(copy.path());
+		let ufs = rufs::Ufs::open(copy.path(), false).unwrap();
+		assert!(ufs.info().clean);
+		assert_eq!(ufs.info().flags, flags & !0x02);
+		let golden = rufs::Ufs::open(img, false).unwrap();
+		assert_eq!(golden.info().flags, flags);
+	}
+}
+
 fn harness_rw(img: &Path) -> Harness {
 	let stem = img.file_stem().unwrap().to_string_lossy();
 	let suffix = rand_str(6);
 	let img_copy = img.with_file_name(format!("{stem}-{suffix}.img"));
 
 	std::fs::copy(img, &img_copy).unwrap();
+	disable_fixture_soft_updates(&img_copy);
 	let h = harness(&img_copy, true);
 
 	let uid = unsafe { libc::getuid() };
