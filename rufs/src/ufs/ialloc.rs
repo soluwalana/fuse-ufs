@@ -270,15 +270,17 @@ impl<R: Backend> Ufs<R> {
 		let lbn = old_size / bs;
 		let used = old_size % bs;
 		let mut release = None;
-		let old_block =
-			if used != 0 && matches!(ino.data, InodeData::Blocks(_)) {
-				self.inode_resolve_block(inr, ino, lbn)?
-			} else {
-				None
-			};
+		let old_block = if used != 0 && matches!(ino.data, InodeData::Blocks(_)) {
+			self.inode_resolve_block(inr, ino, lbn)?
+		} else {
+			None
+		};
 		if let Some(block) = old_block {
 			let (old_alloc, new_alloc) = if lbn < UFS_NDADDR as u64 {
-				(used.next_multiple_of(fs), (new_size - lbn * bs).min(bs).next_multiple_of(fs))
+				(
+					used.next_multiple_of(fs),
+					(new_size - lbn * bs).min(bs).next_multiple_of(fs),
+				)
 			} else {
 				// Native indirect EOF blocks are full blocks. Their bytes past
 				// the previous EOF need not have been initialized by another OS.
@@ -548,7 +550,8 @@ impl<R: Backend> Ufs<R> {
 		let (block, block_size) = self.blk_alloc(size)?;
 		// The caller supplies the entire physical extent, including zeroed
 		// gaps. Initialize it before publishing any pointer to it.
-		self.file.write_at(block.get() * self.superblock.fsize as u64, data)?;
+		self.file
+			.write_at(block.get() * self.superblock.fsize as u64, data)?;
 		log::trace!(
 			"inode_alloc_block({inr}): old_blocks: {}, block_size={block_size}",
 			ino.blocks
@@ -1037,9 +1040,20 @@ fn sparse_growth_and_hole_writes_preserve_zeroes() {
 		let mut hole = [0xff; 32];
 		assert_eq!(ufs.inode_read(inr, max - 32, &mut hole).unwrap(), 32);
 		assert_eq!(hole, [0; 32]);
-		assert_eq!(ufs.inode_write(inr, max, b"x").unwrap_err().raw_os_error(), Some(libc::EFBIG));
-		assert_eq!(ufs.inode_truncate(inr, max + 1).unwrap_err().raw_os_error(), Some(libc::EFBIG));
-		assert_eq!(ufs.inode_write(inr, u64::MAX, b"x").unwrap_err().raw_os_error(), Some(libc::EFBIG));
+		assert_eq!(
+			ufs.inode_write(inr, max, b"x").unwrap_err().raw_os_error(),
+			Some(libc::EFBIG)
+		);
+		assert_eq!(
+			ufs.inode_truncate(inr, max + 1).unwrap_err().raw_os_error(),
+			Some(libc::EFBIG)
+		);
+		assert_eq!(
+			ufs.inode_write(inr, u64::MAX, b"x")
+				.unwrap_err()
+				.raw_os_error(),
+			Some(libc::EFBIG)
+		);
 		assert_eq!(ufs.inode_write(inr, u64::MAX, b"").unwrap(), 0);
 		assert_eq!(ufs.read_inode(inr).unwrap().size, max);
 		assert_eq!(ufs.read_inode(inr).unwrap().blocks, 0);
@@ -1051,7 +1065,11 @@ fn sparse_growth_and_hole_writes_preserve_zeroes() {
 			ufs.inode_write(inr, lbn * bs + 11, b"abc").unwrap();
 			// Direct EOF initially occupies only one fragment, and becomes
 			// a full block on the next sparse write.
-			let expected = if lbn == 0 { fs as u64 / STAT_BLKSIZE } else { count * sectors };
+			let expected = if lbn == 0 {
+				fs as u64 / STAT_BLKSIZE
+			} else {
+				count * sectors
+			};
 			assert_eq!(ufs.read_inode(inr).unwrap().blocks, expected);
 			let mut actual = [0xff; 14];
 			assert_eq!(ufs.inode_read(inr, lbn * bs, &mut actual).unwrap(), 14);
@@ -1059,13 +1077,22 @@ fn sparse_growth_and_hole_writes_preserve_zeroes() {
 			assert_eq!(&actual[11..], b"abc");
 		}
 		let ino = ufs.read_inode(inr).unwrap();
-		let eof = ufs.inode_resolve_block(inr, &ino, triple).unwrap().unwrap().get();
+		let eof = ufs
+			.inode_resolve_block(inr, &ino, triple)
+			.unwrap()
+			.unwrap()
+			.get();
 		// Simulate a native image containing stale bytes past an indirect EOF.
-		ufs.file.write_at(eof * fs as u64 + 14, &vec![0xa5; bs as usize - 14]).unwrap();
+		ufs.file
+			.write_at(eof * fs as u64 + 14, &vec![0xa5; bs as usize - 14])
+			.unwrap();
 		ufs.inode_truncate(inr, (triple + 2) * bs).unwrap();
 		assert_eq!(ufs.read_inode(inr).unwrap().blocks, 10 * sectors);
 		let mut actual = vec![0xff; (2 * bs) as usize];
-		assert_eq!(ufs.inode_read(inr, triple * bs, &mut actual).unwrap(), actual.len());
+		assert_eq!(
+			ufs.inode_read(inr, triple * bs, &mut actual).unwrap(),
+			actual.len()
+		);
 		assert_eq!(&actual[..11], &[0; 11]);
 		assert_eq!(&actual[11..14], b"abc");
 		assert!(actual[14..].iter().all(|&v| v == 0));
