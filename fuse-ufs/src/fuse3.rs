@@ -678,8 +678,10 @@ impl Filesystem for Fs {
 				if #[cfg(target_os = "linux")] {
 					use libc::RENAME_NOREPLACE;
 
-					let replace = (flags & RENAME_NOREPLACE) !=
-						RENAME_NOREPLACE;
+					if flags & !RENAME_NOREPLACE != 0 {
+						return Err(err!(EOPNOTSUPP));
+					}
+					let replace = flags & RENAME_NOREPLACE == 0;
 				} else {
 					let replace = true;
 				}

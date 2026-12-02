@@ -746,6 +746,57 @@ fn unlink_open_file(#[case] harness: Harness) {
 	assert_eq!(fs::read(&path).unwrap(), b"replacement");
 }
 
+#[cfg(feature = "fuse3")]
+#[apply(all_images_rw)]
+fn rename_directory_and_replace(#[case] harness: Harness) {
+	let root = harness.d.path();
+	let left = root.join("rename-left");
+	let right = root.join("rename-right");
+	fs::create_dir(&left).unwrap();
+	fs::create_dir(&right).unwrap();
+	let source = left.join("source");
+	let dest = right.join("dest");
+	fs::create_dir(&source).unwrap();
+	mkfile(&source.join("child")).write_all(b"contents").unwrap();
+	let left_links = fs::metadata(&left).unwrap().nlink();
+	let right_links = fs::metadata(&right).unwrap().nlink();
+	fs::rename(&source, &dest).unwrap();
+	assert!(!source.exists());
+	assert_eq!(fs::read(dest.join("child")).unwrap(), b"contents");
+	assert_eq!(fs::metadata(dest.join("..")).unwrap().ino(), fs::metadata(&right).unwrap().ino());
+	assert_eq!(fs::metadata(&left).unwrap().nlink(), left_links - 1);
+	assert_eq!(fs::metadata(&right).unwrap().nlink(), right_links + 1);
+	assert!(fs::rename(&right, dest.join("cycle")).is_err());
+	fs::rename(&dest, &dest).unwrap();
+
+	let nonempty = left.join("nonempty");
+	fs::create_dir(&nonempty).unwrap();
+	mkfile(&nonempty.join("guard")).write_all(b"guard").unwrap();
+	assert!(fs::rename(&dest, &nonempty).is_err());
+	assert_eq!(fs::read(nonempty.join("guard")).unwrap(), b"guard");
+	assert_eq!(fs::read(dest.join("child")).unwrap(), b"contents");
+
+	let empty = left.join("empty");
+	fs::create_dir(&empty).unwrap();
+	let left_links = fs::metadata(&left).unwrap().nlink();
+	fs::rename(&dest, &empty).unwrap();
+	assert_eq!(fs::metadata(&left).unwrap().nlink(), left_links);
+	assert_eq!(fs::read(empty.join("child")).unwrap(), b"contents");
+	assert_eq!(fs::metadata(empty.join("..")).unwrap().ino(), fs::metadata(&left).unwrap().ino());
+
+	let old = root.join("rename-old");
+	let new = root.join("rename-new");
+	mkfile(&old).write_all(b"source").unwrap();
+	let mut held = mkfile(&new);
+	held.write_all(b"destination").unwrap();
+	fs::rename(&old, &new).unwrap();
+	assert_eq!(fs::read(&new).unwrap(), b"source");
+	held.seek(SeekFrom::Start(0)).unwrap();
+	let mut contents = Vec::new();
+	held.read_to_end(&mut contents).unwrap();
+	assert_eq!(contents, b"destination");
+}
+
 #[apply(all_images_rw)]
 fn fragment_growth(#[case] harness: Harness) {
 	let d = &harness.d;
