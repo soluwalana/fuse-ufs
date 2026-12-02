@@ -1,5 +1,3 @@
-use std::mem::replace;
-
 use super::*;
 use crate::{err, InodeNum};
 
@@ -310,141 +308,113 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
-	fn inode_shrink(&mut self, ino: &mut Inode, new_size: u64) -> IoResult<()> {
-		let (begin_indir1, begin_indir2, begin_indir3, _) = self.inode_data_zones();
-		let sb = &self.superblock;
-		let bs = sb.bsize as u64;
-		let fs = sb.fsize as u64;
-		let (blocks, frags) = Inode::inode_size(bs, fs, new_size);
-		log::trace!("inode_shrink(): blocks={blocks}, frags={frags}");
-		let blocks = blocks + (frags > 0) as u64;
-		let pbp = bs / size_of::<u64>() as u64;
+	// Keep the first `keep` logical blocks covered by this indirect tree.
+	// Return the surviving root, or zero if the tree became empty. Missing
+	// pointers are holes, never physical block zero.
+	fn truncate_indirect(
+		&mut self,
+		inr: InodeNum,
+		ino: &mut Inode,
+		bno: u64,
+		level: u32,
+		keep: u64,
+	) -> IoResult<u64> {
+		if bno == 0 {
+			return Ok(0);
+		}
+		let bs = self.superblock.bsize as u64;
+		let frag = self.superblock.frag as u64;
+		let n = bs / size_of::<u64>() as u64;
+		let span = n.pow(level - 1);
+		if keep >= span * n {
+			return Ok(bno);
+		}
+		self.check_blkno(inr, bno, frag)?;
+		if !bno.is_multiple_of(frag) {
+			return Err(err!(EIO));
+		}
+		let mut pointers = vec![0u64; n as usize];
+		self.read_pblock(bno, &mut pointers)?;
+		let mut changed = false;
+		for (i, ptr) in pointers.iter_mut().enumerate() {
+			if *ptr == 0 {
+				continue;
+			}
+			let retain = keep.saturating_sub(i as u64 * span).min(span);
+			if retain == span {
+				continue;
+			}
+			let old = *ptr;
+			*ptr = if level == 1 {
+				self.inode_free_block(ino, old, bs)?;
+				0
+			} else {
+				self.truncate_indirect(inr, ino, old, level - 1, retain)?
+			};
+			changed |= old != *ptr;
+		}
+		if pointers.iter().all(|&ptr| ptr == 0) {
+			self.inode_free_block(ino, bno, bs)?;
+			Ok(0)
+		} else {
+			if changed {
+				self.write_pblock(bno, &pointers)?;
+			}
+			Ok(bno)
+		}
+	}
 
+	fn inode_shrink(&mut self, inr: InodeNum, ino: &mut Inode, new_size: u64) -> IoResult<()> {
+		let bs = self.superblock.bsize as u64;
+		let fs = self.superblock.fsize as u64;
+		let keep = new_size.div_ceil(bs);
+		let (single, double, triple, _) = self.inode_data_zones();
 		let InodeData::Blocks(mut iblocks) = ino.data.clone() else {
 			return Err(err!(EINVAL));
 		};
 
-		let mut block = vec![0u64; bs as usize / size_of::<u64>()];
-
-		if blocks >= begin_indir3 {
-			let used = blocks - begin_indir3;
-			self.read_pblock(iblocks.indirect[2] as u64, &mut block)?;
-			let mut fst = block.clone();
-
-			let off1 = used / pbp / pbp;
-			let off2 = used / pbp % pbp;
-			let off3 = used % pbp;
-
-			// handle the first table separately, as it only needs to be partially freed
-			self.read_pblock(fst[off1 as usize], &mut block)?;
-			let mut snd = block.clone();
-			self.read_pblock(snd[off2 as usize], &mut block)?;
-			for i in off3..pbp {
-				let bno = replace(&mut block[i as usize], 0);
-				if bno == 0 {
-					continue;
-				}
-				self.inode_free_block(ino, bno, bs)?;
-			}
-			self.write_pblock(snd[off2 as usize], &block)?;
-			for i in (off2 + 1)..pbp {
-				let bno = replace(&mut snd[i as usize], 0);
-				self.inode_free_l1(ino, bno, &mut block)?;
-			}
-			self.write_pblock(fst[off1 as usize], &snd)?;
-
-			// the remaining tables can be freed completely
-			for i in (off1 + 1)..pbp {
-				let bno = replace(&mut fst[i as usize], 0);
-				self.inode_free_l2(ino, bno, &mut block)?;
-			}
-
-			self.write_pblock(iblocks.indirect[2] as u64, &fst)?;
-			ino.data = InodeData::Blocks(iblocks);
-			return Ok(());
-		}
-
-		self.inode_free_l3(ino, replace(&mut iblocks.indirect[2], 0) as u64, &mut block)?;
-
-		if blocks >= begin_indir2 {
-			let used = blocks - begin_indir2;
-			self.read_pblock(iblocks.indirect[1] as u64, &mut block)?;
-			let mut fst = block.clone();
-
-			let off1 = used / pbp;
-			let off2 = used % pbp;
-
-			// handle the first table specially, as it only needs to be partially freed
-			self.read_pblock(fst[off1 as usize], &mut block)?;
-			for i in off2..pbp {
-				let bno = replace(&mut block[i as usize], 0);
-				if bno == 0 {
-					continue;
-				}
-				self.inode_free_block(ino, bno, bs)?;
-			}
-			self.write_pblock(fst[off1 as usize], &block)?;
-
-			// the remaining tables can be freed completely
-			for i in (off1 + 1)..pbp {
-				let bno = replace(&mut fst[i as usize], 0);
-				self.inode_free_l1(ino, bno, &mut block)?;
-			}
-
-			self.write_pblock(iblocks.indirect[1] as u64, &fst)?;
-			ino.data = InodeData::Blocks(iblocks);
-			return Ok(());
-		}
-
-		self.inode_free_l2(ino, replace(&mut iblocks.indirect[1], 0) as u64, &mut block)?;
-
-		if blocks > begin_indir1 && iblocks.indirect[0] != 0 {
-			let used = blocks - begin_indir1;
-			self.read_pblock(iblocks.indirect[0] as u64, &mut block)?;
-
-			for i in used..pbp {
-				let bno = replace(&mut block[i as usize], 0);
-				if bno == 0 {
-					continue;
-				}
-				self.inode_free_block(ino, bno, bs)?;
-			}
-
-			self.write_pblock(iblocks.indirect[0] as u64, &block)?;
-
-			ino.data = InodeData::Blocks(iblocks);
-			return Ok(());
-		}
-
-		self.inode_free_l1(ino, replace(&mut iblocks.indirect[0], 0) as u64, &mut block)?;
-
-		for (i, bno) in iblocks.direct.iter_mut().enumerate().skip(blocks as usize) {
-			let bno = replace(bno, 0) as u64;
-			if bno == 0 {
-				continue;
-			}
-			let size = self.inode_get_block_size(ino, i as u64)?;
-			self.inode_free_block(ino, bno, size as u64)?;
-		}
-
-		// A retained direct EOF block must have exactly its new fragment count.
-		// Otherwise a subsequent growth could claim space still owned by it.
+		// Resolve the retained EOF using the OLD size and pointers. Clear
+		// bytes past EOF before they can become visible again on regrowth.
 		let used = new_size % bs;
 		let lbn = new_size / bs;
-		if used != 0 && lbn < UFS_NDADDR as u64 {
-			let bno = iblocks.direct[lbn as usize] as u64;
-			if bno != 0 {
-				let old_alloc = self.inode_get_block_size(ino, lbn)? as u64;
-				let new_alloc = used.next_multiple_of(fs);
-				if new_alloc > used {
-					self.file
-						.write_at(bno * fs + used, &vec![0; (new_alloc - used) as usize])?;
-				}
-				if new_alloc < old_alloc {
-					self.inode_free_block(ino, bno + new_alloc / fs, old_alloc - new_alloc)?;
-				}
+		let eof_block = if used != 0 {
+			self.inode_resolve_block(inr, ino, lbn)?
+		} else {
+			None
+		};
+		if let Some(bno) = eof_block {
+			let old_alloc = self.inode_get_block_size(ino, lbn)? as u64;
+			let new_alloc = if lbn < UFS_NDADDR as u64 {
+				used.next_multiple_of(fs)
+			} else {
+				bs
+			};
+			if new_alloc > used {
+				self.file.fill_at(bno.get() * fs + used, 0u8, (new_alloc - used) as usize)?;
+			}
+			if new_alloc < old_alloc {
+				self.inode_free_block(ino, bno.get() + new_alloc / fs, old_alloc - new_alloc)?;
 			}
 		}
+
+		for (i, start) in [single, double, triple].into_iter().enumerate().rev() {
+			iblocks.indirect[i] = self.truncate_indirect(
+				inr,
+				ino,
+				iblocks.indirect[i] as u64,
+				i as u32 + 1,
+				keep.saturating_sub(start),
+			)? as i64;
+		}
+
+		for (i, bno) in iblocks.direct.iter_mut().enumerate() {
+			if i as u64 >= keep && *bno != 0 {
+				let size = self.inode_get_block_size(ino, i as u64)?;
+				self.inode_free_block(ino, *bno as u64, size as u64)?;
+				*bno = 0;
+			}
+		}
+
 		ino.data = InodeData::Blocks(iblocks);
 		Ok(())
 	}
@@ -460,7 +430,7 @@ impl<R: Backend> Ufs<R> {
 			return self.inode_grow(inr, &mut ino, new_size);
 		}
 		if new_size < old_size {
-			self.inode_shrink(&mut ino, new_size)?;
+			self.inode_shrink(inr, &mut ino, new_size)?;
 		}
 
 		ino.size = new_size;
@@ -901,5 +871,94 @@ fn unlink_reclaims_data_and_external_attributes() {
 		assert_eq!(&bitmap[..8], &[0; 8]);
 		assert_eq!(&bitmap[8..16], &[0xff; 8]);
 		assert_eq!(&bitmap[16..], &[0; 16]);
+	}
+}
+
+#[cfg(test)]
+#[test]
+fn truncate_sparse_indirect_boundaries() {
+	use crate::ufs::testfs::{image, superblock};
+	for config in [Config::little(), Config::big()] {
+		let mut sb = superblock();
+		let bs = sb.bsize as u64;
+		let fs = sb.fsize as usize;
+		let sectors = bs / STAT_BLKSIZE;
+		let inr = InodeNum::ROOT;
+		let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
+		ino.nlink = 1;
+		sb.cstotal.nbfree = 24;
+		let mut img = image(&sb);
+		
+		let cgo = sb.cblkno as usize * fs;
+		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
+			.decode()
+			.unwrap();
+		cg.magic = CG_MAGIC;
+		cg.ndblk = sb.fpg as u32;
+		cg.cs.nbfree = 24;
+		cg.freeoff = 1024;
+		let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
+		d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
+		d.encode_at(sb.ino_to_fso(inr), &ino).unwrap();
+		d.encode_at(cgo as u64, &cg).unwrap();
+		for bno in (64..256).step_by(8) {
+			d.encode_at((cgo + cg.freeoff as usize + bno / 8) as u64, &0xffu8)
+				.unwrap();
+		}
+		let mut ufs = Ufs {
+			file:       Decoder::new(
+				BlockReader::new(Cursor::new(img), fs, true),
+				config,
+			),
+			superblock: sb,
+		};
+
+		let (single, double, triple, _) = ufs.inode_data_zones();
+		let n = bs / size_of::<u64>() as u64;
+		let data = vec![0x5a; bs as usize];
+		for lbn in [0, single, single + 1, double, double + 1, double + n,
+			triple, triple + 1, triple + n, triple + n * n] {
+			ufs.inode_write(inr, lbn * bs, &data).unwrap();
+		}
+		// Include a cutoff in a missing subtree, exact boundaries, and a
+		// partial indirect EOF. Counts include all surviving pointer tables.
+		for (size, blocks) in [
+			((triple + 2 * n) * bs, 17),
+			((triple + n) * bs, 15),
+			(triple * bs + 3, 14),
+		] {
+			ufs.inode_truncate(inr, size).unwrap();
+			assert_eq!(ufs.read_inode(inr).unwrap().blocks, blocks * sectors);
+			assert_eq!(ufs.superblock.cstotal.nbfree, 24 - blocks as i64);
+		}
+		ufs.inode_truncate(inr, (triple + 1) * bs).unwrap();
+		let mut actual = vec![0xff; bs as usize];
+		assert_eq!(ufs.inode_read(inr, triple * bs, &mut actual).unwrap(), actual.len());
+		assert_eq!(&actual[..3], &[0x5a; 3]);
+		assert!(actual[3..].iter().all(|&v| v == 0));
+		for (lbn, blocks) in [
+			(triple, 10),
+			(double + n, 8),
+			(double + 1, 7),
+			(double, 4),
+			(single + 1, 3),
+			(single, 1),
+			(0, 0),
+		] {
+			ufs.inode_truncate(inr, lbn * bs).unwrap();
+			assert_eq!(ufs.read_inode(inr).unwrap().blocks, blocks * sectors);
+			assert_eq!(ufs.superblock.cstotal.nbfree, 24 - blocks as i64);
+		}
+		// A sparse file with only a triple-indirect tree can shrink into
+		// an absent double-indirect root without reading physical block 0.
+		ufs.inode_write(inr, triple * bs, &data).unwrap();
+		ufs.inode_truncate(inr, (double + 1) * bs).unwrap();
+		assert_eq!(ufs.read_inode(inr).unwrap().blocks, 0);
+		ufs.inode_truncate(inr, 0).unwrap();
+		let mut bitmap = [0u8; 32];
+		ufs.file.read_at((cgo + cg.freeoff as usize) as u64, &mut bitmap).unwrap();
+		assert_eq!(&bitmap[..8], &[0; 8]);
+		assert_eq!(&bitmap[8..], &[0xff; 24]);
+		assert_eq!(ufs.superblock.cstotal.nbfree, 24);
 	}
 }
