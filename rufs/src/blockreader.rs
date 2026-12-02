@@ -1,4 +1,5 @@
 use std::{
+	collections::BTreeMap,
 	fs::File,
 	io::{self, BufRead, Read, Result as IoResult, Seek, SeekFrom, Write},
 	path::Path,
@@ -12,6 +13,16 @@ impl<T: Read + Write + Seek> Backend for T {}
 /// (such as ENODATA for a medium error on Linux) is not taken for one of ours.
 fn backend_err(e: io::Error) -> io::Error {
 	io::Error::new(e.kind(), e)
+}
+
+// One append-only transaction. Pages in the two phases must be disjoint;
+// a publication page must never be sent to the backend in phase one.
+#[derive(Default)]
+struct WriteEpoch {
+	pos: u64,
+	publishing: bool,
+	prepare: BTreeMap<u64, Vec<u8>>,
+	publish: BTreeMap<u64, Vec<u8>>,
 }
 
 /// Block-level Abstraction Layer.
@@ -28,6 +39,8 @@ pub struct BlockReader<T: Backend> {
 	// After a failed backend write its cursor and on-disk contents are uncertain.
 	write_failed: bool,
 	write_epoch:  u64,
+	staged: Option<WriteEpoch>,
+	writeback_limit: usize,
 	// File-backed images require a real durability fence; memory fixtures
 	// have no volatile device cache.
 	fence:        Option<fn(&T) -> IoResult<()>>,
@@ -61,6 +74,9 @@ impl BlockReader<File> {
 
 	fn sync_file(&self, data_only: bool) -> IoResult<()> {
 		self.check_write_state()?;
+		if self.staged.is_some() {
+			return Err(io::Error::other("uncommitted allocation epoch"));
+		}
 		if self.dirty {
 			return Err(io::Error::other("unsaved filesystem block"));
 		}
@@ -87,6 +103,8 @@ impl<T: Backend> BlockReader<T> {
 			rw,
 			write_failed: false,
 			write_epoch: 0,
+			staged: None,
+			writeback_limit: 0,
 			fence: None,
 		}
 	}
@@ -104,6 +122,9 @@ impl<T: Backend> BlockReader<T> {
 	/// dependent metadata. No pending userspace writes may exist here.
 	pub(crate) fn ordering_barrier(&self) -> IoResult<()> {
 		self.check_write_state()?;
+		if self.staged.is_some() {
+			return Err(io::Error::other("ordering barrier inside an allocation epoch"));
+		}
 		if self.dirty {
 			return Err(io::Error::other("unsaved filesystem block"));
 		}
@@ -113,6 +134,149 @@ impl<T: Backend> BlockReader<T> {
 			}
 		}
 		Ok(())
+	}
+
+	/// Configure the soft memory ceiling for the opt-in append fast path.
+	pub(crate) fn set_writeback_limit(&mut self, bytes: usize) {
+		assert!(self.staged.is_none());
+		self.writeback_limit = bytes;
+	}
+
+	pub(crate) fn writeback_limit(&self) -> usize {
+		self.writeback_limit
+	}
+
+	pub(crate) fn has_staged_writes(&self) -> bool {
+		self.staged.is_some()
+	}
+
+	pub(crate) fn staged_bytes(&self) -> usize {
+		self.staged.as_ref().map_or(0, |epoch| {
+			(epoch.prepare.len() + epoch.publish.len()) * self.block.len()
+		})
+	}
+
+	// All calls in an epoch operate against the same coherent overlay.
+	// Re-entering phase one is safe only for the restricted append path,
+	// which never modifies a page holding an already published pointer.
+	pub(crate) fn stage_prepare(&mut self) -> IoResult<()> {
+		self.check_write_state()?;
+		if !self.rw {
+			return Err(io::Error::from_raw_os_error(libc::EROFS));
+		}
+		if let Some(epoch) = self.staged.as_mut() {
+			epoch.publishing = false;
+			return Ok(());
+		}
+		self.flush()?;
+		let pos = self.inner.stream_position().map_err(backend_err)?
+			.checked_sub(self.buffered() as u64)
+			.ok_or_else(|| io::Error::other("invalid backing cursor"))?;
+		self.cached_start = None;
+		self.idx = self.block.len();
+		self.staged = Some(WriteEpoch { pos, ..Default::default() });
+		Ok(())
+	}
+
+	pub(crate) fn stage_publish(&mut self) {
+		self.staged.as_mut().expect("no allocation epoch").publishing = true;
+	}
+
+	fn load_staged_page(&mut self, start: u64) -> IoResult<()> {
+		if self.cached_start == Some(start) {
+			return Ok(());
+		}
+		self.cached_start = None;
+		let epoch = self.staged.as_ref().expect("no allocation epoch");
+		if let Some(page) = epoch.publish.get(&start).or_else(|| epoch.prepare.get(&start)) {
+			self.block.copy_from_slice(page);
+		} else {
+			self.inner.seek(SeekFrom::Start(start)).map_err(backend_err)?;
+			// Never manufacture missing metadata while preparing a commit.
+			self.inner.read_exact(&mut self.block).map_err(backend_err)?;
+		}
+		self.cached_start = Some(start);
+		Ok(())
+	}
+
+	fn write_staged(&mut self, buf: &[u8]) -> IoResult<usize> {
+		self.check_write_state()?;
+		let epoch = self.staged.as_ref().expect("no allocation epoch");
+		let pos = epoch.pos;
+		let bs = self.block.len() as u64;
+		let start = pos / bs * bs;
+		let off = (pos - start) as usize;
+		let n = buf.len().min(self.block.len() - off);
+		if n == 0 {
+			return Ok(0);
+		}
+		// Reject cross-phase page aliasing before modifying the overlay.
+		let conflict = if epoch.publishing {
+			epoch.prepare.contains_key(&start)
+		} else {
+			epoch.publish.contains_key(&start)
+		};
+		if conflict {
+			return Err(io::Error::other("allocation epoch phase page overlap"));
+		}
+		if off != 0 || n != self.block.len() {
+			self.load_staged_page(start)?;
+		}
+		self.block[off..off + n].copy_from_slice(&buf[..n]);
+		self.cached_start = Some(start);
+		let epoch = self.staged.as_mut().expect("no allocation epoch");
+		let pages = if epoch.publishing { &mut epoch.publish } else { &mut epoch.prepare };
+		pages.insert(start, self.block.clone());
+		epoch.pos = pos.checked_add(n as u64).ok_or_else(|| io::Error::other("cursor overflow"))?;
+		self.write_epoch = self.write_epoch.wrapping_add(1);
+		Ok(n)
+	}
+
+	// Sorted, bounded contiguous runs reduce seeks and writes. These are
+	// full backing pages, so no read-modify-write is needed.
+	fn write_staged_pages(&mut self, pages: BTreeMap<u64, Vec<u8>>) -> IoResult<()> {
+		let mut run = Vec::new();
+		let mut start = 0;
+		for (pos, page) in pages {
+			if !run.is_empty() && (pos != start + run.len() as u64 || run.len() >= 1024 * 1024) {
+				self.write_aligned_at(start, &run)?;
+				run.clear();
+			}
+			if run.is_empty() {
+				start = pos;
+			}
+			run.extend_from_slice(&page);
+		}
+		if !run.is_empty() {
+			self.write_aligned_at(start, &run)?;
+		}
+		Ok(())
+	}
+
+	/// Durably commit prerequisites first, then references. A failure
+	/// permanently poisons this backend; no later retry may publish pages.
+	pub(crate) fn commit_staged(&mut self) -> IoResult<()> {
+		self.check_write_state()?;
+		let Some(epoch) = self.staged.take() else { return Ok(()); };
+		self.cached_start = None;
+		self.idx = self.block.len();
+		let prepared = epoch.prepare.len();
+		let published = epoch.publish.len();
+		let result = (|| {
+			if prepared != 0 || published != 0 {
+				self.write_staged_pages(epoch.prepare)?;
+				self.ordering_barrier()?;
+				self.write_staged_pages(epoch.publish)?;
+				self.ordering_barrier()?;
+				log::debug!("ordered append commit: {prepared} prerequisite pages, {published} publication pages");
+			}
+			self.seek(SeekFrom::Start(epoch.pos))?;
+			Ok(())
+		})();
+		if result.is_err() {
+			self.write_failed = true;
+		}
+		result
 	}
 
 	pub(crate) fn write_epoch(&self) -> u64 {
@@ -178,6 +342,10 @@ impl<T: Backend> BlockReader<T> {
 		if data.is_empty() {
 			return Ok(());
 		}
+		if self.staged.is_some() {
+			self.seek(SeekFrom::Start(pos))?;
+			return self.write_all(data);
+		}
 		self.flush()?;
 		self.cached_start = None;
 		self.idx = self.block.len();
@@ -202,6 +370,13 @@ impl<T: Backend> BlockReader<T> {
 
 impl<T: Backend> Read for BlockReader<T> {
 	fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+		if self.staged.is_some() {
+			let page = self.fill_buf()?;
+			let n = buf.len().min(page.len());
+			buf[..n].copy_from_slice(&page[..n]);
+			self.consume(n);
+			return Ok(n);
+		}
 		self.refill_if_empty()?;
 		let num = buf.len().min(self.buffered());
 		let buf = &mut buf[0..num];
@@ -217,6 +392,9 @@ impl<T: Backend> Write for BlockReader<T> {
 			panic!(
 				"BUG: BlockReader::write() should never be called when the medium is not writable"
 			);
+		}
+		if self.staged.is_some() {
+			return self.write_staged(buf);
 		}
 		self.refill_if_empty()?;
 		let num = buf.len().min(self.buffered());
@@ -255,11 +433,24 @@ impl<T: Backend> Write for BlockReader<T> {
 
 impl<T: Backend> BufRead for BlockReader<T> {
 	fn fill_buf(&mut self) -> IoResult<&[u8]> {
+		self.check_write_state()?;
+		if let Some(epoch) = self.staged.as_ref() {
+			let pos = epoch.pos;
+			let bs = self.block.len() as u64;
+			let start = pos / bs * bs;
+			self.load_staged_page(start)?;
+			return Ok(&self.block[(pos - start) as usize..]);
+		}
 		self.refill_if_empty()?;
 		Ok(&self.block[self.idx..])
 	}
 
 	fn consume(&mut self, amt: usize) {
+		if let Some(epoch) = self.staged.as_mut() {
+			assert!(amt as u64 <= self.block.len() as u64 - epoch.pos % self.block.len() as u64);
+			epoch.pos += amt as u64;
+			return;
+		}
 		assert!(amt <= self.buffered());
 		self.idx += amt;
 	}
@@ -268,6 +459,15 @@ impl<T: Backend> BufRead for BlockReader<T> {
 impl<T: Backend> Seek for BlockReader<T> {
 	fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> {
 		self.check_write_state()?;
+		if let Some(epoch) = self.staged.as_mut() {
+			let next = match pos {
+				SeekFrom::Start(pos) => Some(pos),
+				SeekFrom::Current(delta) => epoch.pos.checked_add_signed(delta),
+				SeekFrom::End(_) => None,
+			}.ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+			epoch.pos = next;
+			return Ok(next);
+		}
 		let bs = self.blksize() as u64;
 		match pos {
 			SeekFrom::Start(pos) => {
@@ -532,6 +732,76 @@ mod t {
 		assert!(br.write_aligned_at(0, &[7; 512]).is_err());
 		assert!(br.write_failed);
 		assert!(br.seek(SeekFrom::Start(0)).is_err());
+	}
+
+	#[test]
+	fn staged_pages_are_coherent_and_never_publish_before_fence() {
+		use std::cell::RefCell;
+		struct Disk {
+			data: io::Cursor<Vec<u8>>,
+			events: RefCell<Vec<u64>>,
+		}
+		impl Read for Disk {
+			fn read(&mut self, out: &mut [u8]) -> IoResult<usize> { self.data.read(out) }
+		}
+		impl Write for Disk {
+			fn write(&mut self, data: &[u8]) -> IoResult<usize> {
+				self.events.borrow_mut().push(self.data.position());
+				self.data.write(data)
+			}
+			fn flush(&mut self) -> IoResult<()> { Ok(()) }
+		}
+		impl Seek for Disk {
+			fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> { self.data.seek(pos) }
+		}
+		let mut br = BlockReader::new(Disk {
+			data: io::Cursor::new(vec![0xa5; 4096]),
+			events: RefCell::new(Vec::new()),
+		}, 512, true);
+		br.fence = Some(|d| {
+			d.events.borrow_mut().push(u64::MAX);
+			Ok(())
+		});
+		br.stage_prepare().unwrap();
+		br.write_aligned_at(1024, &[7; 1024]).unwrap();
+		br.stage_publish();
+		br.seek(SeekFrom::Start(12)).unwrap();
+		br.write_all(&[1; 8]).unwrap();
+		br.stage_prepare().unwrap();
+		br.seek(SeekFrom::Start(1024 + 3)).unwrap();
+		br.write_all(&[9]).unwrap();
+		br.seek(SeekFrom::Start(13)).unwrap();
+		assert!(br.write_all(&[0]).is_err());
+		let mut data = [0; 8];
+		br.seek(SeekFrom::Start(12)).unwrap();
+		br.read_exact(&mut data).unwrap();
+		assert_eq!(data, [1; 8]);
+		assert!(br.inner.events.borrow().is_empty());
+		assert_eq!(br.inner.data.get_ref()[12], 0xa5);
+		assert_eq!(br.staged_bytes(), 1536);
+		assert!(br.ordering_barrier().is_err());
+		br.commit_staged().unwrap();
+		assert_eq!(*br.inner.events.borrow(), [1024, u64::MAX, 0, u64::MAX]);
+		assert_eq!(&br.inner.data.get_ref()[12..20], &[1; 8]);
+		assert_eq!(br.inner.data.get_ref()[1027], 9);
+		assert_eq!(br.inner.data.get_ref()[11], 0xa5);
+		assert!(!br.has_staged_writes());
+	}
+
+	#[test]
+	fn failed_prerequisite_fence_never_publishes() {
+		let mut br = BlockReader::new(io::Cursor::new(vec![0xa5; 2048]), 512, true);
+		br.fence = Some(|_| Err(io::Error::other("injected fence failure")));
+		br.stage_prepare().unwrap();
+		br.write_aligned_at(512, &[7; 512]).unwrap();
+		br.stage_publish();
+		br.seek(SeekFrom::Start(0)).unwrap();
+		br.write_all(&[1; 8]).unwrap();
+		assert!(br.commit_staged().is_err());
+		assert_eq!(br.inner.get_ref()[0], 0xa5);
+		assert_eq!(br.inner.get_ref()[512], 7);
+		assert!(br.write_failed);
+		assert!(br.commit_staged().is_err());
 	}
 
 	/// A backend error keeps its kind and cause, but not its errno.
