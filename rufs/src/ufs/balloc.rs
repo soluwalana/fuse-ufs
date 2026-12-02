@@ -686,7 +686,6 @@ impl<R: Backend> Ufs<R> {
 		// If no partial run fits, split a full block (or keep it whole).
 		Ok((self.blk_alloc_extent(size)?, size))
 	}
-
 }
 
 #[cfg(test)]
@@ -731,7 +730,8 @@ fn zeroed_indirect_block_has_no_length_prefix() {
 		superblock: sb,
 	};
 	assert_eq!(ufs.blk_alloc_full().unwrap().get(), bno as u64);
-	ufs.write_pblock(bno as u64, &vec![0; bs / size_of::<u64>()]).unwrap();
+	ufs.write_pblock(bno as u64, &vec![0; bs / size_of::<u64>()])
+		.unwrap();
 	let mut pointers = vec![u64::MAX; bs / size_of::<u64>()];
 	ufs.read_pblock(bno as u64, &mut pointers).unwrap();
 	assert!(pointers.iter().all(|&p| p == 0));

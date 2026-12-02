@@ -1624,7 +1624,9 @@ fn detached_indirect_allocation_rolls_back_on_enospc() {
 			sb.cstotal.nbfree = i64::from(available);
 			let mut img = image(&sb);
 			let cgo = sb.cblkno as u64 * fs as u64;
-			let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+			let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
+				.decode()
+				.unwrap();
 			cg.magic = CG_MAGIC;
 			cg.ndblk = sb.fpg as u32;
 			cg.cs.nbfree = available;
@@ -1638,16 +1640,24 @@ fn detached_indirect_allocation_rolls_back_on_enospc() {
 			d.encode_at(cgo, &cg).unwrap();
 			d.write_at(bitmap_off, &original).unwrap();
 			let mut ufs = Ufs {
-				session: Default::default(),
-				pins: Default::default(),
-				file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+				session:    Default::default(),
+				pins:       Default::default(),
+				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 				superblock: sb,
 			};
 			if available < 4 {
-				assert_eq!(ufs.inode_write(inr, triple * bs, b"x").unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+				assert_eq!(
+					ufs.inode_write(inr, triple * bs, b"x")
+						.unwrap_err()
+						.raw_os_error(),
+					Some(libc::ENOSPC)
+				);
 				let disk = ufs.read_inode(inr).unwrap();
 				assert_eq!(disk.blocks, 0);
-				assert!(ufs.inode_resolve_block(inr, &disk, triple).unwrap().is_none());
+				assert!(ufs
+					.inode_resolve_block(inr, &disk, triple)
+					.unwrap()
+					.is_none());
 			} else {
 				ufs.inode_write(inr, triple * bs, b"x").unwrap();
 				let disk = ufs.read_inode(inr).unwrap();
@@ -1658,10 +1668,18 @@ fn detached_indirect_allocation_rolls_back_on_enospc() {
 				let other = triple + n * n;
 				let mut before = [0u8; 32];
 				ufs.file.read_at(bitmap_off, &mut before).unwrap();
-				assert_eq!(ufs.inode_write(inr, other * bs, b"y").unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+				assert_eq!(
+					ufs.inode_write(inr, other * bs, b"y")
+						.unwrap_err()
+						.raw_os_error(),
+					Some(libc::ENOSPC)
+				);
 				let disk = ufs.read_inode(inr).unwrap();
 				assert_eq!(disk.blocks, 4 * bs / STAT_BLKSIZE);
-				assert!(ufs.inode_resolve_block(inr, &disk, other).unwrap().is_none());
+				assert!(ufs
+					.inode_resolve_block(inr, &disk, other)
+					.unwrap()
+					.is_none());
 				let mut after = [0u8; 32];
 				ufs.file.read_at(bitmap_off, &mut after).unwrap();
 				assert_eq!(before, after);

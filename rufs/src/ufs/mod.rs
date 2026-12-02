@@ -351,7 +351,10 @@ impl<R: Backend> Ufs<R> {
 		sbassert!(sb.contigsumsize >= 0 && sb.contigsumsize <= sb.bsize / 4);
 		sbassert!(sb.cgsize_struct() <= sb.bsize as usize);
 		sbassert!(sb.size - (i64::from(sb.ncg) - 1) * i64::from(sb.fpg) >= i64::from(sb.dblkno));
-		sbassert!(i64::from(sb.sblkno) * i64::from(sb.fsize) + i64::from(sb.sbsize) <= i64::from(sb.cblkno) * i64::from(sb.fsize));
+		sbassert!(
+			i64::from(sb.sblkno) * i64::from(sb.fsize) + i64::from(sb.sbsize) <=
+				i64::from(sb.cblkno) * i64::from(sb.fsize)
+		);
 
 		log::info!("Summary:");
 		log::info!("Block Size: {}", sb.bsize);
@@ -440,10 +443,17 @@ impl<R: Backend> Ufs<R> {
 	fn reserved_ranges(&self, idx: u64) -> [(u64, u64); 2] {
 		let sb = &self.superblock;
 		let base = idx * sb.fpg as u64;
-		let first = if idx == 0 { base } else { base + sb.sblkno as u64 };
+		let first = if idx == 0 {
+			base
+		} else {
+			base + sb.sblkno as u64
+		};
 		let summary = sb.csaddr.max(0) as u64;
 		let summary_len = (sb.cssize.max(0) as u64).div_ceil(sb.fsize as u64);
-		[(first, base + sb.dblkno as u64), (summary, summary + summary_len)]
+		[
+			(first, base + sb.dblkno as u64),
+			(summary, summary + summary_len),
+		]
 	}
 
 	// Data extents must fit a single physical block and cylinder group.
@@ -453,15 +463,22 @@ impl<R: Backend> Ufs<R> {
 		let size = sb.size as u64;
 		let frag = sb.frag as u64;
 		let fpg = sb.fpg as u64;
-		if bno == 0 || count == 0 || frag == 0 || fpg == 0 ||
-			bno >= size || count > size - bno ||
-			count > frag - bno % frag || count > fpg - bno % fpg
+		if bno == 0 ||
+			count == 0 ||
+			frag == 0 ||
+			fpg == 0 ||
+			bno >= size ||
+			count > size - bno ||
+			count > frag - bno % frag ||
+			count > fpg - bno % fpg
 		{
 			return Err(err!(EIO));
 		}
-		if self.reserved_ranges(bno / fpg).iter().any(|&(start, end)| {
-			start < end && bno < end && start < bno + count
-		}) {
+		if self
+			.reserved_ranges(bno / fpg)
+			.iter()
+			.any(|&(start, end)| start < end && bno < end && start < bno + count)
+		{
 			log::error!("data extent {bno}+{count} overlaps reserved UFS metadata");
 			return Err(err!(EIO));
 		}
@@ -832,11 +849,31 @@ mod t {
 		sb.cssize = sb.fsize * 2;
 		let mut ufs = open(image(&superblock())).unwrap();
 		ufs.superblock = sb;
-		for (start, len) in [(0, 1), (16, 1), (24, 8), (40, 1), (56, 1),
-			(57, 2), (255, 2), (280, 1), (311, 2), (511, 2), (64, 0), (65, 8)] {
+		for (start, len) in [
+			(0, 1),
+			(16, 1),
+			(24, 8),
+			(40, 1),
+			(56, 1),
+			(57, 2),
+			(255, 2),
+			(280, 1),
+			(311, 2),
+			(511, 2),
+			(64, 0),
+			(65, 8),
+		] {
 			assert!(ufs.check_data_extent(start, len).is_err(), "{start}+{len}");
 		}
-		for (start, len) in [(58, 6), (64, 8), (255, 1), (256, 8), (272, 8), (312, 8), (511, 1)] {
+		for (start, len) in [
+			(58, 6),
+			(64, 8),
+			(255, 1),
+			(256, 8),
+			(272, 8),
+			(312, 8),
+			(511, 1),
+		] {
 			assert!(ufs.check_data_extent(start, len).is_ok(), "{start}+{len}");
 		}
 	}
