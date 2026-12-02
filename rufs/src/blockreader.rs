@@ -508,7 +508,7 @@ mod t {
 
 	impl Write for Flaky {
 		fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-			Ok(buf.len())
+			self.data.write(buf)
 		}
 
 		fn flush(&mut self) -> IoResult<()> {
