@@ -721,7 +721,7 @@ fn pointer_block_bulk_io_preserves_layout() {
 		let bno = 64u64;
 		let start = bno as usize * fs;
 		let mut ufs = Ufs {
-			session: Default::default(),
+			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(
 				BlockReader::new(Cursor::new(vec![0xa5; start + bs + fs]), fs, true),
@@ -784,7 +784,7 @@ fn indirect_allocation_accounting_persists() {
 			.unwrap();
 	}
 	let mut ufs = Ufs {
-		session: Default::default(),
+		session:    Default::default(),
 		pins:       Default::default(),
 		file:       Decoder::new(
 			BlockReader::new(Cursor::new(img), fs, true),
@@ -865,7 +865,7 @@ fn fragment_growth_relocation_and_reclamation() {
 	// Stale on-disk contents must never become visible when files grow.
 	img[(64 * fs) as usize..(96 * fs) as usize].fill(0xa5);
 	let mut ufs = Ufs {
-		session: Default::default(),
+		session:    Default::default(),
 		pins:       Default::default(),
 		file:       Decoder::new(
 			BlockReader::new(Cursor::new(img), fs as usize, true),
@@ -981,7 +981,7 @@ fn unlink_reclaims_data_and_external_attributes() {
 			d.encode_at(bitmap_off + bno / 8, &0xffu8).unwrap();
 		}
 		let mut ufs = Ufs {
-			session: Default::default(),
+			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(
 				BlockReader::new(Cursor::new(img), fs as usize, true),
@@ -1070,7 +1070,7 @@ fn truncate_sparse_indirect_boundaries() {
 				.unwrap();
 		}
 		let mut ufs = Ufs {
-			session: Default::default(),
+			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 			superblock: sb,
@@ -1175,7 +1175,7 @@ fn sparse_growth_and_hole_writes_preserve_zeroes() {
 		// Fill free data with nonzero bytes to catch accidental disclosure.
 		img[64 * fs..].fill(0xa5);
 		let mut ufs = Ufs {
-			session: Default::default(),
+			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 			superblock: sb,
@@ -1300,7 +1300,7 @@ mod lazy_inode_tests {
 		d.write_at(bitmap, &[0xff; 16]).unwrap();
 		(
 			Ufs {
-				session: Default::default(),
+				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(
 					BlockReader::new(Cursor::new(img), fs as usize, true),
@@ -1525,7 +1525,7 @@ fn cylinder_group_summary_follows_allocator() {
 		d.write_at(summary, &vec![0xa5; fs as usize]).unwrap();
 		d.encode_at(summary, &cg.cs).unwrap();
 		let mut ufs = Ufs {
-			session: Default::default(),
+			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(
 				BlockReader::new(Cursor::new(img), fs as usize, true),

@@ -238,7 +238,11 @@ fn disable_fixture_soft_updates(img: &Path) {
 	fn checksum(bytes: &[u8]) -> u32 {
 		let mut crc = u32::MAX;
 		for (i, &byte) in bytes.iter().enumerate() {
-			let byte = if (SB_HASH..SB_HASH + 4).contains(&i) { 0 } else { byte };
+			let byte = if (SB_HASH..SB_HASH + 4).contains(&i) {
+				0
+			} else {
+				byte
+			};
 			crc ^= u32::from(byte);
 			for _ in 0..8 {
 				crc = (crc >> 1) ^ if crc & 1 != 0 { 0x82f6_3b78 } else { 0 };
@@ -258,10 +262,18 @@ fn disable_fixture_soft_updates(img: &Path) {
 	};
 	let read = |off: usize| {
 		let raw: [u8; 4] = sb[off..off + 4].try_into().unwrap();
-		if little { u32::from_le_bytes(raw) } else { u32::from_be_bytes(raw) }
+		if little {
+			u32::from_le_bytes(raw)
+		} else {
+			u32::from_be_bytes(raw)
+		}
 	};
 	let encode = |value: u32| {
-		if little { value.to_le_bytes() } else { value.to_be_bytes() }
+		if little {
+			value.to_le_bytes()
+		} else {
+			value.to_be_bytes()
+		}
 	};
 	let len = read(SB_SIZE) as usize;
 	assert!((1376..=sb.len()).contains(&len));
@@ -269,10 +281,18 @@ fn disable_fixture_soft_updates(img: &Path) {
 	if flags & FS_DOSOFTDEP == 0 {
 		return;
 	}
-	assert_eq!(flags & FS_SUJ, 0, "cannot disable an active journal this way");
+	assert_eq!(
+		flags & FS_SUJ,
+		0,
+		"cannot disable an active journal this way"
+	);
 	let hashed = flags & FS_METACKHASH != 0 && read(SB_METACKHASH) & CK_SUPERBLOCK != 0;
 	if hashed {
-		assert_eq!(read(SB_HASH), checksum(&sb[..len]), "invalid original fixture checksum");
+		assert_eq!(
+			read(SB_HASH),
+			checksum(&sb[..len]),
+			"invalid original fixture checksum"
+		);
 	}
 	// The production mount guard must accept the image as initially clean,
 	// with no pending allocations, before any test may write data.

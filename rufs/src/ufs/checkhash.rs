@@ -58,7 +58,11 @@ pub(super) fn verify(bytes: &[u8], offset: usize, stored: u32) -> IoResult<()> {
 
 pub(super) fn install(bytes: &mut [u8], offset: usize, config: Config) -> IoResult<u32> {
 	let value = hash(bytes, offset)?;
-	let raw = if matches!(config, Config::Little(_)) { value.to_le_bytes() } else { value.to_be_bytes() };
+	let raw = if matches!(config, Config::Little(_)) {
+		value.to_le_bytes()
+	} else {
+		value.to_be_bytes()
+	};
 	bytes[offset..offset + 4].copy_from_slice(&raw);
 	Ok(value)
 }
@@ -124,7 +128,9 @@ mod t {
 		for config in [Config::little(), Config::big()] {
 			let mut bytes = [0xa5; 64];
 			let sum = install(&mut bytes, 8, config).unwrap();
-			let stored: u32 = Decoder::new(Cursor::new(&bytes[..]), config).decode_at(8).unwrap();
+			let stored: u32 = Decoder::new(Cursor::new(&bytes[..]), config)
+				.decode_at(8)
+				.unwrap();
 			assert_eq!(stored, sum);
 			verify(&bytes, 8, stored).unwrap();
 			bytes[63] ^= 1;

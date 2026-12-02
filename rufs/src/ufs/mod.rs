@@ -97,7 +97,7 @@ enum WriteSession {
 
 /// Berkley Unix (Fast) Filesystem v2
 pub struct Ufs<R: Backend> {
-	session: std::cell::Cell<WriteSession>,
+	session:    std::cell::Cell<WriteSession>,
 	pins:       std::collections::BTreeMap<InodeNum, u64>,
 	file:       Decoder<BlockReader<R>>,
 	superblock: Superblock,
@@ -130,13 +130,16 @@ impl Ufs<File> {
 		}
 		self.check_write_session_features()?;
 		self.session.set(WriteSession::Active);
-		let result = self.update_sb(|sb| {
-			sb.clean = 0;
-			sb.ronly = 0;
-			sb.mtime = std::time::SystemTime::now()
-				.duration_since(std::time::SystemTime::UNIX_EPOCH)
-				.unwrap_or_default().as_secs() as UfsTime;
-		}).and_then(|()| self.sync_all());
+		let result = self
+			.update_sb(|sb| {
+				sb.clean = 0;
+				sb.ronly = 0;
+				sb.mtime = std::time::SystemTime::now()
+					.duration_since(std::time::SystemTime::UNIX_EPOCH)
+					.unwrap_or_default()
+					.as_secs() as UfsTime;
+			})
+			.and_then(|()| self.sync_all());
 		if result.is_err() {
 			self.session.set(WriteSession::Failed);
 		}
@@ -184,8 +187,11 @@ impl Ufs<File> {
 
 	fn check_write_session_features(&self) -> IoResult<()> {
 		let sb = &self.superblock;
-		if sb.clean == 0 || sb.flags & (FS_UNCLEAN | FS_NEEDSFSCK) != 0 ||
-			sb.pendingblocks != 0 || sb.pendinginodes != 0 || sb.unrefs != 0
+		if sb.clean == 0 ||
+			sb.flags & (FS_UNCLEAN | FS_NEEDSFSCK) != 0 ||
+			sb.pendingblocks != 0 ||
+			sb.pendinginodes != 0 ||
+			sb.unrefs != 0
 		{
 			log::error!(
 				"filesystem requires native fsck before writable mount: clean={}, flags={:#x}, pendingblocks={}, pendinginodes={}, unrefs={}",
@@ -344,7 +350,8 @@ impl<R: Backend> Ufs<R> {
 		let primary: Superblock = self.file.decode_at(SBLOCK_UFS2 as u64)?;
 		self.verify_superblock_hash(SBLOCK_UFS2 as u64, &primary)?;
 		let sb = &self.superblock;
-		if self.write_enabled() && sb.flags & checkhash::FS_METACKHASH != 0 &&
+		if self.write_enabled() &&
+			sb.flags & checkhash::FS_METACKHASH != 0 &&
 			sb.metackhash & !checkhash::CK_SUPPORTED != 0
 		{
 			return Err(err!(EOPNOTSUPP));
@@ -371,10 +378,15 @@ impl<R: Backend> Ufs<R> {
 			// Alternate superblocks are recovery copies, not live accounting
 			// mirrors. Compare invariant geometry only; free counts and times
 			// may legitimately be older (FreeBSD ffs_sbupdate / sbwrite).
-			if csb.bsize != sb.bsize || csb.fsize != sb.fsize ||
-				csb.frag != sb.frag || csb.fpg != sb.fpg || csb.ipg != sb.ipg ||
-				csb.sblkno != sb.sblkno || csb.cblkno != sb.cblkno ||
-				csb.iblkno != sb.iblkno || csb.dblkno != sb.dblkno
+			if csb.bsize != sb.bsize ||
+				csb.fsize != sb.fsize ||
+				csb.frag != sb.frag ||
+				csb.fpg != sb.fpg ||
+				csb.ipg != sb.ipg ||
+				csb.sblkno != sb.sblkno ||
+				csb.cblkno != sb.cblkno ||
+				csb.iblkno != sb.iblkno ||
+				csb.dblkno != sb.dblkno
 			{
 				log::error!("CG{i}: alternate superblock geometry differs from primary");
 				return Err(err!(EIO));
@@ -480,7 +492,8 @@ impl<R: Backend> Ufs<R> {
 		sb.fmod = 0;
 		sb.time = std::time::SystemTime::now()
 			.duration_since(std::time::SystemTime::UNIX_EPOCH)
-			.unwrap_or_default().as_secs() as UfsTime;
+			.unwrap_or_default()
+			.as_secs() as UfsTime;
 		sb.sblockactualloc = SBLOCK_UFS2 as i64;
 		sb.sblockloc = SBLOCK_UFS2 as i64;
 		// These are in-core pointers and must not be serialized as such.
@@ -615,18 +628,20 @@ mod t {
 			let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
 			d.encode_at(alt, &sb).unwrap();
 			d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
-			d.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0xa5; 8]).unwrap();
+			d.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0xa5; 8])
+				.unwrap();
 			let mut ufs = Ufs {
-				session: Default::default(),
-				file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+				session:    Default::default(),
+				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 				superblock: sb,
-				pins: Default::default(),
+				pins:       Default::default(),
 			};
 			ufs.update_sb(|sb| {
 				sb.cstotal.nbfree = 123;
 				sb.fmod = 1;
 				sb.si = 123;
-			}).unwrap();
+			})
+			.unwrap();
 			let primary: Superblock = ufs.file.decode_at(SBLOCK_UFS2 as u64).unwrap();
 			let backup: Superblock = ufs.file.decode_at(alt).unwrap();
 			assert_eq!(primary.cstotal.nbfree, 123);
@@ -637,7 +652,9 @@ mod t {
 			assert_eq!(primary.si, 0);
 			assert!(primary.time > 0);
 			let mut padding = [0; 8];
-			ufs.file.read_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &mut padding).unwrap();
+			ufs.file
+				.read_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &mut padding)
+				.unwrap();
 			assert_eq!(padding, [0xa5; 8]);
 		}
 	}
@@ -654,19 +671,23 @@ mod t {
 			let mut img = image(&sb);
 			let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
 			d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
-			d.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0x55; 4]).unwrap();
+			d.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0x55; 4])
+				.unwrap();
 			let mut ufs = Ufs {
-				session: Default::default(),
-				pins: Default::default(),
-				file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+				session:    Default::default(),
+				pins:       Default::default(),
+				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 				superblock: sb,
 			};
 			ufs.update_sb(|sb| sb.cstotal.nbfree = 4).unwrap();
 			let disk: Superblock = ufs.file.decode_at(SBLOCK_UFS2 as u64).unwrap();
 			assert_ne!(disk.ckhash, 0);
-			ufs.verify_superblock_hash(SBLOCK_UFS2 as u64, &disk).unwrap();
+			ufs.verify_superblock_hash(SBLOCK_UFS2 as u64, &disk)
+				.unwrap();
 
-			let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+			let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
+				.decode()
+				.unwrap();
 			cg.magic = CG_MAGIC;
 			cg.ndblk = 256;
 			cg.freeoff = 1024;
@@ -693,8 +714,12 @@ mod t {
 			ufs.write_inode(inr, &ino).unwrap();
 			assert!(ufs.read_inode(inr).is_ok());
 			let disk: Superblock = ufs.file.decode_at(SBLOCK_UFS2 as u64).unwrap();
-			ufs.file.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0x99]).unwrap();
-			assert!(ufs.verify_superblock_hash(SBLOCK_UFS2 as u64, &disk).is_err());
+			ufs.file
+				.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0x99])
+				.unwrap();
+			assert!(ufs
+				.verify_superblock_hash(SBLOCK_UFS2 as u64, &disk)
+				.is_err());
 		}
 	}
 
@@ -711,7 +736,9 @@ mod t {
 			let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
 			d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
 			d.encode_at(alt, &sb).unwrap();
-			let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+			let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
+				.decode()
+				.unwrap();
 			cg.magic = CG_MAGIC;
 			cg.ndblk = sb.fpg as u32;
 			cg.freeoff = 1024;
@@ -720,9 +747,9 @@ mod t {
 			file.write_all(&img).unwrap();
 			file.rewind().unwrap();
 			let mut ufs = Ufs {
-				session: Default::default(),
-				pins: Default::default(),
-				file: Decoder::new(BlockReader::new(file, fs, true), config),
+				session:    Default::default(),
+				pins:       Default::default(),
+				file:       Decoder::new(BlockReader::new(file, fs, true), config),
 				superblock: sb,
 			};
 			ufs.begin_write_session().unwrap();
