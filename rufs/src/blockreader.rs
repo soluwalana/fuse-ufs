@@ -804,6 +804,43 @@ mod t {
 		assert!(br.commit_staged().is_err());
 	}
 
+	#[test]
+	fn publication_fence_failure_poisoned_after_prepare() {
+		use std::cell::Cell;
+		struct Disk {
+			data: io::Cursor<Vec<u8>>,
+			fences: Cell<usize>,
+		}
+		impl Read for Disk {
+			fn read(&mut self, out: &mut [u8]) -> IoResult<usize> { self.data.read(out) }
+		}
+		impl Write for Disk {
+			fn write(&mut self, data: &[u8]) -> IoResult<usize> { self.data.write(data) }
+			fn flush(&mut self) -> IoResult<()> { Ok(()) }
+		}
+		impl Seek for Disk {
+			fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> { self.data.seek(pos) }
+		}
+		let mut br = BlockReader::new(Disk {
+			data: io::Cursor::new(vec![0xa5; 2048]),
+			fences: Cell::new(0),
+		}, 512, true);
+		br.fence = Some(|d| {
+			let n = d.fences.get() + 1;
+			d.fences.set(n);
+			if n == 2 { Err(io::Error::other("publication fence failed")) } else { Ok(()) }
+		});
+		br.stage_prepare().unwrap();
+		br.write_aligned_at(512, &[7; 512]).unwrap();
+		br.stage_publish();
+		br.seek(SeekFrom::Start(0)).unwrap();
+		br.write_all(&[1; 8]).unwrap();
+		assert!(br.commit_staged().is_err());
+		assert_eq!(br.inner.fences.get(), 2);
+		assert!(br.write_failed);
+		assert!(br.write_aligned_at(1024, &[9; 512]).is_err());
+	}
+
 	/// A backend error keeps its kind and cause, but not its errno.
 	#[test]
 	fn backend_error_is_wrapped() {

@@ -306,3 +306,38 @@ fn ordered_append_spans_requests_and_is_visible_before_commit() {
 		assert_eq!(ufs.superblock.cstotal.nbfree, 24);
 	}
 }
+
+#[test]
+fn ordered_append_threshold_and_explicit_sync() {
+	for config in [Config::little(), Config::big()] {
+		let (sb, img, _) = fixture(config);
+		let bs = sb.bsize as usize;
+		let offset = UFS_NDADDR as u64 * bs as u64;
+		let inr = InodeNum::ROOT;
+		let mut file = tempfile::NamedTempFile::new().unwrap();
+		file.write_all(&img).unwrap();
+		file.as_file().sync_all().unwrap();
+		let mut ufs = Ufs::open(file.path(), true).unwrap();
+		ufs.set_writeback_limit(2 * bs).unwrap();
+		ufs.begin_write_session().unwrap();
+		ufs.inode_write(inr, offset, &vec![1; bs]).unwrap();
+		ufs.inode_write(inr, offset + bs as u64, &vec![2; bs]).unwrap();
+		assert!(ufs.file.inner().has_staged_writes());
+		ufs.inode_write(inr, offset + 2 * bs as u64, &vec![3; bs]).unwrap();
+		assert!(!ufs.file.inner().has_staged_writes());
+		ufs.inode_write(inr, offset + 3 * bs as u64, &vec![4; bs]).unwrap();
+		assert!(ufs.file.inner().has_staged_writes());
+		ufs.sync_data().unwrap();
+		assert!(!ufs.file.inner().has_staged_writes());
+		let mut ro = Ufs::open(file.path(), false).unwrap();
+		let mut data = vec![0; 4 * bs];
+		assert_eq!(ro.inode_read(inr, offset, &mut data).unwrap(), data.len());
+		for (idx, chunk) in data.chunks(bs).enumerate() {
+			assert!(chunk.iter().all(|&v| v == (idx + 1) as u8));
+		}
+		assert!(!ro.info().clean);
+		drop(ro);
+		ufs.finish_write_session().unwrap();
+		assert!(Ufs::open(file.path(), false).unwrap().info().clean);
+	}
+}
