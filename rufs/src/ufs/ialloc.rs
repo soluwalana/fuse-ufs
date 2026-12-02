@@ -70,7 +70,7 @@ impl<R: Backend> Ufs<R> {
 			// Every unused record is zero except for its generation seed.
 			// Use native byte order and leave existing initialized blocks
 			// untouched, including the generations of previously freed inodes.
-			for record in block.chunks_exact_mut(UFS_INOSZ) {
+			for record in block.as_chunks_mut::<UFS_INOSZ>().0 {
 				let generation = rand::random_range(1u32..=0x7fff_fffe);
 				let raw = if matches!(config, Config::Little(_)) {
 					generation.to_le_bytes()
