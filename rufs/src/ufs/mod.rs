@@ -98,8 +98,18 @@ enum WriteSession {
 	Failed,
 }
 
+/// On-disk filesystem dialect. Sony writes are experimental and require
+/// explicit selection; the extension's allocation table is not updated yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Profile {
+	#[default]
+	Ufs2,
+	Ps5,
+}
+
 /// Berkley Unix (Fast) Filesystem v2
 pub struct Ufs<R: Backend> {
+	profile: Profile,
 	session:    std::cell::Cell<WriteSession>,
 	pins:       std::collections::BTreeMap<InodeNum, u64>,
 	file:       Decoder<BlockReader<R>>,
@@ -108,8 +118,12 @@ pub struct Ufs<R: Backend> {
 
 impl Ufs<File> {
 	pub fn open(path: &Path, rw: bool) -> IoResult<Self> {
+		Self::open_with_profile(path, rw, Profile::Ufs2)
+	}
+
+	pub fn open_with_profile(path: &Path, rw: bool, profile: Profile) -> IoResult<Self> {
 		let file = BlockReader::open(path, rw)?;
-		Self::new(file)
+		Self::new_with_profile(file, profile)
 	}
 
 	/// Durably synchronize the entire backing filesystem device.
@@ -199,8 +213,11 @@ impl Ufs<File> {
 		{
 			return Err(err!(EIO));
 		}
-		// Audit persisted metadata before publishing a clean marker.
+		// Audit standard UFS2 accounting before publishing a clean marker.
 		self.check()?;
+		if self.profile == Profile::Ps5 {
+			log::warn!("standard UFS2 accounting audited; Sony allocation extension remains unmaintained");
+		}
 		self.update_sb(|sb| sb.clean = 1)?;
 		self.sync_all()
 	}
@@ -221,7 +238,9 @@ impl Ufs<File> {
 		}
 		// Do not pretend that our write order implements soft dependencies,
 		// journal replay, or snapshot copy-on-write.
-		if sb.flags & (FS_DOSOFTDEP | FS_SUJ | FS_GJOURNAL) != 0 ||
+		let unsupported = FS_SUJ | FS_GJOURNAL |
+			if self.profile == Profile::Ps5 { 0 } else { FS_DOSOFTDEP };
+		if sb.flags & unsupported != 0 ||
 			sb.snapinum.iter().any(|&n| n != 0)
 		{
 			log::error!(
@@ -235,7 +254,11 @@ impl Ufs<File> {
 }
 
 impl<R: Backend> Ufs<R> {
-	pub fn new(mut file: BlockReader<R>) -> IoResult<Self> {
+	pub fn new(file: BlockReader<R>) -> IoResult<Self> {
+		Self::new_with_profile(file, Profile::Ufs2)
+	}
+
+	pub fn new_with_profile(mut file: BlockReader<R>, profile: Profile) -> IoResult<Self> {
 		let pos = SBLOCK_UFS2 as u64 + MAGIC_OFFSET;
 		file.seek(SeekFrom::Start(pos))?;
 		let mut magic = [0u8; 4];
@@ -265,18 +288,25 @@ impl<R: Backend> Ufs<R> {
 			);
 		}
 		let mut s = Self {
+			profile,
 			file,
 			superblock,
 			pins: Default::default(),
 			session: Default::default(),
 		};
-		// Recognized Sony allocation metadata must not be modified by the
-		// standard allocator, even if its soft-update flag was cleared.
-		if s.write_enabled() && s.ps5_extension_marker()?.is_some() {
-			log::error!("Sony UFS2 allocation extension detected; use --profile ps5 -oro for inspection");
+		// Keep the generic guard; only an explicit PS5 profile permits
+		// experimental writes to a recognized Sony volume.
+		if s.write_enabled() && profile == Profile::Ufs2 && s.ps5_extension_marker()?.is_some() {
+			log::error!("Sony allocation extension detected; select --profile ps5 explicitly");
 			return Err(err!(EOPNOTSUPP));
 		}
 		s.check()?;
+		if profile == Profile::Ps5 {
+			s.inspect_ps5_extension()?;
+			if s.write_enabled() {
+				log::warn!("EXPERIMENTAL Sony writes: inode 3 allocation summaries will become stale; use disposable clones only");
+			}
+		}
 		Ok(s)
 	}
 
@@ -685,8 +715,10 @@ impl<R: Backend> Ufs<R> {
 			.duration_since(std::time::SystemTime::UNIX_EPOCH)
 			.unwrap_or_default()
 			.as_secs() as UfsTime;
-		sb.sblockactualloc = SBLOCK_UFS2 as i64;
-		sb.sblockloc = SBLOCK_UFS2 as i64;
+		if self.profile == Profile::Ufs2 {
+			sb.sblockactualloc = SBLOCK_UFS2 as i64;
+			sb.sblockloc = SBLOCK_UFS2 as i64;
+		}
 		// These are in-core pointers and must not be serialized as such.
 		sb.si = 0;
 		if hashed {
@@ -822,6 +854,7 @@ mod t {
 			d.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0xa5; 8])
 				.unwrap();
 			let mut ufs = Ufs {
+				profile: Profile::Ufs2,
 				session:    Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 				superblock: sb,
@@ -865,6 +898,7 @@ mod t {
 			d.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0x55; 4])
 				.unwrap();
 			let mut ufs = Ufs {
+				profile: Profile::Ufs2,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -938,6 +972,7 @@ mod t {
 			file.write_all(&img).unwrap();
 			file.rewind().unwrap();
 			let mut ufs = Ufs {
+				profile: Profile::Ufs2,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(file, fs, true), config),
@@ -995,6 +1030,7 @@ mod t {
 			d.encode_at(cgo + 512, &7u8).unwrap();
 			d.encode_at(summary, &cg.cs).unwrap();
 			let mut ufs = Ufs {
+				profile: Profile::Ufs2,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(

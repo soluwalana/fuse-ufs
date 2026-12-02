@@ -791,6 +791,7 @@ fn zeroed_indirect_block_has_no_length_prefix() {
 	// Exercise the allocator itself on a small in-memory fixture. Skip
 	// mount-time checks, which require unrelated cylinder-group metadata.
 	let mut ufs = Ufs {
+		profile: Profile::Ufs2,
 		session:    Default::default(),
 		pins:       Default::default(),
 		file:       Decoder::new(
@@ -857,6 +858,7 @@ mod reclamation_tests {
 		d.encode_at(off, &byte).unwrap();
 		(
 			Ufs {
+				profile: Profile::Ufs2,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(
@@ -1047,6 +1049,7 @@ fn cluster_metadata_tracks_full_block_transitions() {
 		d.write_at(map + 1, &[7]).unwrap();
 		d.encode_at(sum + 12, &1u32).unwrap();
 		let mut ufs = Ufs {
+			profile: Profile::Ufs2,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(

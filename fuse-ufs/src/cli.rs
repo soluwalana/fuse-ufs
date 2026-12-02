@@ -16,7 +16,7 @@ pub struct Cli {
 	#[arg(short, long, value_delimiter(','))]
 	pub options: Vec<String>,
 
-	/// Filesystem dialect (PS5 currently supports read-only inspection).
+	/// Filesystem dialect (PS5 writes are experimental; use disposable clones).
 	#[arg(long, value_enum, default_value = "ufs2")]
 	pub profile: Profile,
 

@@ -876,6 +876,7 @@ fn pointer_block_bulk_io_preserves_layout() {
 		let bno = 64u64;
 		let start = bno as usize * fs;
 		let mut ufs = Ufs {
+			profile: Profile::Ufs2,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(
@@ -939,6 +940,7 @@ fn indirect_allocation_accounting_persists() {
 			.unwrap();
 	}
 	let mut ufs = Ufs {
+		profile: Profile::Ufs2,
 		session:    Default::default(),
 		pins:       Default::default(),
 		file:       Decoder::new(
@@ -1020,6 +1022,7 @@ fn fragment_growth_relocation_and_reclamation() {
 	// Stale on-disk contents must never become visible when files grow.
 	img[(64 * fs) as usize..(96 * fs) as usize].fill(0xa5);
 	let mut ufs = Ufs {
+		profile: Profile::Ufs2,
 		session:    Default::default(),
 		pins:       Default::default(),
 		file:       Decoder::new(
@@ -1136,6 +1139,7 @@ fn unlink_reclaims_data_and_external_attributes() {
 			d.encode_at(bitmap_off + bno / 8, &0xffu8).unwrap();
 		}
 		let mut ufs = Ufs {
+			profile: Profile::Ufs2,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(
@@ -1225,6 +1229,7 @@ fn truncate_sparse_indirect_boundaries() {
 				.unwrap();
 		}
 		let mut ufs = Ufs {
+			profile: Profile::Ufs2,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -1330,6 +1335,7 @@ fn sparse_growth_and_hole_writes_preserve_zeroes() {
 		// Fill free data with nonzero bytes to catch accidental disclosure.
 		img[64 * fs..].fill(0xa5);
 		let mut ufs = Ufs {
+			profile: Profile::Ufs2,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -1455,6 +1461,7 @@ mod lazy_inode_tests {
 		d.write_at(bitmap, &[0xff; 16]).unwrap();
 		(
 			Ufs {
+				profile: Profile::Ufs2,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(
@@ -1680,6 +1687,7 @@ fn cylinder_group_summary_follows_allocator() {
 		d.write_at(summary, &vec![0xa5; fs as usize]).unwrap();
 		d.encode_at(summary, &cg.cs).unwrap();
 		let mut ufs = Ufs {
+			profile: Profile::Ufs2,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(
@@ -1792,6 +1800,7 @@ fn detached_indirect_allocation_rolls_back_on_enospc() {
 			d.encode_at(cgo, &cg).unwrap();
 			d.write_at(bitmap_off, &original).unwrap();
 			let mut ufs = Ufs {
+				profile: Profile::Ufs2,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -1880,6 +1889,7 @@ fn enospc_preserves_eof_and_reports_completed_prefix() {
 		d.encode_at(cgo, &cg).unwrap();
 		d.encode_at(cgo + 1032, &0xffu8).unwrap();
 		let mut ufs = Ufs {
+			profile: Profile::Ufs2,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -1928,6 +1938,7 @@ fn indirect_entry_update_preserves_table_neighbors() {
 		let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
 		d.write_at(bno * fs as u64, &vec![0xa5; sb.bsize as usize]).unwrap();
 		let mut ufs = Ufs {
+			profile: Profile::Ufs2,
 			session: Default::default(),
 			pins: Default::default(),
 			file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),

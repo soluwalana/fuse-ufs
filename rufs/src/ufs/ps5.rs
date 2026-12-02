@@ -1,6 +1,7 @@
 //! Sony UFS2 allocation extension, observed on a PS5 extended-storage image.
-//! This module is deliberately read-only until all allocation fields have
-//! verified update semantics. Standard UFS2 inode 3 is not reserved.
+//! Inspection is read-only; explicit experimental PS5 mounts may write
+//! standard UFS2 metadata without updating the Sony table. Standard UFS2
+//! inode 3 is not reserved.
 
 use super::*;
 use crate::err;
@@ -59,16 +60,15 @@ impl<R: Backend> Ufs<R> {
 		let off = SBLOCK_UFS2 as u64;
 		let marker: u64 = self.file.decode_at(off + 0x290)?;
 		let second: u64 = self.file.decode_at(off + 0x298)?;
-		let third: u64 = self.file.decode_at(off + 0x2a0)?;
+		// The upper half contains additional Sony metadata (0x00140000
+		// in the S0 capture), not part of the inode-number marker.
+		let third: u32 = self.file.decode_at(off + 0x2a0)?;
 		Ok((marker != 0 && marker <= u64::from(u32::MAX) && second == 2 && third == 3).then_some(marker))
 	}
 
 	/// Inspect the observed Sony allocation table without changing disk data.
 	/// A successful inspection is not a certification of writable compatibility.
 	pub fn inspect_ps5_extension(&mut self) -> IoResult<()> {
-		if self.write_enabled() {
-			return Err(err!(EROFS));
-		}
 		let marker = self.ps5_extension_marker()?.ok_or_else(|| {
 			log::error!("unrecognized PS5 UFS2 extension signature or geometry");
 			err!(EOPNOTSUPP)
@@ -144,7 +144,7 @@ impl<R: Backend> Ufs<R> {
 				log::warn!("PS5 CG{idx}: region maps differ: stored {disk_free:#010x}/{disk_partial:#010x}, reconstructed {free:#010x}/{partial:#010x}");
 			}
 		}
-		log::warn!("PS5 allocation audit: free map {free_matches}/{}, partial map {partial_matches}/{}, unexpected upper bits in {unknown_upper} groups; unknown fields preserved; read-only",
+		log::warn!("PS5 allocation audit: free map {free_matches}/{}, partial map {partial_matches}/{}, unexpected upper bits in {unknown_upper} groups; unknown fields preserved; inspection only",
 			self.superblock.ncg, self.superblock.ncg);
 		Ok(())
 	}

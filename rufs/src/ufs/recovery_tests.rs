@@ -77,6 +77,7 @@ fn seeded_sparse_mutations_match_byte_model() {
 			let frag = sb.frag as i64;
 			let inr = InodeNum::ROOT;
 			let mut ufs = Ufs {
+				profile: Profile::Ufs2,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -191,6 +192,7 @@ fn injected_write_failures_poison_session_and_preserve_dirty_marker() {
 				.decode_at(SBLOCK_UFS2 as u64)
 				.unwrap();
 			let mut ufs = Ufs {
+				profile: Profile::Ufs2,
 				session:    Cell::new(WriteSession::Active),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(disk, fs, true), config),
@@ -227,6 +229,7 @@ fn batched_indirect_writes_preserve_data_and_enospc_prefix() {
 		let fs = sb.fsize as usize;
 		let inr = InodeNum::ROOT;
 		let mut ufs = Ufs {
+			profile: Profile::Ufs2,
 			session: Default::default(),
 			pins: Default::default(),
 			file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
