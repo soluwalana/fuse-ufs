@@ -472,18 +472,13 @@ impl<R: Backend> Ufs<R> {
 		blkno: u64,
 	) -> IoResult<Option<NonZeroU64>> {
 		let sb = &self.superblock;
-		let bs = sb.bsize as u64;
 		let fs = sb.fsize as u64;
-		let frag = sb.frag as u64;
-		let su64 = size_of::<UfsDaddr>() as u64;
-		let pbp = bs / su64;
 
 		let InodeData::Blocks(InodeBlocks { direct, indirect }) = &ino.data else {
 			log::warn!("inode_resolve_block({inr}, {blkno}): inode doesn't have blocks");
 			return Err(err!(EIO));
 		};
 
-		let mut data = vec![0u64; pbp as usize];
 		let bno = match self.decode_blkidx(blkno)? {
 			InodeBlock::Direct(off) => NonZeroU64::new(direct[off] as u64),
 			InodeBlock::Indirect1(off) => {
@@ -492,8 +487,7 @@ impl<R: Backend> Ufs<R> {
 					return Ok(None);
 				}
 
-				self.read_pblock(self.check_blkno(inr, x1, frag)?, &mut data)?;
-				NonZeroU64::new(data[off])
+				NonZeroU64::new(self.read_pblock_entry(x1, off)?)
 			}
 			InodeBlock::Indirect2(high, low) => {
 				let x1 = indirect[1] as u64;
@@ -501,14 +495,12 @@ impl<R: Backend> Ufs<R> {
 					return Ok(None);
 				}
 
-				self.read_pblock(self.check_blkno(inr, x1, frag)?, &mut data)?;
-				let x2 = data[high];
+				let x2 = self.read_pblock_entry(x1, high)?;
 				if x2 == 0 {
 					return Ok(None);
 				}
 
-				self.read_pblock(self.check_blkno(inr, x2, frag)?, &mut data)?;
-				NonZeroU64::new(data[low])
+				NonZeroU64::new(self.read_pblock_entry(x2, low)?)
 			}
 			InodeBlock::Indirect3(high, mid, low) => {
 				let x1 = indirect[2] as u64;
@@ -516,20 +508,17 @@ impl<R: Backend> Ufs<R> {
 					return Ok(None);
 				}
 
-				self.read_pblock(self.check_blkno(inr, x1, frag)?, &mut data)?;
-				let x2 = data[high];
+				let x2 = self.read_pblock_entry(x1, high)?;
 				if x2 == 0 {
 					return Ok(None);
 				}
 
-				self.read_pblock(self.check_blkno(inr, x2, frag)?, &mut data)?;
-				let x3 = data[mid];
+				let x3 = self.read_pblock_entry(x2, mid)?;
 				if x3 == 0 {
 					return Ok(None);
 				}
 
-				self.read_pblock(self.check_blkno(inr, x3, frag)?, &mut data)?;
-				NonZeroU64::new(data[low])
+				NonZeroU64::new(self.read_pblock_entry(x3, low)?)
 			}
 		};
 

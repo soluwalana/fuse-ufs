@@ -164,6 +164,27 @@ impl<R: Backend> Ufs<R> {
 		Err(err!(ENOSPC))
 	}
 
+	// Resolving or changing one indirect entry does not require reading or
+	// rewriting every other pointer. Validate the whole table extent first.
+	fn pblock_entry_offset(&self, bno: u64, slot: usize) -> IoResult<u64> {
+		let sb = &self.superblock;
+		if slot >= sb.nindir as usize {
+			return Err(err!(EIO));
+		}
+		self.check_data_extent(bno, sb.frag as u64)?;
+		Ok(bno * sb.fsize as u64 + slot as u64 * 8)
+	}
+
+	pub(super) fn read_pblock_entry(&mut self, bno: u64, slot: usize) -> IoResult<u64> {
+		let offset = self.pblock_entry_offset(bno, slot)?;
+		self.file.decode_at(offset)
+	}
+
+	fn write_pblock_entry(&mut self, bno: u64, slot: usize, value: u64) -> IoResult<()> {
+		let offset = self.pblock_entry_offset(bno, slot)?;
+		self.file.encode_at(offset, &value)
+	}
+
 	pub(super) fn read_pblock(&mut self, bno: u64, block: &mut [u64]) -> IoResult<()> {
 		let fs = self.superblock.fsize as u64;
 		let bs = self.superblock.bsize as usize;
@@ -669,10 +690,8 @@ impl<R: Backend> Ufs<R> {
 				if ptr == 0 {
 					break;
 				}
-				let mut table = vec![0; pbp];
-				self.read_pblock(ptr, &mut table)?;
-				let child = table[slot];
-				parent = Some((ptr, slot, table));
+				let child = self.read_pblock_entry(ptr, slot)?;
+				parent = Some((ptr, slot));
 				existing += 1;
 				ptr = child;
 			}
@@ -732,9 +751,8 @@ impl<R: Backend> Ufs<R> {
 			self.ordering_barrier()?;
 			if let Some(slot) = direct_slot {
 				blocks.direct[slot] = child as i64;
-			} else if let Some((ptr, slot, mut table)) = parent {
-				table[slot] = child;
-				self.write_pblock(ptr, &table)?;
+			} else if let Some((ptr, slot)) = parent {
+				self.write_pblock_entry(ptr, slot, child)?;
 			} else {
 				blocks.indirect[root] = child as i64;
 			}
@@ -1815,5 +1833,35 @@ fn enospc_preserves_eof_and_reports_completed_prefix() {
 		assert_eq!(actual, data[..bs as usize]);
 		ufs.inode_truncate(inr, 0).unwrap();
 		assert_eq!(ufs.superblock.cstotal.nbfree, 1);
+	}
+}
+
+#[cfg(test)]
+#[test]
+fn indirect_entry_update_preserves_table_neighbors() {
+	use crate::ufs::testfs::{image, superblock};
+	for config in [Config::little(), Config::big()] {
+		let sb = superblock();
+		let fs = sb.fsize as usize;
+		let n = sb.nindir as usize;
+		let mut img = image(&sb);
+		let bno = 64;
+		let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
+		d.write_at(bno * fs as u64, &vec![0xa5; sb.bsize as usize]).unwrap();
+		let mut ufs = Ufs {
+			session: Default::default(),
+			pins: Default::default(),
+			file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock: sb,
+		};
+		let before = ufs.file.inner().write_epoch();
+		let slot = n / 2;
+		ufs.write_pblock_entry(bno, slot, 80).unwrap();
+		assert_eq!(ufs.file.inner().write_epoch() - before, 1);
+		assert_eq!(ufs.read_pblock_entry(bno, slot).unwrap(), 80);
+		assert_eq!(ufs.read_pblock_entry(bno, slot - 1).unwrap(), 0xa5a5_a5a5_a5a5_a5a5);
+		assert_eq!(ufs.read_pblock_entry(bno, slot + 1).unwrap(), 0xa5a5_a5a5_a5a5_a5a5);
+		assert!(ufs.read_pblock_entry(bno, n).is_err());
+		assert!(ufs.write_pblock_entry(0, slot, 80).is_err());
 	}
 }
