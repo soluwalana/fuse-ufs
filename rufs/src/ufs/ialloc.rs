@@ -79,7 +79,8 @@ impl<R: Backend> Ufs<R> {
 				};
 				record[INODE_GEN_OFFSET..INODE_GEN_OFFSET + 4].copy_from_slice(&raw);
 			}
-			self.file.write_at(table_start + first * UFS_INOSZ as u64, &block)?;
+			self.file
+				.write_at(table_start + first * UFS_INOSZ as u64, &block)?;
 		}
 		// Publish the initialization watermark only after the table writes.
 		cg.initediblk = end as u32;
@@ -92,8 +93,11 @@ impl<R: Backend> Ufs<R> {
 		let ipg = u64::from(self.superblock.ipg);
 		let inopb = u64::from(self.superblock.inopb);
 		let bs = self.superblock.bsize as u64;
-		if ipg == 0 || inopb == 0 || !inopb.is_multiple_of(8) ||
-			!ipg.is_multiple_of(inopb) || inopb * UFS_INOSZ as u64 != bs
+		if ipg == 0 ||
+			inopb == 0 ||
+			!inopb.is_multiple_of(8) ||
+			!ipg.is_multiple_of(inopb) ||
+			inopb * UFS_INOSZ as u64 != bs
 		{
 			return Err(err!(EIO));
 		}
@@ -101,7 +105,8 @@ impl<R: Backend> Ufs<R> {
 			let cga = self.cg_addr(cgi);
 			let mut cg: CylGroup = self.file.decode_at(cga)?;
 			let header_end = self.file.pos()? - cga;
-			if cg.magic != CG_MAGIC || u64::from(cg.cgx) != cgi ||
+			if cg.magic != CG_MAGIC ||
+				u64::from(cg.cgx) != cgi ||
 				u64::from(cg.niblk) != ipg ||
 				cg.initediblk > cg.niblk ||
 				!u64::from(cg.initediblk).is_multiple_of(inopb) ||
@@ -1219,7 +1224,10 @@ mod lazy_inode_tests {
 		d.write_at(bitmap, &[0xff; 16]).unwrap();
 		(
 			Ufs {
-				file: Decoder::new(BlockReader::new(Cursor::new(img), fs as usize, true), config),
+				file:       Decoder::new(
+					BlockReader::new(Cursor::new(img), fs as usize, true),
+					config,
+				),
 				superblock: sb,
 			},
 			cgo,
@@ -1250,7 +1258,12 @@ mod lazy_inode_tests {
 					let off = table + bs + UFS_INOSZ as u64;
 					let mut record = [0u8; UFS_INOSZ];
 					ufs.file.read_at(off, &mut record).unwrap();
-					assert_ne!(ufs.file.decode_at::<u32>(off + INODE_GEN_OFFSET as u64).unwrap(), 0);
+					assert_ne!(
+						ufs.file
+							.decode_at::<u32>(off + INODE_GEN_OFFSET as u64)
+							.unwrap(),
+						0
+					);
 					record[INODE_GEN_OFFSET..INODE_GEN_OFFSET + 4].fill(0);
 					assert!(record.iter().all(|&b| b == 0));
 					let mut guard = [0u8; 8];
@@ -1279,7 +1292,10 @@ mod lazy_inode_tests {
 			let bs = ufs.superblock.bsize as u64;
 			let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
 			ufs.file.encode_at(bitmap + 16, &2u8).unwrap();
-			assert_eq!(ufs.inode_alloc(&mut ino).unwrap_err().raw_os_error(), Some(libc::EIO));
+			assert_eq!(
+				ufs.inode_alloc(&mut ino).unwrap_err().raw_os_error(),
+				Some(libc::EIO)
+			);
 			let mut cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
 			assert_eq!(cg.initediblk, 128);
 			assert_eq!(cg.cs.nifree, 256);
@@ -1287,7 +1303,10 @@ mod lazy_inode_tests {
 			ufs.file.encode_at(bitmap + 16, &0u8).unwrap();
 			cg.initediblk = 129;
 			ufs.file.encode_at(cgo, &cg).unwrap();
-			assert_eq!(ufs.inode_alloc(&mut ino).unwrap_err().raw_os_error(), Some(libc::EIO));
+			assert_eq!(
+				ufs.inode_alloc(&mut ino).unwrap_err().raw_os_error(),
+				Some(libc::EIO)
+			);
 			assert_eq!(ufs.superblock.cstotal.nifree, 256);
 			assert_eq!(ufs.file.decode_at::<u8>(bitmap + 16).unwrap(), 0);
 			let mut data = vec![0u8; bs as usize];
