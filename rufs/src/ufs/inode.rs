@@ -203,7 +203,17 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EIO));
 		}
 		let off = self.superblock.ino_to_fso(inr);
-		let ino: Inode = self.file.decode_at(off)?;
+		let ino: Inode = if self.checksummed(super::checkhash::CK_INODE) {
+			let mut bytes = [0; UFS_INOSZ];
+			self.file.read_at(off, &mut bytes)?;
+			let ino: Inode = Decoder::new(Cursor::new(&bytes[..]), self.file.config()).decode()?;
+			if ino.mode != 0 {
+				super::checkhash::verify(&bytes, super::checkhash::INODE_HASH_OFFSET, ino.ckhash)?;
+			}
+			ino
+		} else {
+			self.file.decode_at(off)?
+		};
 		let mode = ino.mode;
 
 		if (mode & S_IFMT) == 0 {
@@ -225,7 +235,15 @@ impl<R: Backend> Ufs<R> {
 		log::trace!("write_inode({inr});");
 		self.assert_rw()?;
 		let off = self.superblock.ino_to_fso(inr);
-		self.file.encode_at(off, &ino)?;
+		if self.checksummed(super::checkhash::CK_INODE) && ino.mode != 0 {
+			let config = self.file.config();
+			let mut bytes = [0; UFS_INOSZ];
+			Decoder::new(Cursor::new(&mut bytes[..]), config).encode(ino)?;
+			super::checkhash::install(&mut bytes, super::checkhash::INODE_HASH_OFFSET, config)?;
+			self.file.write_at(off, &bytes)?;
+		} else {
+			self.file.encode_at(off, &ino)?;
+		}
 		Ok(())
 	}
 

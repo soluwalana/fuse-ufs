@@ -9,6 +9,7 @@ use std::{
 
 mod acl;
 mod balloc;
+mod checkhash;
 mod dir;
 mod ialloc;
 mod inode;
@@ -228,6 +229,17 @@ impl<R: Backend> Ufs<R> {
 		log::info!("# Cylinder Groups: {}", sb.ncg);
 		log::info!("CG Size: {}MiB", sb.cgsize() / 1024 / 1024);
 
+		// Validate before using any checksummed metadata. Decode the primary
+		// directly to avoid borrowing the in-memory struct across a mutable read.
+		let primary: Superblock = self.file.decode_at(SBLOCK_UFS2 as u64)?;
+		self.verify_superblock_hash(SBLOCK_UFS2 as u64, &primary)?;
+		let sb = &self.superblock;
+		if self.write_enabled() && sb.flags & checkhash::FS_METACKHASH != 0 &&
+			sb.metackhash & !checkhash::CK_SUPPORTED != 0
+		{
+			return Err(err!(EOPNOTSUPP));
+		}
+
 		// Only the allocator uses the cylinder groups.
 		if !self.write_enabled() {
 			log::info!("OK (cylinder groups not checked)");
@@ -258,6 +270,11 @@ impl<R: Backend> Ufs<R> {
 				return Err(err!(EIO));
 			}
 		}
+		for i in 0..self.superblock.ncg {
+			let addr = (u64::from(i) * fpg + sblkno) * fs;
+			let csb: Superblock = self.file.decode_at(addr)?;
+			self.verify_superblock_hash(addr, &csb)?;
+		}
 
 		// The on-disk summary table is separate from the superblock and
 		// cylinder group headers. Validate its location before any mutation.
@@ -270,6 +287,7 @@ impl<R: Backend> Ufs<R> {
 				log::error!("CG{i} has invalid cg magic: {:x}", cg.magic);
 				return Err(err!(EIO));
 			}
+			self.verify_cg_hash(u64::from(i), &cg)?;
 			self.cg_check_fragments(u64::from(i), &cg)?;
 			self.cg_check_clusters(u64::from(i), &cg)?;
 		}
@@ -331,7 +349,7 @@ impl<R: Backend> Ufs<R> {
 		if u64::from(cg.cgx) != idx {
 			return Err(err!(EIO));
 		}
-		self.file.encode_at(self.cg_addr(idx), cg)?;
+		self.write_cg_header(idx, cg)?;
 		if let Some(addr) = summary {
 			self.file.encode_at(addr, &cg.cs)?;
 		}
@@ -347,6 +365,7 @@ impl<R: Backend> Ufs<R> {
 	// Alternate copies are refreshed by explicit maintenance tools, not
 	// every allocation. Preserve their independent recovery contents.
 	fn persist_superblock(&mut self) -> IoResult<()> {
+		let hashed = self.checksummed(checkhash::CK_SUPERBLOCK);
 		let sb = &mut self.superblock;
 		sb.fmod = 0;
 		sb.time = std::time::SystemTime::now()
@@ -356,7 +375,20 @@ impl<R: Backend> Ufs<R> {
 		sb.sblockloc = SBLOCK_UFS2 as i64;
 		// These are in-core pointers and must not be serialized as such.
 		sb.si = 0;
-		self.file.encode_at(SBLOCK_UFS2 as u64, sb)?;
+		if hashed {
+			let len = usize::try_from(sb.sbsize).map_err(|_| err!(EIO))?;
+			if !(1376..=SBLOCKSIZE).contains(&len) {
+				return Err(err!(EIO));
+			}
+			let mut bytes = vec![0; len];
+			self.file.read_at(SBLOCK_UFS2 as u64, &mut bytes)?;
+			let config = self.file.config();
+			Decoder::new(Cursor::new(&mut bytes[..]), config).encode(sb)?;
+			sb.ckhash = checkhash::install(&mut bytes, checkhash::SB_HASH_OFFSET, config)?;
+			self.file.write_at(SBLOCK_UFS2 as u64, &bytes)?;
+		} else {
+			self.file.encode_at(SBLOCK_UFS2 as u64, sb)?;
+		}
 		Ok(())
 	}
 }
@@ -496,6 +528,61 @@ mod t {
 			let mut padding = [0; 8];
 			ufs.file.read_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &mut padding).unwrap();
 			assert_eq!(padding, [0xa5; 8]);
+		}
+	}
+
+	#[test]
+	fn native_metadata_checksums_round_trip() {
+		for config in [Config::little(), Config::big()] {
+			let mut sb = superblock();
+			sb.flags |= checkhash::FS_METACKHASH;
+			sb.metackhash = checkhash::CK_SUPPORTED;
+			sb.cgsize = sb.fsize;
+			let fs = sb.fsize as usize;
+			let cga = sb.cblkno as u64 * fs as u64;
+			let mut img = image(&sb);
+			let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
+			d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
+			d.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0x55; 4]).unwrap();
+			let mut ufs = Ufs {
+				pins: Default::default(),
+				file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+				superblock: sb,
+			};
+			ufs.update_sb(|sb| sb.cstotal.nbfree = 4).unwrap();
+			let disk: Superblock = ufs.file.decode_at(SBLOCK_UFS2 as u64).unwrap();
+			assert_ne!(disk.ckhash, 0);
+			ufs.verify_superblock_hash(SBLOCK_UFS2 as u64, &disk).unwrap();
+
+			let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+			cg.magic = CG_MAGIC;
+			cg.ndblk = 256;
+			cg.freeoff = 1024;
+			ufs.file.write_at(cga + 1024, &[0xa5; 32]).unwrap();
+			ufs.write_cg_header(0, &cg).unwrap();
+			let disk: CylGroup = ufs.file.decode_at(cga).unwrap();
+			assert_ne!(disk.ckhash, 0);
+			ufs.verify_cg_hash(0, &disk).unwrap();
+			ufs.file.write_at(cga + 1024, &[0x55]).unwrap();
+			assert!(ufs.verify_cg_hash(0, &disk).is_err());
+			ufs.write_cg_header(0, &disk).unwrap();
+			let disk: CylGroup = ufs.file.decode_at(cga).unwrap();
+			ufs.verify_cg_hash(0, &disk).unwrap();
+
+			let inr = InodeNum::ROOT;
+			let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, 32768);
+			ino.nlink = 1;
+			ufs.write_inode(inr, &ino).unwrap();
+			let stored = ufs.read_inode(inr).unwrap();
+			assert_ne!(stored.ckhash, 0);
+			let off = ufs.superblock.ino_to_fso(inr);
+			ufs.file.write_at(off + 248, &[0x55]).unwrap();
+			assert!(ufs.read_inode(inr).is_err());
+			ufs.write_inode(inr, &ino).unwrap();
+			assert!(ufs.read_inode(inr).is_ok());
+			let disk: Superblock = ufs.file.decode_at(SBLOCK_UFS2 as u64).unwrap();
+			ufs.file.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0x99]).unwrap();
+			assert!(ufs.verify_superblock_hash(SBLOCK_UFS2 as u64, &disk).is_err());
 		}
 	}
 

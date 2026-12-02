@@ -85,7 +85,7 @@ impl<R: Backend> Ufs<R> {
 		}
 		// Publish the initialization watermark only after the table writes.
 		cg.initediblk = end as u32;
-		self.file.encode_at(self.cg_addr(cgi), cg)?;
+		self.write_cg_header(cgi, cg)?;
 		Ok(())
 	}
 
