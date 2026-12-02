@@ -206,6 +206,7 @@ impl Filesystem for Fs {
 				}
 				None
 			})?;
+			self.record_access(inr)?;
 
 			Ok(())
 		};
@@ -252,6 +253,9 @@ impl Filesystem for Fs {
 			let offset = u64::try_from(offset).map_err(|_| err!(EINVAL))?;
 			let n = self.ufs.inode_read(inr, offset, &mut buffer)?;
 			buffer.truncate(n);
+			if n != 0 {
+				self.record_access(inr)?;
+			}
 			Ok(buffer)
 		};
 
@@ -302,7 +306,9 @@ impl Filesystem for Fs {
 	fn readlink(&mut self, _req: &Request<'_>, inr: u64, reply: fuser::ReplyData) {
 		let f = || {
 			let inr = transino(inr)?;
-			self.ufs.symlink_read(inr)
+			let target = self.ufs.symlink_read(inr)?;
+			self.record_access(inr)?;
+			Ok(target)
 		};
 		match run(f) {
 			Ok(x) => reply.data(&x),

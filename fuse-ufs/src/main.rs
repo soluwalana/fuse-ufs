@@ -36,6 +36,17 @@ mod fuse2;
 
 struct Fs {
 	ufs: Ufs<File>,
+	// None = noatime, Some(false) = relatime, Some(true) = strict atime.
+	atime: Option<bool>,
+}
+
+impl Fs {
+	fn record_access(&mut self, inr: rufs::InodeNum) -> std::io::Result<()> {
+		if let Some(strict) = self.atime {
+			self.ufs.inode_touch_access(inr, strict)?;
+		}
+		Ok(())
+	}
 }
 
 fn main() -> Result<()> {
@@ -47,8 +58,18 @@ fn main() -> Result<()> {
 
 	let (opts, rw) = cli.options()?;
 
+	let mut atime = Some(false);
+	for opt in &cli.options {
+		match opt.as_str() {
+			"noatime" => atime = None,
+			"atime" | "strictatime" => atime = Some(true),
+			"relatime" => atime = Some(false),
+			_ => {}
+		}
+	}
 	let fs = Fs {
 		ufs: Ufs::open(&cli.device, rw)?,
+		atime,
 	};
 
 	let mp = &cli.mountpoint;

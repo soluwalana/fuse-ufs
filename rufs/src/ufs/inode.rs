@@ -107,7 +107,35 @@ impl<R: Backend> Ufs<R> {
 			boff += num as usize;
 		}
 
+		let now = std::time::SystemTime::now();
+		ino.set_mtime(now);
+		ino.set_ctime(now);
+		self.write_inode(inr, &ino)?;
 		Ok(boff)
+	}
+
+	/// Record an externally visible access, not internal metadata reads.
+	/// Default to relatime to avoid rewriting an inode for every read.
+	pub fn inode_touch_access(&mut self, inr: InodeNum, strict: bool) -> IoResult<()> {
+		if !self.write_enabled() {
+			return Ok(());
+		}
+		let mut ino = self.read_inode(inr)?;
+		let now = std::time::SystemTime::now();
+		let atime = ino.atime();
+		if strict || atime <= ino.mtime() || atime <= ino.ctime() ||
+			now.duration_since(atime).is_ok_and(|age| age >= std::time::Duration::from_secs(86400))
+		{
+			ino.set_atime(now);
+			self.write_inode(inr, &ino)?;
+		}
+		Ok(())
+	}
+
+	pub(super) fn inode_touch_change(&mut self, inr: InodeNum) -> IoResult<()> {
+		let mut ino = self.read_inode(inr)?;
+		ino.set_ctime(std::time::SystemTime::now());
+		self.write_inode(inr, &ino)
 	}
 
 	/// Copy data within a file.
@@ -205,14 +233,22 @@ impl<R: Backend> Ufs<R> {
 	) -> IoResult<InodeAttr> {
 		self.assert_rw()?;
 		let mut ino = self.read_inode(inr)?;
+		let old = ino.as_attr(inr);
 		let attr = f(ino.as_attr(inr));
+		let changed = attr.perm != old.perm || attr.uid != old.uid ||
+			attr.gid != old.gid || attr.atime != old.atime ||
+			attr.mtime != old.mtime || attr.btime != old.btime || attr.flags != old.flags;
 
 		ino.mode = (ino.mode & S_IFMT) | (attr.perm & !S_IFMT);
 		ino.uid = attr.uid;
 		ino.gid = attr.gid;
 		ino.set_atime(attr.atime);
 		ino.set_mtime(attr.mtime);
-		ino.set_ctime(attr.ctime);
+		ino.set_ctime(if changed && attr.ctime == old.ctime {
+			std::time::SystemTime::now()
+		} else {
+			attr.ctime
+		});
 		ino.set_btime(attr.btime);
 		ino.flags = attr.flags;
 

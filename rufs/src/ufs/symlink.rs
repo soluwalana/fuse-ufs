@@ -46,6 +46,9 @@ impl<R: Backend> Ufs<R> {
 			todo!("creating long symlinks");
 		}
 		ino.size = len as u64;
+		let now = std::time::SystemTime::now();
+		ino.set_mtime(now);
+		ino.set_ctime(now);
 		self.write_inode(inr, &ino)?;
 		Ok(())
 	}
@@ -61,6 +64,6 @@ impl<R: Backend> Ufs<R> {
 		self.assert_rw()?;
 		let attr = self.mknod(dinr, name, InodeType::Symlink, 0o777, uid, gid)?;
 		self.symlink_set(attr.inr, link)?;
-		Ok(attr)
+		self.inode_attr(attr.inr)
 	}
 }

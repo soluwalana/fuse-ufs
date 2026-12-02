@@ -581,6 +581,7 @@ impl<R: Backend> Ufs<R> {
 		let mut ino = self.read_inode(inr)?;
 		ino.assert_dir()?;
 		ino.nlink = u16::try_from(i32::from(ino.nlink) + delta).map_err(|_| err!(EMLINK))?;
+		ino.set_ctime(std::time::SystemTime::now());
 		self.write_inode(inr, &ino)
 	}
 
@@ -700,6 +701,7 @@ impl<R: Backend> Ufs<R> {
 		}
 		self.dir_adjust_parent(s_dinr, source_delta)?;
 		self.dir_adjust_parent(d_dinr, dest_delta)?;
+		self.inode_touch_change(inr)?;
 		if let Some(target) = dest {
 			if directory {
 				// Remove the target's "." link as well as its parent entry.

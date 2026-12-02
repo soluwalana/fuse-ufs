@@ -872,6 +872,31 @@ fn cache_coherence(#[case] harness: Harness) {
 	assert_eq!(fs::read(&alias).unwrap(), b"aX\0\0\0\0");
 }
 
+#[cfg(feature = "fuse3")]
+#[apply(all_images_rw)]
+fn mutation_timestamps(#[case] harness: Harness) {
+	let path = harness.d.path().join("timestamp-file");
+	let mut file = mkfile(&path);
+	let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+	file.set_times(fs::FileTimes::new().set_accessed(old).set_modified(old)).unwrap();
+	assert_eq!(file.metadata().unwrap().modified().unwrap(), old);
+	file.write_all(b"abc").unwrap();
+	let written = file.metadata().unwrap();
+	assert!(written.modified().unwrap() > old);
+	assert!(written.ctime() > 1000);
+	file.set_times(fs::FileTimes::new().set_modified(old)).unwrap();
+	file.set_len(1).unwrap();
+	assert!(file.metadata().unwrap().modified().unwrap() > old);
+
+	file.set_times(fs::FileTimes::new().set_accessed(old)).unwrap();
+	drop(file);
+	let mut file = File::open(&path).unwrap();
+	let mut data = [0; 1];
+	file.read_exact(&mut data).unwrap();
+	assert_eq!(&data, b"a");
+	assert!(file.metadata().unwrap().accessed().unwrap() > old);
+}
+
 #[apply(all_images_rw)]
 fn fragment_growth(#[case] harness: Harness) {
 	let d = &harness.d;

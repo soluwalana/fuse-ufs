@@ -206,6 +206,7 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(ENOENT));
 		}
 		ino.nlink = ino.nlink.checked_add(1).ok_or_else(|| err!(EMLINK))?;
+		ino.set_ctime(std::time::SystemTime::now());
 		self.write_inode(inr, &ino)?;
 		Ok(())
 	}
@@ -282,6 +283,7 @@ impl<R: Backend> Ufs<R> {
 		}
 		if !reap && ino.nlink > 1 {
 			ino.nlink -= 1;
+			ino.set_ctime(std::time::SystemTime::now());
 			return self.write_inode(inr, &ino);
 		}
 		if inr.get() <= InodeNum::ROOT.get() {
@@ -289,6 +291,7 @@ impl<R: Backend> Ufs<R> {
 		}
 		if !reap && self.pins.get(&inr).copied().unwrap_or(0) != 0 {
 			ino.nlink = 0;
+			ino.set_ctime(std::time::SystemTime::now());
 			return self.write_inode(inr, &ino);
 		}
 
@@ -529,15 +532,18 @@ impl<R: Backend> Ufs<R> {
 		let mut ino = self.read_inode(inr)?;
 		let old_size = ino.size;
 
-		if new_size > old_size {
-			return self.inode_grow(inr, &mut ino, new_size);
+		if new_size == old_size {
+			return Ok(());
 		}
-		if new_size < old_size {
+		if new_size > old_size {
+			self.inode_grow(inr, &mut ino, new_size)?;
+		} else {
 			self.inode_shrink(inr, &mut ino, new_size)?;
 		}
-
 		ino.size = new_size;
-
+		let now = std::time::SystemTime::now();
+		ino.set_mtime(now);
+		ino.set_ctime(now);
 		self.write_inode(inr, &ino)?;
 
 		Ok(())
