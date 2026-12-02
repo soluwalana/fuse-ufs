@@ -91,8 +91,7 @@ impl<R: Backend> Ufs<R> {
 		let little = matches!(self.file.config(), Config::Little(_));
 		let mut bytes = vec![0; bs];
 		self.file.read_at(bno * fs, &mut bytes)?;
-		for (dst, src) in block.iter_mut().zip(bytes.chunks_exact(8)) {
-			let raw: [u8; 8] = src.try_into().unwrap();
+		for (dst, &raw) in block.iter_mut().zip(bytes.as_chunks::<8>().0) {
 			*dst = if little {
 				u64::from_le_bytes(raw)
 			} else {
@@ -543,13 +542,13 @@ fn pointer_block_bulk_io_preserves_layout() {
 		ufs.write_pblock(bno, &pointers).unwrap();
 		let mut actual = vec![0; bs];
 		ufs.file.read_at(start as u64, &mut actual).unwrap();
-		for (&ptr, raw) in pointers.iter().zip(actual.chunks_exact(8)) {
+		for (&ptr, raw) in pointers.iter().zip(actual.as_chunks::<8>().0) {
 			let expected = if little {
 				ptr.to_le_bytes()
 			} else {
 				ptr.to_be_bytes()
 			};
-			assert_eq!(raw, &expected[..]);
+			assert_eq!(raw, &expected);
 		}
 		let mut decoded = vec![0; pointers.len()];
 		ufs.read_pblock(bno, &mut decoded).unwrap();
