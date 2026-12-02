@@ -44,7 +44,7 @@ fn decode_attributes(area: &[u8], config: Config) -> IoResult<Vec<Attribute>> {
 		attrs.push(Attribute {
 			namespace: hdr.namespace,
 			name:      name.to_vec(),
-			value: tail[value_start..len - pad].to_vec(),
+			value:     tail[value_start..len - pad].to_vec(),
 		});
 		offset += len;
 	}
@@ -373,10 +373,12 @@ mod t {
 	#[test]
 	fn many_native_records_preserve_order_and_reject_duplicates() {
 		let mut attrs: Vec<_> = (1..=2297)
-			.map(|i| Attribute {
-				namespace: 1,
-				name:      format!("attr{i}").into_bytes(),
-				value:     format!("value{i}").into_bytes(),
+			.map(|i| {
+				Attribute {
+					namespace: 1,
+					name:      format!("attr{i}").into_bytes(),
+					value:     format!("value{i}").into_bytes(),
+				}
 			})
 			.collect();
 		// Identical names in distinct namespaces are valid.
@@ -391,7 +393,9 @@ mod t {
 			let mut duplicate = area;
 			duplicate.extend_from_slice(&encode_attributes(&attrs[..1], config, 131072).unwrap());
 			assert_eq!(
-				decode_attributes(&duplicate, config).unwrap_err().raw_os_error(),
+				decode_attributes(&duplicate, config)
+					.unwrap_err()
+					.raw_os_error(),
 				Some(libc::EIO)
 			);
 		}

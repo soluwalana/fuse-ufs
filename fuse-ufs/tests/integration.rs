@@ -273,7 +273,10 @@ impl Drop for Harness {
 		if std::thread::panicking() || !status.as_ref().is_ok_and(|s| s.success()) {
 			let mut output = Vec::new();
 			if self.log.rewind().is_ok() && self.log.read_to_end(&mut output).is_ok() {
-				eprintln!("fuse-ufs exit {status:?}:\n{}", String::from_utf8_lossy(&output));
+				eprintln!(
+					"fuse-ufs exit {status:?}:\n{}",
+					String::from_utf8_lossy(&output)
+				);
 			}
 		}
 
