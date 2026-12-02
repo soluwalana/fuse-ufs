@@ -819,3 +819,83 @@ fn fragment_growth_relocation_and_reclamation() {
 	assert_eq!(&bitmap[8..12], &[0xff; 4]);
 	assert_eq!(&bitmap[12..], &[0; 20]);
 }
+
+#[cfg(test)]
+#[test]
+fn unlink_reclaims_data_and_external_attributes() {
+	use crate::ufs::testfs::{image, superblock};
+
+	for config in [Config::little(), Config::big()] {
+		let mut sb = superblock();
+		let bs = sb.bsize as u64;
+		let fs = sb.fsize as u64;
+		let inr = unsafe { InodeNum::new(3) };
+		let neighbor = unsafe { InodeNum::new(4) };
+		let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
+		ino.nlink = 1;
+		sb.cstotal.nbfree = 8;
+		let cgo = sb.cblkno as u64 * fs;
+		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
+			.decode()
+			.unwrap();
+		cg.magic = CG_MAGIC;
+		cg.ndblk = sb.fpg as u32;
+		cg.cs.nbfree = 8;
+		cg.iusedoff = 512;
+		cg.freeoff = 1024;
+		let bitmap_off = cgo + u64::from(cg.freeoff);
+		let mut img = image(&sb);
+		let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
+		d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
+		d.encode_at(cgo, &cg).unwrap();
+		d.encode_at(cgo + u64::from(cg.iusedoff), &0x1fu8).unwrap();
+		d.encode_at(sb.ino_to_fso(inr), &ino).unwrap();
+		d.encode_at(sb.ino_to_fso(neighbor), &ino).unwrap();
+		for bno in (64u64..128).step_by(8) {
+			d.encode_at(bitmap_off + bno / 8, &0xffu8).unwrap();
+		}
+		let mut ufs = Ufs {
+			file:       Decoder::new(
+				BlockReader::new(Cursor::new(img), fs as usize, true),
+				config,
+			),
+			superblock: sb,
+		};
+
+		ufs.inode_write(inr, 0, b"first").unwrap();
+		ufs.inode_write(neighbor, 0, b"neighbor").unwrap();
+		// Promote the first file, then add a single-indirect data block.
+		ufs.inode_write(inr, UFS_NDADDR as u64 * bs, b"indirect").unwrap();
+		ufs.xattr_set(inr, std::ffi::OsStr::new("user.test"), b"attribute", true, false)
+			.unwrap();
+
+		ufs.inode_bump(inr).unwrap();
+		let before = (
+			ufs.superblock.cstotal.nbfree,
+			ufs.superblock.cstotal.nffree,
+		);
+		ufs.inode_free(inr).unwrap();
+		assert_eq!(
+			(ufs.superblock.cstotal.nbfree, ufs.superblock.cstotal.nffree),
+			before
+		);
+		ufs.inode_free(inr).unwrap();
+		let mut actual = [0; 8];
+		assert_eq!(ufs.inode_read(neighbor, 0, &mut actual).unwrap(), 8);
+		assert_eq!(&actual, b"neighbor");
+		assert_eq!(ufs.superblock.cstotal.nbfree, 7);
+		assert_eq!(ufs.superblock.cstotal.nffree, 7);
+		ufs.inode_free(neighbor).unwrap();
+		assert_eq!(ufs.superblock.cstotal.nbfree, 8);
+		assert_eq!(ufs.superblock.cstotal.nffree, 0);
+		let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+		assert_eq!(cg.cs.nbfree, 8);
+		assert_eq!(cg.cs.nffree, 0);
+		assert_eq!(cg.frsum, [0; MAXFRAG]);
+		let mut bitmap = [0; 32];
+		ufs.file.read_at(bitmap_off, &mut bitmap).unwrap();
+		assert_eq!(&bitmap[..8], &[0; 8]);
+		assert_eq!(&bitmap[8..16], &[0xff; 8]);
+		assert_eq!(&bitmap[16..], &[0; 16]);
+	}
+}
