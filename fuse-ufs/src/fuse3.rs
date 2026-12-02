@@ -10,7 +10,14 @@ use rufs::{InodeAttr, InodeNum, InodeType};
 
 use crate::{consts::*, Fs};
 
+// Mutable inode attributes must not outlive an unlink or directory move.
 const MAX_CACHE: Duration = Duration::MAX;
+
+impl Fs {
+	fn attr_ttl(&self) -> Duration {
+		if self.ufs.write_enabled() { Duration::ZERO } else { MAX_CACHE }
+	}
+}
 
 fn run<T>(f: impl FnOnce() -> IoResult<T>) -> Result<T, c_int> {
 	f().map_err(|e| {
@@ -95,7 +102,7 @@ impl Filesystem for Fs {
 			Ok(st)
 		};
 		match run(f) {
-			Ok(x) => reply.attr(&MAX_CACHE, &x),
+			Ok(x) => reply.attr(&self.attr_ttl(), &x),
 			Err(e) => reply.error(e),
 		}
 	}
@@ -523,7 +530,7 @@ impl Filesystem for Fs {
 		};
 
 		match run(f) {
-			Ok(st) => reply.attr(&MAX_CACHE, &st.into()),
+			Ok(st) => reply.attr(&self.attr_ttl(), &st.into()),
 			Err(e) => reply.error(e),
 		}
 	}
@@ -565,7 +572,7 @@ impl Filesystem for Fs {
 		};
 
 		match run(f) {
-			Ok((g, a)) => reply.entry(&MAX_CACHE, &a.into(), g.into()),
+			Ok((g, a)) => reply.entry(&self.attr_ttl(), &a.into(), g.into()),
 			Err(e) => reply.error(e),
 		}
 	}
@@ -607,7 +614,7 @@ impl Filesystem for Fs {
 		};
 
 		match run(f) {
-			Ok((g, a)) => reply.created(&MAX_CACHE, &a.into(), g.into(), 0, 0),
+			Ok((g, a)) => reply.created(&self.attr_ttl(), &a.into(), g.into(), 0, 0),
 			Err(e) => reply.error(e),
 		}
 	}
@@ -630,7 +637,7 @@ impl Filesystem for Fs {
 		};
 
 		match run(f) {
-			Ok((g, a)) => reply.entry(&MAX_CACHE, &a.into(), g.into()),
+			Ok((g, a)) => reply.entry(&self.attr_ttl(), &a.into(), g.into()),
 			Err(e) => reply.error(e),
 		}
 	}
@@ -655,7 +662,7 @@ impl Filesystem for Fs {
 		};
 
 		match run(f) {
-			Ok((g, a)) => reply.entry(&MAX_CACHE, &a.into(), g.into()),
+			Ok((g, a)) => reply.entry(&self.attr_ttl(), &a.into(), g.into()),
 			Err(e) => reply.error(e),
 		}
 	}
