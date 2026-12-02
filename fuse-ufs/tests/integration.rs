@@ -223,6 +223,10 @@ fn rand_str(n: usize) -> String {
 // primary superblock of each disposable writable copy, as tunefs -n disable
 // would, leaving the original images and their alternate superblocks intact.
 fn disable_fixture_soft_updates(img: &Path) {
+	prepare_fixture_flags(img, false);
+}
+
+fn prepare_fixture_flags(img: &Path, acl: bool) {
 	const SBLOCK: u64 = 65536;
 	const SB_SIZE: usize = 104;
 	const SB_HASH: usize = 1304;
@@ -278,7 +282,8 @@ fn disable_fixture_soft_updates(img: &Path) {
 	let len = read(SB_SIZE) as usize;
 	assert!((1376..=sb.len()).contains(&len));
 	let flags = read(SB_FLAGS);
-	if flags & FS_DOSOFTDEP == 0 {
+	let new_flags = (flags & !FS_DOSOFTDEP) | if acl { 0x10 } else { 0 };
+	if new_flags == flags {
 		return;
 	}
 	assert_eq!(
@@ -296,7 +301,7 @@ fn disable_fixture_soft_updates(img: &Path) {
 	}
 	// The production mount guard must accept the image as initially clean,
 	// with no pending allocations, before any test may write data.
-	sb[SB_FLAGS..SB_FLAGS + 4].copy_from_slice(&encode(flags & !FS_DOSOFTDEP));
+	sb[SB_FLAGS..SB_FLAGS + 4].copy_from_slice(&encode(new_flags));
 	if hashed {
 		let hash = checksum(&sb[..len]);
 		sb[SB_HASH..SB_HASH + 4].copy_from_slice(&encode(hash));
@@ -423,13 +428,18 @@ fn native_fsck(_img: &Path, _stage: &str) -> Result<(), String> {
 
 #[cfg(feature = "fuse3")]
 fn harness_rw(img: &Path) -> Harness {
+	harness_rw_flags(img, false)
+}
+
+#[cfg(feature = "fuse3")]
+fn harness_rw_flags(img: &Path, acl: bool) -> Harness {
 	let stem = img.file_stem().unwrap().to_string_lossy();
 	let suffix = rand_str(6);
 	let img_copy = img.with_file_name(format!("{stem}-{suffix}.img"));
 
 	std::fs::copy(img, &img_copy).unwrap();
 	native_fsck(&img_copy, "baseline").unwrap_or_else(|e| panic!("{e}"));
-	disable_fixture_soft_updates(&img_copy);
+	prepare_fixture_flags(&img_copy, acl);
 	let h = harness(&img_copy, true);
 
 	let uid = unsafe { libc::getuid() };
@@ -1302,4 +1312,53 @@ fn symlink(#[case] harness: Harness) {
 	std::os::unix::fs::symlink(target, &path).unwrap();
 
 	assert_eq!(std::fs::read_link(path).unwrap(), target);
+}
+
+#[cfg(all(target_os = "linux", feature = "fuse3"))]
+#[test]
+fn posix_acl_mutation_inheritance_and_chmod() {
+	use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+	// Linux ACL xattr encoding is little-endian regardless of UFS byte order.
+	let make_acl = |owner: u16, group: u16, mask: u16, other: u16| {
+		let mut value = 2u32.to_le_bytes().to_vec();
+		for (tag, perm, id) in [(1u16, owner, u32::MAX), (2, 7, 12345), (4, group, u32::MAX), (16, mask, u32::MAX), (32, other, u32::MAX)] {
+			value.extend_from_slice(&tag.to_le_bytes());
+			value.extend_from_slice(&perm.to_le_bytes());
+			value.extend_from_slice(&id.to_le_bytes());
+		}
+		value
+	};
+	let access = "system.posix_acl_access";
+	let default = "system.posix_acl_default";
+	for img in [GOLDEN_LE.as_path(), GOLDEN_BE.as_path()] {
+		let h = harness_rw_flags(img, true);
+		let dir = h.d.path().join("acl-parent");
+		fs::create_dir(&dir).unwrap();
+		fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+		let acl = make_acl(7, 5, 7, 0);
+		xattr::set(&dir, default, &acl).unwrap();
+		assert_eq!(xattr::get(&dir, default).unwrap().unwrap(), acl);
+		let path = dir.join("child");
+		let file = File::options().create_new(true).write(true).mode(0o660).open(&path).unwrap();
+		assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o660);
+		assert_eq!(xattr::get(&path, access).unwrap().unwrap(), make_acl(6, 5, 6, 0));
+		assert_eq!(xattr::get(&path, default).unwrap(), None);
+		fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+		assert_eq!(xattr::get(&path, access).unwrap().unwrap(), make_acl(6, 5, 4, 0));
+		xattr::set(&path, "user.keep", b"value").unwrap();
+		xattr::set(&path, access, &make_acl(4, 5, 4, 0)).unwrap();
+		assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o440);
+		assert_eq!(xattr::get(&path, "user.keep").unwrap().unwrap(), b"value");
+		xattr::remove(&path, access).unwrap();
+		assert_eq!(xattr::get(&path, access).unwrap(), None);
+		assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o440);
+		let sub = dir.join("sub");
+		fs::create_dir(&sub).unwrap();
+		assert_eq!(xattr::get(&sub, default).unwrap().unwrap(), acl);
+		xattr::remove(&dir, default).unwrap();
+		assert_eq!(xattr::get(&dir, default).unwrap(), None);
+		drop(file);
+		drop(h);
+	}
 }

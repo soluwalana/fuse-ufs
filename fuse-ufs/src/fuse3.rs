@@ -47,7 +47,7 @@ impl Filesystem for Fs {
 		#[cfg(target_os = "linux")]
 		if self.ufs.info().flags & 0x10 != 0 {
 			config
-				.add_capabilities(fuser::consts::FUSE_POSIX_ACL)
+				.add_capabilities(fuser::consts::FUSE_POSIX_ACL | fuser::consts::FUSE_DONT_MASK)
 				.map_err(|_| libc::EOPNOTSUPP)?;
 		}
 		// Revalidate cached pages against fresh size and mtime on writable
@@ -418,9 +418,8 @@ impl Filesystem for Fs {
 			if position != 0 {
 				return Err(err!(EINVAL));
 			}
-			// The native mutation API currently supports only user attributes.
-			// Linux ACLs need translation and enforcement; never accept opaque ACL blobs.
-			if !name.as_encoded_bytes().starts_with(b"user.") {
+			let acl = cfg!(target_os = "linux") && matches!(name.as_encoded_bytes(), b"system.posix_acl_access" | b"system.posix_acl_default");
+			if !acl && !name.as_encoded_bytes().starts_with(b"user.") {
 				return Err(err!(EOPNOTSUPP));
 			}
 			// Linux FUSE passes XATTR_CREATE=1, XATTR_REPLACE=2. On other
@@ -444,11 +443,18 @@ impl Filesystem for Fs {
 			};
 			let inr = transino(ino)?;
 			let attr = self.ufs.inode_attr(inr)?;
-			// Conservative owner/root check independent of mount options.
-			if req.uid() != 0 && (req.uid() != attr.uid || attr.perm & 0o200 == 0) {
+			// ACL changes are chmod-like: owner/root, not owner-write.
+			if req.uid() != 0 && (req.uid() != attr.uid || (!acl && attr.perm & 0o200 == 0)) {
 				return Err(err!(EACCES));
 			}
-			self.ufs.xattr_set(inr, name, value, create, replace)
+			if acl {
+				// This ABI lacks FUSE_SETXATTR_ACL_KILL_SGID. Without
+				// supplementary-group/capability information, conservatively
+				// clear setgid on non-root access ACL changes.
+				self.ufs.acl_set(inr, name, value, create, replace, req.uid() != 0)
+			} else {
+				self.ufs.xattr_set(inr, name, value, create, replace)
+			}
 		};
 		match f() {
 			Ok(()) => reply.ok(),
@@ -461,12 +467,13 @@ impl Filesystem for Fs {
 			if !self.ufs.write_enabled() {
 				return Err(err!(EROFS));
 			}
-			if !name.as_encoded_bytes().starts_with(b"user.") {
+			let acl = cfg!(target_os = "linux") && matches!(name.as_encoded_bytes(), b"system.posix_acl_access" | b"system.posix_acl_default");
+			if !acl && !name.as_encoded_bytes().starts_with(b"user.") {
 				return Err(err!(EOPNOTSUPP));
 			}
 			let inr = transino(ino)?;
 			let attr = self.ufs.inode_attr(inr)?;
-			if req.uid() != 0 && (req.uid() != attr.uid || attr.perm & 0o200 == 0) {
+			if req.uid() != 0 && (req.uid() != attr.uid || (!acl && attr.perm & 0o200 == 0)) {
 				return Err(err!(EACCES));
 			}
 			self.ufs.xattr_remove(inr, name)
@@ -607,14 +614,8 @@ impl Filesystem for Fs {
 			};
 			let perm = (mode & !S_IFMT) as u16;
 
-			let attr = self.ufs.mknod(
-				dinr,
-				name,
-				kind,
-				perm & !(umask as u16),
-				req.uid(),
-				req.gid(),
-			)?;
+			let perm = self.ufs.creation_permissions(dinr, perm, umask as u16)?;
+			let attr = self.ufs.mknod(dinr, name, kind, perm, req.uid(), req.gid())?;
 			self.ufs.inode_pin(attr.inr, 1);
 			Ok((attr.gen, attr))
 		};
@@ -649,14 +650,8 @@ impl Filesystem for Fs {
 			};
 			let perm = (mode & !S_IFMT) as u16;
 
-			let attr = self.ufs.mknod(
-				dinr,
-				name,
-				kind,
-				perm & !(umask as u16),
-				req.uid(),
-				req.gid(),
-			)?;
+			let perm = self.ufs.creation_permissions(dinr, perm, umask as u16)?;
+			let attr = self.ufs.mknod(dinr, name, kind, perm, req.uid(), req.gid())?;
 			self.ufs.inode_pin(attr.inr, 2);
 			Ok((attr.gen, attr))
 		};
@@ -701,10 +696,8 @@ impl Filesystem for Fs {
 	) {
 		let f = || {
 			let dinr = transino(parent)?;
-			let perm = mode & !S_IFMT & !umask;
-			let attr = self
-				.ufs
-				.mkdir(dinr, name, perm as u16, req.uid(), req.gid())?;
+			let perm = self.ufs.creation_permissions(dinr, (mode & !S_IFMT) as u16, umask as u16)?;
+			let attr = self.ufs.mkdir(dinr, name, perm, req.uid(), req.gid())?;
 			self.ufs.inode_pin(attr.inr, 1);
 			Ok((attr.gen, attr))
 		};
