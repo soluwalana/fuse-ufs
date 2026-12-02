@@ -99,7 +99,7 @@ fn linux_entries(value: &[u8]) -> IoResult<Vec<Entry>> {
 		return Err(err!(EINVAL));
 	}
 	let mut entries = Vec::new();
-	for entry in value[4..].chunks_exact(8) {
+	for entry in value[4..].as_chunks::<8>().0 {
 		let tag = u16::from_le_bytes([entry[0], entry[1]]);
 		let perm = u16::from_le_bytes([entry[2], entry[3]]);
 		let id = u32::from_le_bytes(entry[4..8].try_into().unwrap());
