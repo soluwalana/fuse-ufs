@@ -486,7 +486,9 @@ impl<R: Backend> Ufs<R> {
 		}
 
 		log::trace!("dir_link({dinr}, {inr}, {name:?}, {kind:?}): extending directory for new entry: {entry:?}");
-		self.inode_truncate(dinr, dino.size + DIRBLKSIZE as u64)?;
+		// Extend through inode_write itself so an ENOSPC cannot leave a
+		// published, uninitialized directory chunk.
+		block.fill(0);
 		entry.reclen = DIRBLKSIZE as u16;
 		entry.write(&mut Decoder::new(
 			Cursor::new(&mut block as &mut [u8]),
@@ -724,6 +726,22 @@ impl<R: Backend> Ufs<R> {
 		self.inode_free(inr)
 	}
 
+	// No directory entry was published on an ordinary ENOSPC. Reclaim
+	// the new inode; for uncertain I/O failures do not guess at ownership.
+	fn rollback_new_inode<T>(&mut self, inr: InodeNum, links: u16, e: IoError) -> IoResult<T> {
+		if e.raw_os_error() == Some(libc::ENOSPC) {
+			for _ in 0..links {
+				if let Err(rollback) = self.inode_free(inr) {
+					self.fail_write_session();
+					return Err(rollback);
+				}
+			}
+		} else {
+			self.fail_write_session();
+		}
+		Err(e)
+	}
+
 	pub fn mknod(
 		&mut self,
 		dinr: InodeNum,
@@ -737,7 +755,9 @@ impl<R: Backend> Ufs<R> {
 		self.dir_require_absent(dinr, name)?;
 		let mut ino = Inode::new(kind, perm, uid, gid, self.superblock.bsize as u32);
 		let inr = self.inode_alloc(&mut ino)?;
-		self.dir_newlink(dinr, inr, name, kind)?;
+		if let Err(e) = self.dir_newlink(dinr, inr, name, kind) {
+			return self.rollback_new_inode(inr, 1, e);
+		}
 		Ok(ino.as_attr(inr))
 	}
 
@@ -763,12 +783,16 @@ impl<R: Backend> Ufs<R> {
 		);
 		let inr = self.inode_alloc(&mut ino)?;
 		let block = newdir(dinr, inr, self.file.config())?;
-		self.inode_write(inr, 0, &block)?;
+		if let Err(e) = self.inode_write(inr, 0, &block) {
+			return self.rollback_new_inode(inr, 1, e);
+		}
 		// Initialize "." and ".." before exposing the new directory.
 		let mut ino = self.read_inode(inr)?;
 		ino.nlink = 2;
 		self.write_inode(inr, &ino)?;
-		self.dir_newlink(dinr, inr, name, InodeType::Directory)?;
+		if let Err(e) = self.dir_newlink(dinr, inr, name, InodeType::Directory) {
+			return self.rollback_new_inode(inr, 2, e);
+		}
 		self.dir_adjust_parent(dinr, 1)?;
 
 		let ino = self.read_inode(inr)?;

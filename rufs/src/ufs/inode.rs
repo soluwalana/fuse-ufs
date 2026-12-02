@@ -72,8 +72,16 @@ impl<R: Backend> Ufs<R> {
 			.checked_add(buffer.len() as u64)
 			.ok_or_else(|| err!(EFBIG))?;
 		self.inode_check_size(end)?;
-		if end > ino.size {
-			self.inode_grow(inr, &mut ino, end)?;
+		let old_size = ino.size;
+		let old_mtime = ino.mtime();
+		let old_ctime = ino.ctime();
+		if end > old_size {
+			if let Err(e) = self.inode_grow(inr, &mut ino, end) {
+				if e.raw_os_error() != Some(libc::ENOSPC) {
+					self.fail_write_session();
+				}
+				return Err(e);
+			}
 		}
 
 		let mut boff = 0;
@@ -96,12 +104,36 @@ impl<R: Backend> Ufs<R> {
 			blockbuf[off..(off + num as usize)]
 				.copy_from_slice(&buffer[boff..(boff + num as usize)]);
 
-			self.inode_write_block(
+			if let Err(e) = self.inode_write_block(
 				inr,
 				&mut ino,
 				block.blkidx,
 				&blockbuf[0..(block.size as usize)],
-			)?;
+			) {
+				if e.raw_os_error() != Some(libc::ENOSPC) {
+					self.fail_write_session();
+					return Err(e);
+				}
+				// Keep the original EOF or the last successfully written
+				// byte, whichever is larger. Detached indirect allocations
+				// have already been unwound by inode_alloc_block (#27).
+				let retained = if boff == 0 { old_size } else { old_size.max(offset) };
+				let rollback = (|| -> IoResult<()> {
+					if retained < ino.size {
+						self.inode_truncate(inr, retained)?;
+					}
+					let mut disk = self.read_inode(inr)?;
+					let now = std::time::SystemTime::now();
+					disk.set_mtime(if boff == 0 { old_mtime } else { now });
+					disk.set_ctime(if boff == 0 { old_ctime } else { now });
+					self.write_inode(inr, &disk)
+				})();
+				if let Err(rollback) = rollback {
+					self.fail_write_session();
+					return Err(rollback);
+				}
+				return if boff == 0 { Err(e) } else { Ok(boff) };
+			}
 
 			offset += num;
 			boff += num as usize;

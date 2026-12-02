@@ -1700,3 +1700,53 @@ fn detached_indirect_allocation_rolls_back_on_enospc() {
 		}
 	}
 }
+
+#[cfg(test)]
+#[test]
+fn enospc_preserves_eof_and_reports_completed_prefix() {
+	use crate::ufs::testfs::{image, superblock};
+	for config in [Config::little(), Config::big()] {
+		let mut sb = superblock();
+		let bs = sb.bsize as u64;
+		let fs = sb.fsize as usize;
+		let inr = InodeNum::ROOT;
+		let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
+		ino.nlink = 1;
+		sb.cstotal.nbfree = 1;
+		let cgo = sb.cblkno as u64 * fs as u64;
+		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+		cg.magic = CG_MAGIC;
+		cg.ndblk = sb.fpg as u32;
+		cg.cs.nbfree = 1;
+		cg.freeoff = 1024;
+		let mut img = image(&sb);
+		let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
+		d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
+		d.encode_at(sb.ino_to_fso(inr), &ino).unwrap();
+		d.encode_at(cgo, &cg).unwrap();
+		d.encode_at(cgo + 1032, &0xffu8).unwrap();
+		let mut ufs = Ufs {
+			session: Default::default(),
+			pins: Default::default(),
+			file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock: sb,
+		};
+		let single = UFS_NDADDR as u64 * bs;
+		assert_eq!(ufs.inode_write(inr, single, b"x").unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+		assert_eq!(ufs.read_inode(inr).unwrap().size, 0);
+		assert_eq!(ufs.read_inode(inr).unwrap().blocks, 0);
+		assert_eq!(ufs.superblock.cstotal.nbfree, 1);
+		let data = vec![0x5a; bs as usize * 2];
+		assert_eq!(ufs.inode_write(inr, 0, &data).unwrap(), bs as usize);
+		assert_eq!(ufs.read_inode(inr).unwrap().size, bs);
+		assert_eq!(ufs.read_inode(inr).unwrap().blocks, bs / STAT_BLKSIZE);
+		assert_eq!(ufs.superblock.cstotal.nbfree, 0);
+		assert_eq!(ufs.inode_write(inr, bs * 2, b"x").unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+		assert_eq!(ufs.read_inode(inr).unwrap().size, bs);
+		let mut actual = vec![0; bs as usize];
+		ufs.inode_read(inr, 0, &mut actual).unwrap();
+		assert_eq!(actual, data[..bs as usize]);
+		ufs.inode_truncate(inr, 0).unwrap();
+		assert_eq!(ufs.superblock.cstotal.nbfree, 1);
+	}
+}
