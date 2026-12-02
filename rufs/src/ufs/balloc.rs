@@ -115,7 +115,7 @@ fn cluster_remove_run(
 	}
 	let end = first + count;
 	let bit = |i: usize| map[i / 8] & (1 << (i % 8)) != 0;
-	if !(first..end).all(|i| bit(i)) {
+	if !(first..end).all(&bit) {
 		return Err(err!(EIO));
 	}
 	let left = (0..first).rev().take(cap).take_while(|&i| bit(i)).count();
@@ -134,7 +134,7 @@ fn cluster_remove_run(
 #[test]
 fn contiguous_run_search_prefers_extent_and_handles_wrap() {
 	for width in [1u64, 2, 4, 8] {
-		let mut bits = vec![0u8; 32];
+		let mut bits = [0u8; 32];
 		for block in [1u64, 4, 5, 6, 7, 8, 15] {
 			let bit = block * width;
 			bits[(bit / 8) as usize] |= (((1u16 << width) - 1) << (bit % 8)) as u8;
