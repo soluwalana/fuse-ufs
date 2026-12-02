@@ -112,9 +112,26 @@ impl Ufs<File> {
 	/// Durably synchronize the entire backing filesystem device.
 	/// Ordinary sync must never mark an active filesystem clean.
 	pub fn sync_all(&self) -> IoResult<()> {
-		let result = self.file.inner().sync_all();
-		if result.is_err() && self.session.get() == WriteSession::Active {
-			self.session.set(WriteSession::Failed);
+		self.sync_session(false)
+	}
+
+	/// fdatasync still persists UFS inode and allocation metadata: these
+	/// structures are part of the backing file/device's data.
+	pub fn sync_data(&self) -> IoResult<()> {
+		self.sync_session(true)
+	}
+
+	fn sync_session(&self, data_only: bool) -> IoResult<()> {
+		if self.session.get() == WriteSession::Failed {
+			return Err(err!(EIO));
+		}
+		let result = if data_only {
+			self.file.inner().sync_data()
+		} else {
+			self.file.inner().sync_all()
+		};
+		if result.is_err() && self.write_enabled() {
+			self.fail_write_session();
 		}
 		result
 	}
@@ -161,7 +178,7 @@ impl Ufs<File> {
 			// restore a dirty marker rather than claim a successful unmount.
 			if self.superblock.clean != 0 {
 				let _ = self.update_sb(|sb| sb.clean = 0);
-				let _ = self.sync_all();
+				let _ = self.file.inner().sync_all();
 			}
 		} else {
 			self.session.set(WriteSession::Idle);
@@ -841,6 +858,8 @@ mod t {
 			assert!(ufs.info().clean);
 			ufs.begin_write_session().unwrap();
 			ufs.session.set(WriteSession::Failed);
+			assert!(ufs.sync_data().is_err());
+			assert!(ufs.sync_all().is_err());
 			assert!(ufs.finish_write_session().is_err());
 			let disk: Superblock = ufs.file.decode_at(SBLOCK_UFS2 as u64).unwrap();
 			assert_eq!(disk.clean, 0);

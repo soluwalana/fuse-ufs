@@ -59,8 +59,9 @@ impl Filesystem for Fs {
 	}
 
 	fn destroy(&mut self) {
-		if let Err(e) = self.ufs.finish_write_session() {
-			log::error!("final filesystem synchronization failed; leaving filesystem dirty: {e}");
+		match self.ufs.finish_write_session() {
+			Ok(()) => self.clean_shutdown.store(true, std::sync::atomic::Ordering::Release),
+			Err(e) => log::error!("final filesystem synchronization failed; leaving filesystem dirty: {e}"),
 		}
 	}
 
@@ -84,10 +85,10 @@ impl Filesystem for Fs {
 		_req: &Request<'_>,
 		_ino: u64,
 		_fh: u64,
-		_datasync: bool,
+		datasync: bool,
 		reply: ReplyEmpty,
 	) {
-		match run(|| self.ufs.sync_all()) {
+		match run(|| if datasync { self.ufs.sync_data() } else { self.ufs.sync_all() }) {
 			Ok(()) => reply.ok(),
 			Err(e) => reply.error(e),
 		}
@@ -98,10 +99,10 @@ impl Filesystem for Fs {
 		_req: &Request<'_>,
 		_ino: u64,
 		_fh: u64,
-		_datasync: bool,
+		datasync: bool,
 		reply: ReplyEmpty,
 	) {
-		match run(|| self.ufs.sync_all()) {
+		match run(|| if datasync { self.ufs.sync_data() } else { self.ufs.sync_all() }) {
 			Ok(()) => reply.ok(),
 			Err(e) => reply.error(e),
 		}

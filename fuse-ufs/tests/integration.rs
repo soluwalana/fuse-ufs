@@ -536,13 +536,21 @@ impl Drop for Harness {
 			}
 		}
 
-		if self.delete {
-			// Do not delete evidence when a native validation fails.
-			if !std::thread::panicking() && status.as_ref().is_ok_and(|s| s.success()) {
+		if !std::thread::panicking() {
+			assert!(status.as_ref().is_ok_and(|s| s.success()),
+				"fuse-ufs failed during shutdown; image retained at {}", self.img.display());
+			if self.delete {
+				#[cfg(feature = "fuse3")]
+				{
+					let disk = rufs::Ufs::open(&self.img, false).unwrap();
+					assert!(disk.info().clean, "unclean unmount; image retained at {}", self.img.display());
+				}
 				if let Err(e) = native_fsck(&self.img, "after writable unmount") {
 					panic!("{e}");
 				}
 			}
+		}
+		if self.delete && !std::thread::panicking() {
 			let _ = std::fs::remove_file(&self.img);
 		}
 	}
@@ -1135,6 +1143,35 @@ fn mutation_timestamps(#[case] harness: Harness) {
 	file.read_exact(&mut data).unwrap();
 	assert_eq!(&data, b"a");
 	assert!(file.metadata().unwrap().accessed().unwrap() > old);
+}
+
+#[cfg(feature = "fuse3")]
+#[apply(all_images_rw)]
+fn durable_sync_and_clean_shutdown(#[case] harness: Harness) {
+	let path = harness.d.path().join("sync-file");
+	let mut file = mkfile(&path);
+	file.write_all(b"first").unwrap();
+	file.sync_data().unwrap();
+	{
+		let mut disk = rufs::Ufs::open(&harness.img, false).unwrap();
+		assert!(!disk.info().clean);
+		let inr = disk.dir_lookup(rufs::InodeNum::ROOT, OsStr::new("sync-file")).unwrap();
+		let mut data = [0; 5];
+		assert_eq!(disk.inode_read(inr, 0, &mut data).unwrap(), 5);
+		assert_eq!(&data, b"first");
+	}
+	file.write_all(b"-second").unwrap();
+	file.sync_all().unwrap();
+	File::open(harness.d.path()).unwrap().sync_all().unwrap();
+	let mut disk = rufs::Ufs::open(&harness.img, false).unwrap();
+	let inr = disk.dir_lookup(rufs::InodeNum::ROOT, OsStr::new("sync-file")).unwrap();
+	let mut data = [0; 12];
+	assert_eq!(disk.inode_read(inr, 0, &mut data).unwrap(), 12);
+	assert_eq!(&data, b"first-second");
+	assert!(!disk.info().clean);
+	drop(file);
+	drop(disk);
+	// The harness additionally verifies a clean flag after daemon exit.
 }
 
 #[apply(all_images_rw)]

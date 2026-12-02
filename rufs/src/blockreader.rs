@@ -48,12 +48,25 @@ impl BlockReader<File> {
 
 	/// Flush the underlying device, not just the userspace block buffer.
 	pub fn sync_all(&self) -> IoResult<()> {
+		self.sync_file(false)
+	}
+
+	/// Data and all filesystem metadata are bytes of the backing file.
+	pub fn sync_data(&self) -> IoResult<()> {
+		self.sync_file(true)
+	}
+
+	fn sync_file(&self, data_only: bool) -> IoResult<()> {
 		self.check_write_state()?;
 		if self.dirty {
 			return Err(io::Error::other("unsaved filesystem block"));
 		}
 		if self.rw {
-			self.inner.sync_all().map_err(backend_err)?;
+			if data_only {
+				self.inner.sync_data().map_err(backend_err)?;
+			} else {
+				self.inner.sync_all().map_err(backend_err)?;
+			}
 		}
 		Ok(())
 	}

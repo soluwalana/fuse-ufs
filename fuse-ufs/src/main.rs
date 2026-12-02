@@ -36,6 +36,8 @@ mod fuse2;
 
 struct Fs {
 	ufs:   Ufs<File>,
+	#[cfg(feature = "fuse3")]
+	clean_shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	// None = noatime, Some(false) = relatime, Some(true) = strict atime.
 	atime: Option<bool>,
 }
@@ -67,8 +69,12 @@ fn main() -> Result<()> {
 			_ => {}
 		}
 	}
+	#[cfg(feature = "fuse3")]
+	let clean_shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 	let fs = Fs {
 		ufs: Ufs::open(&cli.device, rw)?,
+		#[cfg(feature = "fuse3")]
+		clean_shutdown: clean_shutdown.clone(),
 		atime,
 	};
 
@@ -93,6 +99,11 @@ fn main() -> Result<()> {
 			} else {
 				daemon(false, false)?;
 				fuser::mount2(fs, mp, &opts)?;
+			}
+			// FUSE DESTROY cannot return an errno. Do not silently return
+			// success from the daemon if its final sync failed.
+			if rw && !clean_shutdown.load(std::sync::atomic::Ordering::Acquire) {
+				anyhow::bail!("writable filesystem did not complete clean shutdown");
 			}
 		} else if #[cfg(feature = "fuse2")] {
 			fuse2rs::mount(mp, fs, opts)?;

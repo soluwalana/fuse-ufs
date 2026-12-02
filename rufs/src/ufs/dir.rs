@@ -590,7 +590,7 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	// Validate a new name before allocating any inode or directory storage.
-	fn dir_require_absent(&mut self, dinr: InodeNum, name: &OsStr) -> IoResult<()> {
+	pub(super) fn dir_require_absent(&mut self, dinr: InodeNum, name: &OsStr) -> IoResult<()> {
 		check_name_is_legal(name.as_encoded_bytes(), false)?;
 		let parent = self.read_inode(dinr)?;
 		parent.assert_dir()?;
@@ -618,8 +618,12 @@ impl<R: Backend> Ufs<R> {
 		if ino.nlink == u16::MAX {
 			return Err(err!(EMLINK));
 		}
-		self.dir_newlink(dinr, inr, name, ino.kind())?;
+		// Persist the increment before a second name can reference the
+		// inode. On ENOSPC undo the unpublished link count.
 		self.inode_bump(inr)?;
+		if let Err(e) = self.dir_newlink(dinr, inr, name, ino.kind()) {
+			return self.rollback_new_inode(inr, 1, e);
+		}
 		self.inode_attr(inr)
 	}
 
@@ -700,6 +704,8 @@ impl<R: Backend> Ufs<R> {
 			// ENOSPC does not lose the source name.
 			self.dir_newlink(d_dinr, inr, d_name, kind)?;
 		}
+		// The new name must survive a crash before the old name can vanish.
+		self.ordering_barrier()?;
 		self.dir_unlink(s_dinr, s_name)?;
 		if cross_parent {
 			self.dir_retarget(inr, OsStr::new(".."), s_dinr, d_dinr, InodeType::Directory)?;
@@ -733,7 +739,7 @@ impl<R: Backend> Ufs<R> {
 
 	// No directory entry was published on an ordinary ENOSPC. Reclaim
 	// the new inode; for uncertain I/O failures do not guess at ownership.
-	fn rollback_new_inode<T>(&mut self, inr: InodeNum, links: u16, e: IoError) -> IoResult<T> {
+	pub(super) fn rollback_new_inode<T>(&mut self, inr: InodeNum, links: u16, e: IoError) -> IoResult<T> {
 		if e.raw_os_error() == Some(libc::ENOSPC) {
 			for _ in 0..links {
 				if let Err(rollback) = self.inode_free(inr) {
