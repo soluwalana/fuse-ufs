@@ -257,6 +257,59 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
+	// Grow the old direct EOF block before publishing a larger inode size.
+	// Only the last direct block can be fragment-sized; holes stay holes.
+	pub(super) fn inode_grow(
+		&mut self,
+		inr: InodeNum,
+		ino: &mut Inode,
+		new_size: u64,
+	) -> IoResult<()> {
+		let bs = self.superblock.bsize as u64;
+		let fs = self.superblock.fsize as u64;
+		let old_size = ino.size;
+		let lbn = old_size / bs;
+		let used = old_size % bs;
+		let mut release = None;
+		if used != 0 && lbn < UFS_NDADDR as u64
+			&& matches!(ino.data, InodeData::Blocks(_))
+			&& let Some(block) = self.inode_resolve_block(inr, ino, lbn)?
+		{
+			let old_alloc = used.next_multiple_of(fs);
+			let new_alloc = (new_size - lbn * bs).min(bs).next_multiple_of(fs);
+			let old_bno = block.get();
+			let extra = (new_alloc - old_alloc) / STAT_BLKSIZE;
+			let new_blocks = ino.blocks.checked_add(extra).ok_or_else(|| err!(EIO))?;
+			if new_alloc == old_alloc
+				|| self.blk_expand_fragments(old_bno, old_alloc, new_alloc)?
+			{
+				self.file.write_at(
+					old_bno * fs + used,
+					&vec![0; (new_alloc - used) as usize],
+				)?;
+			} else {
+				// Copy only the live bytes; never read adjacent fragments.
+				let mut data = vec![0; new_alloc as usize];
+				self.file.read_at(old_bno * fs, &mut data[..used as usize])?;
+				let (new_block, _) = self.blk_alloc(new_alloc)?;
+				self.file.write_at(new_block.get() * fs, &data)?;
+				let InodeData::Blocks(blocks) = &mut ino.data else {
+					return Err(err!(EIO));
+				};
+				blocks.direct[lbn as usize] = new_block.get() as i64;
+				release = Some((old_bno, old_alloc));
+			}
+			ino.blocks = new_blocks;
+		}
+		ino.size = new_size;
+		self.write_inode(inr, ino)?;
+		// Publish the replacement pointer before making the old run reusable.
+		if let Some((bno, size)) = release {
+			self.blk_free(bno, size)?;
+		}
+		Ok(())
+	}
+
 	fn inode_shrink(&mut self, ino: &mut Inode, new_size: u64) -> IoResult<()> {
 		let (begin_indir1, begin_indir2, begin_indir3, _) = self.inode_data_zones();
 		let sb = &self.superblock;
@@ -345,7 +398,7 @@ impl<R: Backend> Ufs<R> {
 
 		self.inode_free_l2(ino, replace(&mut iblocks.indirect[1], 0) as u64, &mut block)?;
 
-		if blocks >= begin_indir1 {
+		if blocks > begin_indir1 && iblocks.indirect[0] != 0 {
 			let used = blocks - begin_indir1;
 			self.read_pblock(iblocks.indirect[0] as u64, &mut block)?;
 
@@ -374,6 +427,21 @@ impl<R: Backend> Ufs<R> {
 			self.inode_free_block(ino, bno, size as u64)?;
 		}
 
+		// A retained direct EOF block must have exactly its new fragment count.
+		// Otherwise a subsequent growth could claim space still owned by it.
+		let used = new_size % bs;
+		let lbn = new_size / bs;
+		if used != 0 && lbn < UFS_NDADDR as u64 {
+			let bno = iblocks.direct[lbn as usize] as u64;
+			if bno != 0 {
+				let old_alloc = self.inode_get_block_size(ino, lbn)? as u64;
+				let new_alloc = used.next_multiple_of(fs);
+				self.file.write_at(bno * fs + used, &vec![0; (new_alloc - used) as usize])?;
+				if new_alloc < old_alloc {
+					self.inode_free_block(ino, bno + new_alloc / fs, old_alloc - new_alloc)?;
+				}
+			}
+		}
 		ino.data = InodeData::Blocks(iblocks);
 		Ok(())
 	}
@@ -385,6 +453,9 @@ impl<R: Backend> Ufs<R> {
 		let mut ino = self.read_inode(inr)?;
 		let old_size = ino.size;
 
+		if new_size > old_size {
+			return self.inode_grow(inr, &mut ino, new_size);
+		}
 		if new_size < old_size {
 			self.inode_shrink(&mut ino, new_size)?;
 		}
@@ -634,4 +705,108 @@ fn indirect_allocation_accounting_persists() {
 		.unwrap();
 	assert_eq!(&bitmap[..8], &[0; 8]);
 	assert_eq!(&bitmap[8..], &[0xff; 24]);
+}
+
+#[cfg(test)]
+#[test]
+fn fragment_growth_relocation_and_reclamation() {
+	use crate::ufs::testfs::{image, put_inode, superblock};
+
+	let mut sb = superblock();
+	let bs = sb.bsize as u64;
+	let fs = sb.fsize as u64;
+	let sectors = fs / STAT_BLKSIZE;
+	let first = InodeNum::ROOT;
+	let second = unsafe { InodeNum::new(3) };
+	let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
+	ino.nlink = 1;
+	sb.cstotal.nbfree = 4;
+	let mut img = image(&sb);
+	put_inode(&mut img, first, &ino);
+	put_inode(&mut img, second, &ino);
+	let cgo = sb.cblkno as u64 * fs;
+	let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), Config::little())
+		.decode()
+		.unwrap();
+	cg.magic = CG_MAGIC;
+	cg.ndblk = sb.fpg as u32;
+	cg.cs.nbfree = 4;
+	cg.freeoff = 1024;
+	let bitmap_off = cgo + u64::from(cg.freeoff);
+	let mut d = Decoder::new(Cursor::new(&mut img[..]), Config::little());
+	d.encode_at(cgo, &cg).unwrap();
+	for bno in [64u64, 72, 80, 88] {
+		d.encode_at(bitmap_off + bno / 8, &0xffu8).unwrap();
+	}
+	// Stale on-disk contents must never become visible when files grow.
+	img[(64 * fs) as usize..(96 * fs) as usize].fill(0xa5);
+	let mut ufs = Ufs {
+		file:       Decoder::new(
+			BlockReader::new(Cursor::new(img), fs as usize, true),
+			Config::little(),
+		),
+		superblock: sb,
+	};
+
+	let check = |ufs: &mut Ufs<Cursor<Vec<u8>>>, inr, blocks, bno| {
+		let ino = ufs.read_inode(inr).unwrap();
+		assert_eq!(ino.blocks, blocks * sectors);
+		assert_eq!(ufs.inode_resolve_block(inr, &ino, 0).unwrap().unwrap().get(), bno);
+	};
+	ufs.inode_write(first, 0, b"abc").unwrap();
+	check(&mut ufs, first, 1, 64);
+	assert_eq!(ufs.superblock.cstotal.nbfree, 3);
+	assert_eq!(ufs.superblock.cstotal.nffree, 7);
+	ufs.inode_write(first, fs, b"d").unwrap();
+	check(&mut ufs, first, 2, 64);
+	assert_eq!(ufs.superblock.cstotal.nffree, 6);
+	ufs.inode_write(second, 0, b"neighbor").unwrap();
+	check(&mut ufs, second, 1, 66);
+	assert_eq!(ufs.superblock.cstotal.nffree, 5);
+
+	// A neighbor prevents in-place growth, forcing relocation within a block.
+	ufs.inode_write(first, 2 * fs, b"e").unwrap();
+	check(&mut ufs, first, 3, 67);
+	let mut expected = vec![0; (2 * fs + 1) as usize];
+	expected[..3].copy_from_slice(b"abc");
+	expected[fs as usize] = b'd';
+	expected[(2 * fs) as usize] = b'e';
+	let mut readback = vec![0; expected.len()];
+	ufs.inode_read(first, 0, &mut readback).unwrap();
+	assert_eq!(readback, expected);
+
+	// Growth past the EOF block promotes it to an aligned full block.
+	ufs.inode_truncate(first, bs + 1).unwrap();
+	check(&mut ufs, first, 8, 72);
+	let mut readback = vec![0xff; (bs + 1) as usize];
+	expected.resize(readback.len(), 0);
+	ufs.inode_read(first, 0, &mut readback).unwrap();
+	assert_eq!(readback, expected);
+	let mut neighbor = [0; 8];
+	ufs.inode_read(second, 0, &mut neighbor).unwrap();
+	assert_eq!(&neighbor, b"neighbor");
+
+	// Shrinking a full direct block to a fragment releases its suffix.
+	ufs.inode_truncate(first, 3).unwrap();
+	check(&mut ufs, first, 1, 72);
+	ufs.inode_truncate(first, fs).unwrap();
+	let mut readback = vec![0xff; fs as usize];
+	ufs.inode_read(first, 0, &mut readback).unwrap();
+	assert_eq!(&readback[..3], b"abc");
+	assert!(readback[3..].iter().all(|&v| v == 0));
+	ufs.inode_truncate(first, 0).unwrap();
+	ufs.inode_truncate(second, 0).unwrap();
+	assert_eq!(ufs.read_inode(first).unwrap().blocks, 0);
+	assert_eq!(ufs.read_inode(second).unwrap().blocks, 0);
+	assert_eq!(ufs.superblock.cstotal.nbfree, 4);
+	assert_eq!(ufs.superblock.cstotal.nffree, 0);
+	let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+	assert_eq!(cg.cs.nbfree, 4);
+	assert_eq!(cg.cs.nffree, 0);
+	assert_eq!(cg.frsum, [0; MAXFRAG]);
+	let mut bitmap = [0; 32];
+	ufs.file.read_at(bitmap_off, &mut bitmap).unwrap();
+	assert_eq!(&bitmap[..8], &[0; 8]);
+	assert_eq!(&bitmap[8..12], &[0xff; 4]);
+	assert_eq!(&bitmap[12..], &[0; 20]);
 }

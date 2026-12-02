@@ -85,6 +85,29 @@ fn fragment_address_alignment() {
 	assert!(!valid_free_extent(8192, 0, 8192, 65536, 8));
 }
 
+// Find a run in an already fragmented block, leaving intact full blocks alone.
+fn find_free_fragments(bitmap: &[u8], ndblk: u64, frag: u64, count: u64) -> Option<u64> {
+	let full = ((1u16 << frag) - 1) as u8;
+	for start in (0..ndblk).step_by(frag as usize) {
+		let width = (ndblk - start).min(frag);
+		if width < count {
+			continue;
+		}
+		let bits = (bitmap[(start / 8) as usize] >> (start % 8))
+			& (((1u16 << width) - 1) as u8);
+		if bits == full {
+			continue;
+		}
+		for off in 0..=width - count {
+			let mask = (((1u16 << count) - 1) << off) as u8;
+			if bits & mask == mask {
+				return Some(start + off);
+			}
+		}
+	}
+	None
+}
+
 impl<R: Backend> Ufs<R> {
 	/// See /sys/ufs/ffs/ffs_subr.c: ffs_isblock()
 	fn cg_isfreeblock(&mut self, cgo: u64, cg: &CylGroup, bno: u64) -> IoResult<bool> {
@@ -349,20 +372,122 @@ impl<R: Backend> Ufs<R> {
 		Ok(bno)
 	}
 
+	// Claim free fragments within an already partially allocated block.
+	// No bitmap or count changes are made if the requested run is occupied.
+	fn blk_claim_fragments(&mut self, bno: u64, count: u64) -> IoResult<bool> {
+		self.assert_rw()?;
+		let frag = self.superblock.frag as u64;
+		let fpg = self.superblock.fpg as u64;
+		let size = self.superblock.size as u64;
+		if bno == 0 || count == 0 || count >= frag || bno >= size
+			|| count > size - bno || bno % frag + count > frag
+		{
+			return Err(err!(EIO));
+		}
+		let cgi = bno / fpg;
+		if cgi >= self.superblock.ncg as u64 {
+			return Err(err!(EIO));
+		}
+		let cgo = self.cg_addr(cgi);
+		let mut cg: CylGroup = self.file.decode_at(cgo)?;
+		let local = bno % fpg;
+		let start = local / frag * frag;
+		let ndblk = cg.ndblk as u64;
+		if cg.magic != CG_MAGIC || ndblk > fpg || local + count > ndblk
+			|| u64::from(cg.freeoff) + ndblk.div_ceil(8) > self.superblock.bsize as u64
+		{
+			return Err(err!(EIO));
+		}
+		let mut before = 0u8;
+		for off in 0..frag.min(ndblk - start) {
+			if self.cg_isfreefrag(cgo, &cg, start + off)? {
+				before |= 1 << off;
+			}
+		}
+		let mask = (((1u16 << count) - 1) << (local % frag)) as u8;
+		if before & mask != mask || before == ((1u16 << frag) - 1) as u8 {
+			return Ok(false);
+		}
+		let after = before & !mask;
+		let old_runs = fragment_runs(before, frag as usize);
+		let new_runs = fragment_runs(after, frag as usize);
+		for n in 1..frag as usize {
+			cg.frsum[n] = cg.frsum[n]
+				.checked_sub(old_runs[n])
+				.and_then(|v| v.checked_add(new_runs[n]))
+				.ok_or_else(|| err!(EIO))?;
+		}
+		if cg.cs.nffree < count as i32 || self.superblock.cstotal.nffree < count as i64 {
+			return Err(err!(EIO));
+		}
+		for off in 0..count {
+			self.cg_setfrag(cgo, &cg, local + off, false)?;
+		}
+		cg.cs.nffree -= count as i32;
+		self.file.encode_at(cgo, &cg)?;
+		self.update_sb(|sb| sb.cstotal.nffree -= count as i64)?;
+		Ok(true)
+	}
+
+	// Try extending a direct fragment run without moving the file data.
+	pub(super) fn blk_expand_fragments(
+		&mut self,
+		bno: u64,
+		old_size: u64,
+		new_size: u64,
+	) -> IoResult<bool> {
+		let fs = self.superblock.fsize as u64;
+		let bs = self.superblock.bsize as u64;
+		let frag = self.superblock.frag as u64;
+		if new_size <= old_size || !valid_free_extent(bno, old_size, fs, bs, frag) {
+			return Err(err!(EINVAL));
+		}
+		if !valid_free_extent(bno, new_size, fs, bs, frag) {
+			return Ok(false);
+		}
+		self.blk_claim_fragments(bno + old_size / fs, (new_size - old_size) / fs)
+	}
+
 	pub(super) fn blk_alloc(&mut self, size: u64) -> IoResult<(NonZeroU64, u64)> {
 		self.assert_rw()?;
+		let fs = self.superblock.fsize as u64;
+		let bs = self.superblock.bsize as u64;
+		let frag = self.superblock.frag as u64;
+		let fpg = self.superblock.fpg as u64;
+		let ncg = self.superblock.ncg as u64;
+		if size == 0 || size > bs || !size.is_multiple_of(fs) {
+			return Err(err!(EINVAL));
+		}
 
-		let sb = &self.superblock;
-		let fsize = sb.fsize as u64;
-		let bsize = sb.bsize as u64;
+		if size < bs {
+			let count = size / fs;
+			for cgi in 0..ncg {
+				let cgo = self.cg_addr(cgi);
+				let cg: CylGroup = self.file.decode_at(cgo)?;
+				let ndblk = cg.ndblk as u64;
+				if cg.magic != CG_MAGIC || ndblk > fpg
+					|| u64::from(cg.freeoff) + ndblk.div_ceil(8) > bs
+				{
+					return Err(err!(EIO));
+				}
+				if cg.cs.nffree < count as i32 {
+					continue;
+				}
+				let mut bitmap = vec![0; ndblk.div_ceil(8) as usize];
+				self.file.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
+				if let Some(local) = find_free_fragments(&bitmap, ndblk, frag, count) {
+					let bno = cgi * fpg + local;
+					let block = NonZeroU64::new(bno).ok_or_else(|| err!(EIO))?;
+					if !self.blk_claim_fragments(bno, count)? {
+						return Err(err!(EIO));
+					}
+					return Ok((block, size));
+				}
+			}
+		}
 
-		assert!(size > 0);
-		assert!(size <= bsize);
-		assert!(size.is_multiple_of(fsize));
-
-		// for now only allocate full blocks
-		let blk = self.blk_alloc_full()?;
-		Ok((blk, bsize))
+		// If no partial run fits, split a full block (or keep it whole).
+		Ok((self.blk_alloc_extent(size)?, size))
 	}
 
 	pub(super) fn blk_alloc_full_zeroed(&mut self) -> IoResult<NonZeroU64> {
