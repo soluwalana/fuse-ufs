@@ -23,7 +23,12 @@ fn decode_attributes(area: &[u8], config: Config) -> IoResult<Vec<Attribute>> {
 		if tail.len() >= 4 && tail[..4] == [0; 4] && tail.iter().all(|&b| b == 0) {
 			break;
 		}
-		let hdr: ExtattrHeader = Decoder::new(Cursor::new(tail), config).decode()?;
+		if tail.len() < 7 {
+			return Err(err!(EIO));
+		}
+		let hdr: ExtattrHeader = Decoder::new(Cursor::new(tail), config)
+			.decode()
+			.map_err(|_| err!(EIO))?;
 		let len = hdr.len as usize;
 		let namesz = hdr.namelen as usize;
 		let value_start = (7 + namesz).next_multiple_of(8);
@@ -53,14 +58,20 @@ fn decode_attributes(area: &[u8], config: Config) -> IoResult<Vec<Attribute>> {
 
 fn encode_attributes(attrs: &[Attribute], config: Config, limit: usize) -> IoResult<Vec<u8>> {
 	let mut area = Vec::new();
+	let mut seen = HashSet::new();
 	for a in attrs {
+		if a.name.is_empty() || a.name.len() > UFS_EXTATTR_MAXNAMELEN ||
+			a.name.contains(&0) || !seen.insert((a.namespace, a.name.as_slice()))
+		{
+			return Err(err!(EINVAL));
+		}
 		let header = (7 + a.name.len()).next_multiple_of(8);
 		let pad = (8 - a.value.len() % 8) % 8;
 		let len = header
 			.checked_add(a.value.len())
 			.and_then(|n| n.checked_add(pad))
 			.ok_or_else(|| err!(E2BIG))?;
-		if len > limit - area.len() || a.name.is_empty() || a.name.len() > UFS_EXTATTR_MAXNAMELEN {
+		if len > limit.saturating_sub(area.len()) || len > u32::MAX as usize {
 			return Err(err!(E2BIG));
 		}
 		let mut record = vec![0u8; len];
@@ -167,7 +178,7 @@ impl<R: Backend> Ufs<R> {
 		let frag = self.superblock.frag as u64;
 		let mut remaining = ino.extsize as u64;
 		let mut out: Vec<(u64, u64)> = Vec::new();
-		if remaining > bs * UFS_NXADDR as u64 {
+		if remaining > bs * UFS_NXADDR as u64 || !remaining.is_multiple_of(8) {
 			return Err(err!(EIO));
 		}
 		for &ptr in &ino.extb {
@@ -183,6 +194,30 @@ impl<R: Backend> Ufs<R> {
 				return Err(err!(EIO));
 			}
 			let bno = self.check_blkno(inr, ptr as u64, count)?;
+			let sb = &self.superblock;
+			let local = bno % sb.fpg as u64;
+			let reserved_start = if bno < sb.fpg as u64 { 0 } else { sb.sblkno as u64 };
+			if local < sb.dblkno as u64 && local + count > reserved_start {
+				return Err(err!(EIO));
+			}
+			// Reject overlaps with this inode's direct data or indirect roots.
+			// Device numbers and inline symlinks do not contain data pointers.
+			if ino.has_data() {
+				if let InodeData::Blocks(blocks) = &ino.data {
+					let (full, tail) = ino.size(bs, fs);
+					for (i, &data) in blocks.direct.iter().enumerate() {
+						let n = if (i as u64) < full { frag } else if i as u64 == full { tail } else { 0 };
+						if data > 0 && n != 0 && bno < data as u64 + n && (data as u64) < bno + count {
+							return Err(err!(EIO));
+						}
+					}
+					for &root in &blocks.indirect {
+						if root > 0 && bno < root as u64 + frag && (root as u64) < bno + count {
+							return Err(err!(EIO));
+						}
+					}
+				}
+			}
 			if out
 				.iter()
 				.any(|&(start, size)| bno < start + size / fs && start < bno + count)
@@ -191,6 +226,9 @@ impl<R: Backend> Ufs<R> {
 			}
 			out.push((bno, count * fs));
 			remaining -= n;
+		}
+		if remaining != 0 {
+			return Err(err!(EIO));
 		}
 		Ok(out)
 	}
@@ -204,6 +242,9 @@ impl<R: Backend> Ufs<R> {
 			let n = (size as usize).min(area.len() - offset);
 			self.file.read_at(bno * fs, &mut area[offset..offset + n])?;
 			offset += n;
+		}
+		if offset != area.len() {
+			return Err(err!(EIO));
 		}
 		decode_attributes(&area, self.file.config())
 	}
@@ -273,6 +314,9 @@ impl<R: Backend> Ufs<R> {
 	) -> IoResult<()> {
 		self.assert_rw()?;
 		let name = user_name(name)?;
+		if value.len() > self.superblock.bsize as usize * UFS_NXADDR {
+			return Err(err!(E2BIG));
+		}
 		if create && replace {
 			return Err(err!(EINVAL));
 		}
@@ -454,4 +498,36 @@ mod t {
 		assert_eq!(list(254), Ok(Vec::new()));
 		assert_eq!(list(255), Err(Some(libc::EIO)));
 	}
+	#[test]
+	fn malformed_native_records_and_extent_aliases() {
+		for config in [Config::little(), Config::big()] {
+			let attrs = [Attribute { namespace: 1, name: b"test".to_vec(), value: vec![1] }];
+			let valid = encode_attributes(&attrs, config, 4096).unwrap();
+			for n in 1..7 {
+				assert_eq!(decode_attributes(&valid[..n], config).unwrap_err().raw_os_error(), Some(libc::EIO));
+			}
+			let mut malformed = valid.clone();
+			malformed[7] = 0;
+			assert_eq!(decode_attributes(&malformed, config).unwrap_err().raw_os_error(), Some(libc::EIO));
+			let bad = [Attribute { namespace: 1, name: b"a\0b".to_vec(), value: vec![] }];
+			assert_eq!(encode_attributes(&bad, config, 4096).unwrap_err().raw_os_error(), Some(libc::EINVAL));
+
+			let sb = superblock();
+			let ufs = open(image(&sb)).unwrap();
+			let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, sb.bsize as u32);
+			ino.extsize = 16;
+			ino.extb[0] = 32; // cylinder group metadata
+			assert!(ufs.xattr_extents(InodeNum::ROOT, &ino).is_err());
+			ino.extb[0] = 64;
+			ino.size = 1;
+			let InodeData::Blocks(blocks) = &mut ino.data else { unreachable!() };
+			blocks.direct[0] = 64;
+			assert!(ufs.xattr_extents(InodeNum::ROOT, &ino).is_err());
+			ino.extb[0] = 65;
+			assert_eq!(ufs.xattr_extents(InodeNum::ROOT, &ino).unwrap(), vec![(65, 4096)]);
+			ino.extsize = 15;
+			assert!(ufs.xattr_extents(InodeNum::ROOT, &ino).is_err());
+		}
+	}
+
 }
