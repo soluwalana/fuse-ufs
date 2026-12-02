@@ -46,3 +46,12 @@ Journaled soft updates, snapshots and dirty images are still rejected. File
 backed writes require an active dirty-marked write session; FUSE2 mounts are
 read-only until lifecycle parity is implemented. Arbitrary I/O failures after
 mutation fail the session rather than claiming a successful clean unmount.
+
+## Fault injection and randomized mutation coverage
+
+The core test suite includes seeded sparse write/truncate sequences checked
+against a byte-vector reference model, simulated loss of a file-backed write
+session, and injected backend write failures at selected physical-write
+boundaries. These tests do not model arbitrary sector tearing, disk-cache
+reordering, or successful recovery by native fsck; those require independent
+native and device-level testing.

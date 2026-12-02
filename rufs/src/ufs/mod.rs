@@ -15,6 +15,8 @@ mod ialloc;
 mod inode;
 mod symlink;
 mod xattr;
+#[cfg(test)]
+mod recovery_tests;
 
 use crate::{
 	blockreader::{Backend, BlockReader},
@@ -941,7 +943,7 @@ mod t {
 	}
 
 	#[test]
-	fn interrupted_accounting_is_detected_even_with_valid_hashes() {
+	fn interrupted_accounting_is_detected_across_summary_copies() {
 		for config in [Config::little(), Config::big()] {
 			let mut sb = superblock();
 			sb.csaddr = 56;
