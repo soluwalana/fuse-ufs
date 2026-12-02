@@ -25,7 +25,7 @@ fn decode_attributes(area: &[u8], config: Config) -> IoResult<Vec<Attribute>> {
 		let pad = hdr.contentpadlen as usize;
 		if namesz == 0
 			|| namesz > UFS_EXTATTR_MAXNAMELEN
-			|| len % 8 != 0
+			|| !len.is_multiple_of(8)
 			|| len > tail.len()
 			|| pad >= 8
 			|| len < value_start + pad
