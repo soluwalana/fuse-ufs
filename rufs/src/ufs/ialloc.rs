@@ -1032,7 +1032,9 @@ impl<R: Backend> Ufs<R> {
 			} else {
 				blocks.indirect[root] = child as i64;
 			}
-			log::debug!("ordered append initialized {missing} detached indirect tables at offset {offset}");
+			log::debug!(
+				"ordered append initialized {missing} detached indirect tables at offset {offset}"
+			);
 		}
 		self.file.inner_mut().stage_publish();
 		ino.data = InodeData::Blocks(blocks);

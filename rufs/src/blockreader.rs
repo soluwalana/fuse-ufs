@@ -25,10 +25,10 @@ fn backend_err(e: io::Error) -> io::Error {
 // a publication page must never be sent to the backend in phase one.
 #[derive(Default)]
 struct WriteEpoch {
-	pos:        u64,
-	publishing: bool,
-	prepare:    BTreeMap<u64, Vec<u8>>,
-	publish:    BTreeMap<u64, Vec<u8>>,
+	pos:             u64,
+	publishing:      bool,
+	prepare:         BTreeMap<u64, Vec<u8>>,
+	publish:         BTreeMap<u64, Vec<u8>>,
 	// Newly allocated indirect tables cannot be reached from the backing
 	// image until this epoch publishes its existing-parent/inode links.
 	detached_tables: BTreeSet<u64>,
@@ -307,7 +307,9 @@ impl<T: Backend> BlockReader<T> {
 	/// True only for a table created by the active epoch, never a frozen
 	/// predecessor. All predecessor publications finish before our I/O.
 	pub(crate) fn is_detached_table(&self, pos: u64) -> bool {
-		self.staged.as_ref().is_some_and(|epoch| epoch.detached_tables.contains(&pos))
+		self.staged
+			.as_ref()
+			.is_some_and(|epoch| epoch.detached_tables.contains(&pos))
 	}
 
 	fn load_staged_page(&mut self, start: u64) -> IoResult<()> {

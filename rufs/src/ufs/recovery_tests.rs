@@ -574,16 +574,16 @@ fn ordered_indirect_growth_crosses_leaf_and_root_boundaries_without_draining() {
 			let bytes = Rc::new(RefCell::new(img));
 			let writes = Rc::new(Cell::new(0));
 			let disk = FaultDisk {
-				bytes: bytes.clone(),
-				pos: 0,
+				bytes:  bytes.clone(),
+				pos:    0,
 				writes: writes.clone(),
-				limit: usize::MAX,
+				limit:  usize::MAX,
 			};
 			let mut ufs = Ufs {
-				profile: Profile::Ufs2,
-				session: Default::default(),
-				pins: Default::default(),
-				file: Decoder::new(BlockReader::new(disk, fs, true), config),
+				profile:    Profile::Ufs2,
+				session:    Default::default(),
+				pins:       Default::default(),
+				file:       Decoder::new(BlockReader::new(disk, fs, true), config),
 				superblock: sb,
 			};
 			ufs.set_writeback_limit(128 * 1024 * 1024).unwrap();
@@ -594,10 +594,17 @@ fn ordered_indirect_growth_crosses_leaf_and_root_boundaries_without_draining() {
 			let mut payload = vec![1; 3 * bs];
 			payload[bs..2 * bs].fill(2);
 			payload[2 * bs..].fill(3);
-			assert_eq!(ufs.inode_write(inr, offset, &payload).unwrap(), payload.len());
+			assert_eq!(
+				ufs.inode_write(inr, offset, &payload).unwrap(),
+				payload.len()
+			);
 			// Update the newly detached leaf in a later request as well.
 			let tail = vec![4; bs];
-			assert_eq!(ufs.inode_write(inr, offset + payload.len() as u64, &tail).unwrap(), bs);
+			assert_eq!(
+				ufs.inode_write(inr, offset + payload.len() as u64, &tail)
+					.unwrap(),
+				bs
+			);
 			payload.extend_from_slice(&tail);
 			assert_eq!(writes.get(), before);
 			assert_eq!(*bytes.borrow(), snapshot);
@@ -635,10 +642,10 @@ fn ordered_indirect_growth_enospc_rolls_back_unreachable_tables() {
 			d.write_at(cgo + 1032, &[0; 24]).unwrap();
 			d.write_at(cgo + 1032, &vec![0xff; free as usize]).unwrap();
 			let mut ufs = Ufs {
-				profile: Profile::Ufs2,
-				session: Default::default(),
-				pins: Default::default(),
-				file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+				profile:    Profile::Ufs2,
+				session:    Default::default(),
+				pins:       Default::default(),
+				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 				superblock: sb,
 			};
 			ufs.set_writeback_limit(128 * 1024 * 1024).unwrap();
@@ -647,7 +654,12 @@ fn ordered_indirect_growth_enospc_rolls_back_unreachable_tables() {
 			ufs.inode_truncate(inr, offset).unwrap();
 			// A new triple-indirect path needs three tables and one data
 			// block. Fail both during reservation and after all tables.
-			assert_eq!(ufs.inode_write(inr, offset, &vec![1; bs]).unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+			assert_eq!(
+				ufs.inode_write(inr, offset, &vec![1; bs])
+					.unwrap_err()
+					.raw_os_error(),
+				Some(libc::ENOSPC)
+			);
 			assert_eq!(ufs.superblock.cstotal.nbfree, i64::from(free));
 			let ino = ufs.read_inode(inr).unwrap();
 			assert_eq!(ino.size, offset);
@@ -679,7 +691,8 @@ fn detached_indirect_growth_across_async_epochs_is_readable_after_sync() {
 		let mut expected = Vec::new();
 		for k in 1..=8u8 {
 			let data = vec![k; bs];
-			ufs.inode_write(inr, offset + expected.len() as u64, &data).unwrap();
+			ufs.inode_write(inr, offset + expected.len() as u64, &data)
+				.unwrap();
 			expected.extend_from_slice(&data);
 			let mut out = vec![0; expected.len()];
 			assert_eq!(ufs.inode_read(inr, offset, &mut out).unwrap(), out.len());
