@@ -224,20 +224,46 @@ fn harness_rw(img: &Path) -> Harness {
 }
 
 fn umount(path: &Path) -> Result<Output, Error> {
-	cfg_if! {
+	let mut cmd = cfg_if! {
 		if #[cfg(target_os = "openbsd")] {
-			sudo("umount").arg(path).output()
+			sudo("umount")
 		} else if #[cfg(all(target_os = "linux", target_env = "musl"))] {
-			Command::new("fusermount3").arg("-u").arg(path).output()
+			let mut cmd = Command::new("fusermount3");
+			cmd.arg("-u");
+			cmd
 		} else {
-			Command::new("umount").arg(path).output()
+			Command::new("umount")
 		}
+	};
+	cmd.env("LC_ALL", "C").arg(path).output()
+}
+
+fn unmount_is_busy(message: &str) -> bool {
+	let message = message.to_ascii_lowercase();
+	message.contains("device busy") ||
+		message.contains("target is busy") ||
+		message.contains("device or resource busy") ||
+		message.contains("resource busy")
+}
+
+#[test]
+fn unmount_busy_diagnostics() {
+	for message in [
+		"umount: /tmp/test: target is busy.",
+		"fusermount3: failed to unmount /tmp/test: Device or resource busy",
+		"umount: /tmp/test: Device busy",
+		"umount: /tmp/test: Resource busy",
+	] {
+		assert!(unmount_is_busy(message));
 	}
+	assert!(!unmount_is_busy("umount: /tmp/test: Operation not permitted"));
+	assert!(!unmount_is_busy("umount: /tmp/test: not mounted"));
 }
 
 impl Drop for Harness {
 	#[allow(clippy::if_same_then_else)]
 	fn drop(&mut self) {
+		let deadline = Instant::now() + Duration::from_secs(5);
 		loop {
 			match umount(self.d.path()) {
 				Err(e) => {
@@ -255,8 +281,9 @@ impl Drop for Harness {
 					} else if errmsg.contains("not a file system root directory") {
 						// The daemon probably crashed.
 						break;
-					} else if errmsg.contains("Device busy") {
-						println!("{errmsg}");
+					} else if unmount_is_busy(&errmsg) && Instant::now() < deadline {
+						// A recently closed file or concurrent kernel request may
+						// temporarily keep the mount busy. Retry a normal unmount.
 					} else {
 						if std::thread::panicking() {
 							// Can't double panic
