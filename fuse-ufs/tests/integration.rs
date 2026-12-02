@@ -421,6 +421,7 @@ fn native_fsck(_img: &Path, _stage: &str) -> Result<(), String> {
 	Ok(())
 }
 
+#[cfg(feature = "fuse3")]
 fn harness_rw(img: &Path) -> Harness {
 	let stem = img.file_stem().unwrap().to_string_lossy();
 	let suffix = rand_str(6);
@@ -569,6 +570,7 @@ impl Drop for Harness {
 #[case::be(harness(GOLDEN_BE.as_path(), false))]
 fn all_images(harness: Harness) {}
 
+#[cfg(feature = "fuse3")]
 #[template]
 #[rstest]
 #[case::le(harness_rw(GOLDEN_LE.as_path()))]
@@ -940,6 +942,7 @@ fn mkfile(path: &Path) -> File {
 		.unwrap()
 }
 
+#[cfg(feature = "fuse3")]
 #[apply(all_images_rw)]
 fn new_file(#[case] harness: Harness) {
 	let d = &harness.d;
@@ -949,6 +952,7 @@ fn new_file(#[case] harness: Harness) {
 	assert_eq!(std::fs::read_to_string(path).unwrap(), "Hello World");
 }
 
+#[cfg(feature = "fuse3")]
 #[apply(all_images_rw)]
 fn short_read_eof(#[case] harness: Harness) {
 	let path = harness.d.path().join("short-read");
@@ -1185,6 +1189,7 @@ fn durable_sync_and_clean_shutdown(#[case] harness: Harness) {
 	// The harness additionally verifies a clean flag after daemon exit.
 }
 
+#[cfg(feature = "fuse3")]
 #[apply(all_images_rw)]
 fn fragment_growth(#[case] harness: Harness) {
 	let d = &harness.d;
@@ -1213,6 +1218,7 @@ fn fragment_growth(#[case] harness: Harness) {
 	assert_eq!(fs::read(&neighbor).unwrap(), b"neighbor");
 }
 
+#[cfg(feature = "fuse3")]
 #[apply(all_images_rw)]
 fn sparse_write_and_growth(#[case] harness: Harness) {
 	let path = harness.d.path().join("sparse-growth");
@@ -1240,6 +1246,7 @@ fn sparse_write_and_growth(#[case] harness: Harness) {
 	assert_eq!(file.metadata().unwrap().blocks(), 0);
 }
 
+#[cfg(feature = "fuse3")]
 #[apply(all_images_rw)]
 fn new_dir(#[case] harness: Harness) {
 	let d = &harness.d;
@@ -1253,6 +1260,7 @@ fn new_dir(#[case] harness: Harness) {
 	std::fs::create_dir_all(path).unwrap();
 }
 
+#[cfg(feature = "fuse3")]
 #[apply(all_images_rw)]
 fn fatdir(#[case] harness: Harness) {
 	let d = &harness.d;
@@ -1268,6 +1276,7 @@ fn fatdir(#[case] harness: Harness) {
 }
 
 /// rm -rf mp/*
+#[cfg(feature = "fuse3")]
 #[apply(all_images_rw)]
 fn rm_rf_everything(#[case] harness: Harness) {
 	let d = &harness.d;
@@ -1283,6 +1292,7 @@ fn rm_rf_everything(#[case] harness: Harness) {
 	}
 }
 
+#[cfg(feature = "fuse3")]
 #[apply(all_images_rw)]
 fn symlink(#[case] harness: Harness) {
 	let d = &harness.d;

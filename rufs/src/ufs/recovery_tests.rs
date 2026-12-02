@@ -176,11 +176,12 @@ fn injected_write_failures_poison_session_and_preserve_dirty_marker() {
 				superblock: disk_sb,
 			};
 			let result = ufs.inode_write(InodeNum::ROOT, UFS_NDADDR as u64 * bs, b"x");
-			if result.is_err() {
-				assert_eq!(ufs.session.get(), WriteSession::Failed, "cut {limit}");
-				assert!(ufs.inode_write(InodeNum::ROOT, 0, b"bad").is_err());
-			} else {
-				assert_eq!(result.unwrap(), 1);
+			match result {
+				Err(_) => {
+					assert_eq!(ufs.session.get(), WriteSession::Failed, "cut {limit}");
+					assert!(ufs.inode_write(InodeNum::ROOT, 0, b"bad").is_err());
+				}
+				Ok(n) => assert_eq!(n, 1),
 			}
 			let data = bytes.borrow();
 			let disk: Superblock = Decoder::new(Cursor::new(data.as_slice()), config).decode_at(SBLOCK_UFS2 as u64).unwrap();

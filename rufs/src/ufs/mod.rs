@@ -296,10 +296,10 @@ impl<R: Backend> Ufs<R> {
 	fn mutation<T>(&mut self, op: impl FnOnce(&mut Self) -> IoResult<T>) -> IoResult<T> {
 		let before = self.file.inner().write_epoch();
 		let result = op(self);
-		if let Err(e) = &result {
-			if self.file.inner().write_epoch() != before && e.raw_os_error() != Some(libc::ENOSPC) {
-				self.fail_write_session();
-			}
+		if self.file.inner().write_epoch() != before &&
+			result.as_ref().is_err_and(|e| e.raw_os_error() != Some(libc::ENOSPC))
+		{
+			self.fail_write_session();
 		}
 		result
 	}
