@@ -252,3 +252,57 @@ fn batched_indirect_writes_preserve_data_and_enospc_prefix() {
 		assert_eq!(ufs.superblock.cstotal.nbfree, 24);
 	}
 }
+
+#[test]
+fn ordered_append_spans_requests_and_is_visible_before_commit() {
+	for config in [Config::little(), Config::big()] {
+		let (sb, img, cgo) = fixture(config);
+		let fs = sb.fsize as usize;
+		let bs = sb.bsize as usize;
+		let inr = InodeNum::ROOT;
+		let bytes = Rc::new(RefCell::new(img));
+		let writes = Rc::new(Cell::new(0));
+		let disk = FaultDisk { bytes: bytes.clone(), pos: 0, writes: writes.clone(), limit: usize::MAX };
+		let mut ufs = Ufs {
+			profile: Profile::Ufs2,
+			session: Default::default(),
+			pins: Default::default(),
+			file: Decoder::new(BlockReader::new(disk, fs, true), config),
+			superblock: sb,
+		};
+		ufs.set_writeback_limit(32 * 1024 * 1024).unwrap();
+		let offset = UFS_NDADDR as u64 * bs as u64;
+		// First append creates the indirect leaf synchronously.
+		ufs.inode_write(inr, offset, &vec![1; bs]).unwrap();
+		let before = writes.get();
+		let snapshot = bytes.borrow().clone();
+		for n in 2..=5u8 {
+			let off = offset + u64::from(n - 1) * bs as u64;
+			assert_eq!(ufs.inode_write(inr, off, &vec![n; bs]).unwrap(), bs);
+		}
+		assert_eq!(writes.get(), before);
+		assert_eq!(*bytes.borrow(), snapshot);
+		assert_eq!(ufs.inode_attr(inr).unwrap().size, offset + 5 * bs as u64);
+		let mut data = vec![0; 5 * bs];
+		assert_eq!(ufs.inode_read(inr, offset, &mut data).unwrap(), data.len());
+		for (idx, chunk) in data.chunks(bs).enumerate() {
+			assert!(chunk.iter().all(|&v| v == (idx + 1) as u8));
+		}
+		ufs.commit_pending().unwrap();
+		assert!(writes.get() > before);
+		assert!(!ufs.file.inner().has_staged_writes());
+		let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+		ufs.cg_check_fragments(0, &cg).unwrap();
+		assert_eq!(ufs.superblock.cstotal.nbfree, 18);
+		assert_eq!(ufs.inode_read(inr, offset, &mut data).unwrap(), data.len());
+		for (idx, chunk) in data.chunks(bs).enumerate() {
+			assert!(chunk.iter().all(|&v| v == (idx + 1) as u8));
+		}
+		// A conflicting truncate commits any pending allocations first.
+		ufs.inode_write(inr, offset + 5 * bs as u64, &vec![6; bs]).unwrap();
+		assert!(ufs.file.inner().has_staged_writes());
+		ufs.inode_truncate(inr, 0).unwrap();
+		assert!(!ufs.file.inner().has_staged_writes());
+		assert_eq!(ufs.superblock.cstotal.nbfree, 24);
+	}
+}

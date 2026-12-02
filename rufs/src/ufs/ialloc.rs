@@ -278,6 +278,7 @@ impl<R: Backend> Ufs<R> {
 
 	/// On unmount, the kernel may discard references without sending FORGET.
 	pub fn inode_drop_pins(&mut self) -> IoResult<()> {
+		self.commit_pending()?;
 		let pins = std::mem::take(&mut self.pins);
 		if self.write_enabled() {
 			for (inr, _) in pins {
@@ -846,6 +847,87 @@ impl<R: Backend> Ufs<R> {
 			self.fail_write_session();
 		}
 		result
+	}
+
+	// Only aligned regular-file EOF appends into an existing indirect
+	// leaf enter the epoch. No freeing, relocation, inode allocation, or
+	// pointer-tree creation is allowed in this path. Reads observe all
+	// staged pages, but the backing disk sees none until commit.
+	pub(super) fn try_ordered_append(
+		&mut self, inr: InodeNum, offset: u64, data: &[u8],
+	) -> IoResult<Option<usize>> {
+		self.assert_rw()?;
+		let bs = self.superblock.bsize as usize;
+		let fs = self.superblock.fsize as u64;
+		let n = self.superblock.nindir as usize;
+		let count = data.len() / bs;
+		if count == 0 || count > 32 || !data.len().is_multiple_of(bs) ||
+			!offset.is_multiple_of(bs as u64) {
+			return Ok(None);
+		}
+		let mut ino = self.read_inode(inr)?;
+		if ino.kind() != InodeType::RegularFile || offset != ino.size {
+			return Ok(None);
+		}
+		let end = offset.checked_add(data.len() as u64).ok_or_else(|| err!(EFBIG))?;
+		self.inode_check_size(end)?;
+		let InodeData::Blocks(blocks) = &ino.data else { return Ok(None); };
+		let (leaf, slot) = match self.decode_blkidx(offset / bs as u64)? {
+			InodeBlock::Direct(_) => return Ok(None),
+			InodeBlock::Indirect1(slot) => (blocks.indirect[0] as u64, slot),
+			InodeBlock::Indirect2(high, slot) => {
+				let root = blocks.indirect[1] as u64;
+				if root == 0 { return Ok(None); }
+				(self.read_pblock_entry(root, high)?, slot)
+			}
+			InodeBlock::Indirect3(high, mid, slot) => {
+				let root = blocks.indirect[2] as u64;
+				if root == 0 { return Ok(None); }
+				let middle = self.read_pblock_entry(root, high)?;
+				if middle == 0 { return Ok(None); }
+				(self.read_pblock_entry(middle, mid)?, slot)
+			}
+		};
+		if leaf == 0 || count > n - slot {
+			return Ok(None);
+		}
+		let pointer_offset = self.pblock_entry_offset(leaf, slot)?;
+		let mut old = vec![0; count * 8];
+		self.file.read_at(pointer_offset, &mut old)?;
+		if old.iter().any(|&byte| byte != 0) {
+			return Ok(None);
+		}
+		ino.blocks.checked_add(data.len() as u64 / STAT_BLKSIZE).ok_or_else(|| err!(EIO))?;
+		let little = matches!(self.file.config(), Config::Little(_));
+		self.file.inner_mut().stage_prepare()?;
+		let mut pointers = Vec::with_capacity(count * 8);
+		for chunk in data.chunks(bs) {
+			let block = match self.blk_alloc_full_inner(false) {
+				Ok(block) => block.get(),
+				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
+				Err(e) => return Err(e),
+			};
+			self.file.write_extent_at(block * fs, chunk)?;
+			let raw = if little { block.to_le_bytes() } else { block.to_be_bytes() };
+			pointers.extend_from_slice(&raw);
+		}
+		if pointers.is_empty() {
+			return Err(err!(ENOSPC));
+		}
+		let written = pointers.len() / 8 * bs;
+		self.persist_superblock()?;
+		self.file.inner_mut().stage_publish();
+		self.file.write_at(pointer_offset, &pointers)?;
+		ino.size = offset + written as u64;
+		ino.blocks += written as u64 / STAT_BLKSIZE;
+		let now = std::time::SystemTime::now();
+		ino.set_mtime(now);
+		ino.set_ctime(now);
+		self.write_inode(inr, &ino)?;
+		if self.file.inner().staged_bytes() >= self.file.inner().writeback_limit() {
+			self.commit_pending()?;
+		}
+		Ok(Some(written))
 	}
 
 	fn plan_free_block(

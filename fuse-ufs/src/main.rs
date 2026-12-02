@@ -75,10 +75,17 @@ fn main() -> Result<()> {
 	}
 	#[cfg(feature = "fuse3")]
 	let clean_shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let ufs = Ufs::open_with_profile(&cli.device, rw, match cli.profile {
+	let mut ufs = Ufs::open_with_profile(&cli.device, rw, match cli.profile {
 		cli::Profile::Ufs2 => Profile::Ufs2,
 		cli::Profile::Ps5 => Profile::Ps5,
 	})?;
+	if cli.writeback_mib != 0 && cli.options.iter().any(|opt| opt == "sync" || opt == "dirsync") {
+		anyhow::bail!("ordered writeback is incompatible with synchronous mount options");
+	}
+	ufs.set_writeback_limit(cli.writeback_mib as usize * 1024 * 1024)?;
+	if cli.writeback_mib != 0 {
+		log::warn!("experimental ordered append cache: {} MiB", cli.writeback_mib);
+	}
 	let fs = Fs {
 		ufs,
 		#[cfg(feature = "fuse3")]

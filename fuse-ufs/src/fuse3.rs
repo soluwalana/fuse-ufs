@@ -296,14 +296,18 @@ impl Filesystem for Fs {
 		offset: i64,
 		data: &[u8],
 		_write_flags: u32,
-		_flags: i32,
+		flags: i32,
 		_lock_owner: Option<u64>,
 		reply: fuser::ReplyWrite,
 	) {
 		let f = || {
 			let inr = transino(inr)?;
-			self.ufs
-				.inode_write(inr, u64::try_from(offset).map_err(|_| err!(EINVAL))?, data)
+			let written = self.ufs
+				.inode_write(inr, u64::try_from(offset).map_err(|_| err!(EINVAL))?, data)?;
+			if flags & (libc::O_SYNC | libc::O_DSYNC) != 0 {
+				self.ufs.sync_all()?;
+			}
+			Ok(written)
 		};
 
 		match run(f) {

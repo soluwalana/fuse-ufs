@@ -128,20 +128,21 @@ impl Ufs<File> {
 
 	/// Durably synchronize the entire backing filesystem device.
 	/// Ordinary sync must never mark an active filesystem clean.
-	pub fn sync_all(&self) -> IoResult<()> {
+	pub fn sync_all(&mut self) -> IoResult<()> {
 		self.sync_session(false)
 	}
 
 	/// fdatasync still persists UFS inode and allocation metadata: these
 	/// structures are part of the backing file/device's data.
-	pub fn sync_data(&self) -> IoResult<()> {
+	pub fn sync_data(&mut self) -> IoResult<()> {
 		self.sync_session(true)
 	}
 
-	fn sync_session(&self, data_only: bool) -> IoResult<()> {
+	fn sync_session(&mut self, data_only: bool) -> IoResult<()> {
 		if self.session.get() == WriteSession::Failed {
 			return Err(err!(EIO));
 		}
+		self.commit_pending()?;
 		let result = if data_only {
 			self.file.inner().sync_data()
 		} else {
@@ -331,7 +332,39 @@ impl<R: Backend> Ufs<R> {
 	// If a mutating operation failed after attempting a physical write,
 	// its state may be partly published. Ordinary ENOSPC has explicit
 	// rollback paths; all other errors require offline recovery.
+	/// Enable the experimental ordered append cache. Zero selects the
+	/// existing synchronous path; the ceiling is a soft page-byte limit.
+	pub fn set_writeback_limit(&mut self, bytes: usize) -> IoResult<()> {
+		if self.session.get() != WriteSession::Idle || bytes > 128 * 1024 * 1024 ||
+			(bytes != 0 && !self.write_enabled()) {
+			return Err(err!(EINVAL));
+		}
+		self.file.inner_mut().set_writeback_limit(bytes);
+		Ok(())
+	}
+
+	/// Flush a pending append epoch before any potentially conflicting
+	/// mutation or explicit durability request.
+	pub fn commit_pending(&mut self) -> IoResult<()> {
+		if !self.file.inner().has_staged_writes() {
+			return Ok(());
+		}
+		if self.session.get() == WriteSession::Failed {
+			return Err(err!(EIO));
+		}
+		let result = self.file.inner_mut().commit_staged();
+		if result.is_err() {
+			self.fail_write_session();
+		}
+		result
+	}
+
 	fn mutation<T>(&mut self, op: impl FnOnce(&mut Self) -> IoResult<T>) -> IoResult<T> {
+		self.commit_pending()?;
+		self.mutation_unfenced(op)
+	}
+
+	fn mutation_unfenced<T>(&mut self, op: impl FnOnce(&mut Self) -> IoResult<T>) -> IoResult<T> {
 		let before = self.file.inner().write_epoch();
 		let result = op(self);
 		if self.file.inner().write_epoch() != before &&

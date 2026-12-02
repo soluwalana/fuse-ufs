@@ -20,6 +20,10 @@ pub struct Cli {
 	#[arg(long, value_enum, default_value = "ufs2")]
 	pub profile: Profile,
 
+	/// Experimental ordered append cache size in MiB (0 disables).
+	#[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=128))]
+	pub writeback_mib: u32,
+
 	/// Path to the device
 	pub device:     PathBuf,
 	/// Path to the mount point

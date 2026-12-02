@@ -52,7 +52,15 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub fn inode_write(&mut self, inr: InodeNum, offset: u64, buffer: &[u8]) -> IoResult<usize> {
-		self.mutation(|fs| fs.inode_write_inner(inr, offset, buffer))
+		self.mutation_unfenced(|fs| {
+			if fs.file.inner().writeback_limit() != 0 {
+				if let Some(n) = fs.try_ordered_append(inr, offset, buffer)? {
+					return Ok(n);
+				}
+				fs.commit_pending()?;
+			}
+			fs.inode_write_inner(inr, offset, buffer)
+		})
 	}
 
 	fn inode_write_inner(
