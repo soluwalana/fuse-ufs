@@ -334,7 +334,11 @@ impl<R: Backend> Ufs<R> {
 		}
 		ino.blocks = blocks;
 		ino.set_ctime(std::time::SystemTime::now());
+		self.ordering_barrier()?;
 		self.write_inode(inr, &ino)?;
+		if !old.is_empty() {
+			self.ordering_barrier()?;
+		}
 		for (bno, size) in old {
 			self.blk_free(bno, size)?;
 		}

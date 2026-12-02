@@ -468,6 +468,8 @@ impl<R: Backend> Ufs<R> {
 		dino.assert_dir()?;
 		self.dir_check_size(dinr, &dino)?;
 
+		// Directory entries must not reference an uncommitted inode.
+		self.ordering_barrier()?;
 		let mut entry = Header::new(inr, kind, name.as_encoded_bytes());
 
 		let mut block = [0u8; DIRBLKSIZE];
@@ -630,6 +632,7 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EISDIR));
 		}
 		self.dir_unlink(dinr, name)?;
+		self.ordering_barrier()?;
 		self.inode_free(inr)
 	}
 
@@ -705,6 +708,7 @@ impl<R: Backend> Ufs<R> {
 		self.dir_adjust_parent(d_dinr, dest_delta)?;
 		self.inode_touch_change(inr)?;
 		if let Some(target) = dest {
+			self.ordering_barrier()?;
 			if directory {
 				// Remove the target's "." link as well as its parent entry.
 				// Its storage remains available to any existing open handle.
@@ -722,6 +726,7 @@ impl<R: Backend> Ufs<R> {
 		self.dir_require_empty(inr, dinr)?;
 		self.dir_unlink(dinr, name)?;
 		self.dir_adjust_parent(dinr, -1)?;
+		self.ordering_barrier()?;
 		self.inode_free(inr)?;
 		self.inode_free(inr)
 	}

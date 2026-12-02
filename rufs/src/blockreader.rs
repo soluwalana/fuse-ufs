@@ -25,6 +25,9 @@ pub struct BlockReader<T: Backend> {
 	rw:           bool,
 	// After a failed backend write its cursor and on-disk contents are uncertain.
 	write_failed: bool,
+	// File-backed images require a real durability fence; memory fixtures
+	// have no volatile device cache.
+	fence: Option<fn(&T) -> IoResult<()>>,
 }
 
 impl BlockReader<File> {
@@ -38,7 +41,9 @@ impl BlockReader<File> {
 		// No st_blksize here; 4096 is the common page and sector size.
 		#[cfg(not(unix))]
 		let bs = 4096;
-		Ok(BlockReader::new(file, bs, rw))
+		let mut reader = BlockReader::new(file, bs, rw);
+		reader.fence = Some(File::sync_data);
+		Ok(reader)
 	}
 
 	/// Flush the underlying device, not just the userspace block buffer.
@@ -64,6 +69,7 @@ impl<T: Backend> BlockReader<T> {
 			dirty: false,
 			rw,
 			write_failed: false,
+			fence: None,
 		}
 	}
 
@@ -72,6 +78,21 @@ impl<T: Backend> BlockReader<T> {
 			return Err(io::Error::other(
 				"filesystem backend write failed; remount required",
 			));
+		}
+		Ok(())
+	}
+
+	/// Make previous write-through operations durable before publishing
+	/// dependent metadata. No pending userspace writes may exist here.
+	pub(crate) fn ordering_barrier(&self) -> IoResult<()> {
+		self.check_write_state()?;
+		if self.dirty {
+			return Err(io::Error::other("unsaved filesystem block"));
+		}
+		if self.rw {
+			if let Some(fence) = self.fence {
+				fence(&self.inner).map_err(backend_err)?;
+			}
 		}
 		Ok(())
 	}

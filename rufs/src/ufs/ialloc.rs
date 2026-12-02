@@ -84,6 +84,7 @@ impl<R: Backend> Ufs<R> {
 				.write_at(table_start + first * UFS_INOSZ as u64, &block)?;
 		}
 		// Publish the initialization watermark only after the table writes.
+		self.ordering_barrier()?;
 		cg.initediblk = end as u32;
 		self.write_cg_header(cgi, cg)?;
 		Ok(())
@@ -146,6 +147,7 @@ impl<R: Backend> Ufs<R> {
 				self.inode_init_through(cgi, &mut cg, &bitmap, local)?;
 				log::trace!("inode_alloc(): {inr}");
 				self.inode_setup(inr, ino)?;
+				self.ordering_barrier()?;
 				self.file.encode_at(off + i as u64, &(byte | (1 << j)))?;
 				cg.cs.nifree -= 1;
 				cg.cs.ndir = ndir;
@@ -348,11 +350,13 @@ impl<R: Backend> Ufs<R> {
 		// Device numbers and inline symlink bytes are not disk addresses.
 		// Use the same direct/indirect reclamation as truncate-to-zero.
 		if ino.has_data() && matches!(ino.data, InodeData::Blocks(_)) {
-			self.inode_shrink(inr, &mut ino, 0)?;
+			if let Err(e) = self.inode_shrink(inr, &mut ino, 0) {
+				self.fail_write_session();
+				return Err(e);
+			}
 		}
-		for (bno, size) in extents {
-			self.inode_free_block(&mut ino, bno, size)?;
-		}
+		let sectors = extents.iter().map(|&(_, size)| size / STAT_BLKSIZE).sum::<u64>();
+		ino.blocks = ino.blocks.checked_sub(sectors).ok_or_else(|| err!(EIO))?;
 		if ino.blocks != 0 {
 			log::error!("inode_free({inr}): {} unaccounted sectors", ino.blocks);
 			return Err(err!(EIO));
@@ -370,6 +374,12 @@ impl<R: Backend> Ufs<R> {
 		record[INODE_GEN_OFFSET..INODE_GEN_OFFSET + 4].copy_from_slice(&raw);
 		self.file
 			.write_at(self.superblock.ino_to_fso(inr), &record)?;
+		// The cleared inode must be durable before releasing its external
+		// attributes or allowing another allocation to reuse this slot.
+		self.ordering_barrier()?;
+		for (bno, size) in extents {
+			self.blk_free(bno, size)?;
+		}
 
 		// Reclamation may have modified the data bitmap and counters in this
 		// very cylinder group. Reload its header, not the stale pre-free copy.
@@ -438,9 +448,14 @@ impl<R: Backend> Ufs<R> {
 			ino.blocks = new_blocks;
 		}
 		ino.size = new_size;
+		// Persist the initialized replacement/expanded extent first.
+		if old_block.is_some() {
+			self.ordering_barrier()?;
+		}
 		self.write_inode(inr, ino)?;
 		// Publish the replacement pointer before making the old run reusable.
 		if let Some((bno, size)) = release {
+			self.ordering_barrier()?;
 			self.blk_free(bno, size)?;
 		}
 		Ok(())
@@ -456,6 +471,7 @@ impl<R: Backend> Ufs<R> {
 		bno: u64,
 		level: u32,
 		keep: u64,
+		release: &mut Vec<(u64, u64)>,
 	) -> IoResult<u64> {
 		if bno == 0 {
 			return Ok(0);
@@ -484,15 +500,15 @@ impl<R: Backend> Ufs<R> {
 			}
 			let old = *ptr;
 			*ptr = if level == 1 {
-				self.inode_free_block(ino, old, bs)?;
+				self.plan_free_block(ino, old, bs, release)?;
 				0
 			} else {
-				self.truncate_indirect(inr, ino, old, level - 1, retain)?
+				self.truncate_indirect(inr, ino, old, level - 1, retain, release)?
 			};
 			changed |= old != *ptr;
 		}
 		if pointers.iter().all(|&ptr| ptr == 0) {
-			self.inode_free_block(ino, bno, bs)?;
+			self.plan_free_block(ino, bno, bs, release)?;
 			Ok(0)
 		} else {
 			if changed {
@@ -506,6 +522,7 @@ impl<R: Backend> Ufs<R> {
 		let bs = self.superblock.bsize as u64;
 		let fs = self.superblock.fsize as u64;
 		let keep = new_size.div_ceil(bs);
+		let mut release = Vec::new();
 		let (single, double, triple, _) = self.inode_data_zones();
 		let InodeData::Blocks(mut iblocks) = ino.data.clone() else {
 			return Err(err!(EINVAL));
@@ -534,7 +551,7 @@ impl<R: Backend> Ufs<R> {
 				)?;
 			}
 			if new_alloc < old_alloc {
-				self.inode_free_block(ino, bno.get() + new_alloc / fs, old_alloc - new_alloc)?;
+				self.plan_free_block(ino, bno.get() + new_alloc / fs, old_alloc - new_alloc, &mut release)?;
 			}
 		}
 
@@ -545,18 +562,29 @@ impl<R: Backend> Ufs<R> {
 				iblocks.indirect[i] as u64,
 				i as u32 + 1,
 				keep.saturating_sub(start),
+				&mut release,
 			)? as i64;
 		}
 
 		for (i, bno) in iblocks.direct.iter_mut().enumerate() {
 			if i as u64 >= keep && *bno != 0 {
 				let size = self.inode_get_block_size(ino, i as u64)?;
-				self.inode_free_block(ino, *bno as u64, size as u64)?;
+				self.plan_free_block(ino, *bno as u64, size as u64, &mut release)?;
 				*bno = 0;
 			}
 		}
 
 		ino.data = InodeData::Blocks(iblocks);
+		ino.size = new_size;
+		// Pointer tables were detached above. Persist the inode and all
+		// changed tables before any of their old extents become reusable.
+		self.write_inode(inr, ino)?;
+		if !release.is_empty() {
+			self.ordering_barrier()?;
+			for (bno, size) in release {
+				self.blk_free(bno, size)?;
+			}
+		}
 		Ok(())
 	}
 
@@ -573,7 +601,10 @@ impl<R: Backend> Ufs<R> {
 		if new_size > old_size {
 			self.inode_grow(inr, &mut ino, new_size)?;
 		} else {
-			self.inode_shrink(inr, &mut ino, new_size)?;
+			if let Err(e) = self.inode_shrink(inr, &mut ino, new_size) {
+				self.fail_write_session();
+				return Err(e);
+			}
 		}
 		ino.size = new_size;
 		let now = std::time::SystemTime::now();
@@ -680,6 +711,9 @@ impl<R: Backend> Ufs<R> {
 				self.write_pblock(ptr, &table)?;
 				child = ptr;
 			}
+			// Allocator metadata and initialized detached blocks must reach
+			// stable storage before the pointer that exposes them.
+			self.ordering_barrier()?;
 			if let Some(slot) = direct_slot {
 				blocks.direct[slot] = child as i64;
 			} else if let Some((ptr, slot, mut table)) = parent {
@@ -701,14 +735,16 @@ impl<R: Backend> Ufs<R> {
 		Ok((block, block_size))
 	}
 
-	fn inode_free_block(&mut self, ino: &mut Inode, bno: u64, size: u64) -> IoResult<()> {
-		let blocks = ino
-			.blocks
-			.checked_sub(size / STAT_BLKSIZE)
-			.ok_or_else(|| err!(EIO))?;
-		self.blk_free(bno, size)?;
-		log::trace!("inode_free_block({bno}, {size}): old_blocks={}", ino.blocks);
-		ino.blocks = blocks;
+	fn plan_free_block(
+		&self,
+		ino: &mut Inode,
+		bno: u64,
+		size: u64,
+		release: &mut Vec<(u64, u64)>,
+	) -> IoResult<()> {
+		self.check_data_extent(bno, size / self.superblock.fsize as u64)?;
+		ino.blocks = ino.blocks.checked_sub(size / STAT_BLKSIZE).ok_or_else(|| err!(EIO))?;
+		release.push((bno, size));
 		Ok(())
 	}
 }

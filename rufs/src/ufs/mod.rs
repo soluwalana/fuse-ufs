@@ -268,6 +268,15 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
+	// A failed fence makes subsequent pointer publication unsafe.
+	fn ordering_barrier(&self) -> IoResult<()> {
+		let result = self.file.inner().ordering_barrier();
+		if result.is_err() {
+			self.fail_write_session();
+		}
+		result
+	}
+
 	fn fail_write_session(&self) {
 		log::error!("allocation or publication failed; filesystem requires native fsck");
 		self.session.set(WriteSession::Failed);
