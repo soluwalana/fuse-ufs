@@ -161,7 +161,7 @@ impl<R: Backend> Ufs<R> {
 
 	// Validate the external extents before reading or releasing them. UFS2
 	// permits a fragment-sized final block in its two direct EA pointers.
-	fn xattr_extents(&self, inr: InodeNum, ino: &Inode) -> IoResult<Vec<(u64, u64)>> {
+	pub(super) fn xattr_extents(&self, inr: InodeNum, ino: &Inode) -> IoResult<Vec<(u64, u64)>> {
 		let bs = self.superblock.bsize as u64;
 		let fs = self.superblock.fsize as u64;
 		let frag = self.superblock.frag as u64;
@@ -315,12 +315,6 @@ impl<R: Backend> Ufs<R> {
 		self.xattr_replace(inr, ino, &attrs)
 	}
 
-	pub(super) fn xattr_free_extents(&mut self, inr: InodeNum, ino: &Inode) -> IoResult<()> {
-		for (bno, size) in self.xattr_extents(inr, ino)? {
-			self.blk_free(bno, size)?;
-		}
-		Ok(())
-	}
 }
 
 #[cfg(test)]

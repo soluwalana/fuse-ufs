@@ -20,7 +20,8 @@ impl<R: Backend> Ufs<R> {
 		}
 		assert_eq!(ino.nlink, 0);
 
-		ino.gen = old_gen + 1;
+		// Generation zero is reserved; wrap safely without repeating the old value.
+		ino.gen = old_gen.wrapping_add(1).max(1);
 		ino.nlink = 1;
 		self.write_inode(inr, ino)?;
 		self.file.seek(0)?;
@@ -197,62 +198,6 @@ impl<R: Backend> Ufs<R> {
 		self.file.write_at(bno * fs, &bytes)
 	}
 
-	fn inode_free_l1(&mut self, ino: &mut Inode, bno: u64, block: &mut [u64]) -> IoResult<()> {
-		if bno == 0 {
-			return Ok(());
-		}
-
-		self.read_pblock(bno, block)?;
-
-		// UFS allocates full blocks for indirect data, even at EOF. A table
-		// index is not an inode-relative logical block number.
-		let size = self.superblock.bsize as u64;
-		for &data_bno in block.iter() {
-			if data_bno == 0 {
-				continue;
-			}
-			self.inode_free_block(ino, data_bno, size)?;
-		}
-
-		self.inode_free_block(ino, bno, size)?;
-
-		Ok(())
-	}
-
-	fn inode_free_l2(&mut self, ino: &mut Inode, bno: u64, block: &mut [u64]) -> IoResult<()> {
-		if bno == 0 {
-			return Ok(());
-		}
-
-		self.read_pblock(bno, block)?;
-		let indir = block.to_owned();
-
-		for bno in indir {
-			self.inode_free_l1(ino, bno, block)?;
-		}
-
-		self.inode_free_block(ino, bno, self.superblock.bsize as u64)?;
-
-		Ok(())
-	}
-
-	fn inode_free_l3(&mut self, ino: &mut Inode, bno: u64, block: &mut [u64]) -> IoResult<()> {
-		if bno == 0 {
-			return Ok(());
-		}
-
-		self.read_pblock(bno, block)?;
-		let indir = block.to_owned();
-
-		for bno in indir {
-			self.inode_free_l2(ino, bno, block)?;
-		}
-
-		self.inode_free_block(ino, bno, self.superblock.bsize as u64)?;
-
-		Ok(())
-	}
-
 	/// Increment the reference count of the Inode `inr`.
 	pub(super) fn inode_bump(&mut self, inr: InodeNum) -> IoResult<()> {
 		self.assert_rw()?;
@@ -262,72 +207,89 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
-	/// Decrement the reference count of the Inode `inr`
-	/// and delete the inode, if it hits 0.
+	/// Decrement the reference count of the Inode `inr`.
+	/// On final release, reclaim all storage before recycling its inode slot.
 	pub(super) fn inode_free(&mut self, inr: InodeNum) -> IoResult<()> {
 		self.assert_rw()?;
 		let mut ino = self.read_inode(inr)?;
-		ino.nlink -= 1;
-		self.write_inode(inr, &ino)?;
-
-		if ino.nlink > 0 {
-			return Ok(());
-		}
-
-		let sb = &self.superblock;
-
-		// clear the inode
-		let off = self.superblock.ino_to_fso(inr);
-		self.file.fill_at(off, 0u8, UFS_INOSZ)?;
-
-		// calculate the cylinder group number and offset for the inode.
-		let (cgi, cgo) = self.superblock.ino_in_cg(inr);
+		let (cgi, local) = self.superblock.ino_in_cg(inr);
 		let cga = self.cg_addr(cgi);
+		let cg: CylGroup = self.file.decode_at(cga)?;
+		let header_end = self.file.pos()? - cga;
+		let ipg = u64::from(self.superblock.ipg);
+		if cg.magic != CG_MAGIC ||
+			u64::from(cg.cgx) != cgi ||
+			u64::from(cg.niblk) != ipg ||
+			cg.initediblk > cg.niblk ||
+			local >= u64::from(cg.initediblk) ||
+			u64::from(cg.iusedoff) < header_end ||
+			u64::from(cg.iusedoff) + ipg.div_ceil(8) > u64::from(cg.freeoff) ||
+			u64::from(cg.freeoff) > self.superblock.bsize as u64
+		{
+			log::error!("inode_free({inr}): invalid inode table metadata");
+			return Err(err!(EIO));
+		}
+		let bitmap_off = cga + u64::from(cg.iusedoff) + local / 8;
+		let byte: u8 = self.file.decode_at(bitmap_off)?;
+		let mask = 1 << (local % 8);
+		if byte & mask == 0 || ino.nlink == 0 {
+			log::error!("inode_free({inr}): inode not allocated or already unlinked");
+			return Err(err!(EIO));
+		}
+		if ino.nlink > 1 {
+			ino.nlink -= 1;
+			return self.write_inode(inr, &ino);
+		}
+		if inr.get() <= InodeNum::ROOT.get() {
+			return Err(err!(EIO));
+		}
+
+		// Validate the final inode-count transition before reclaiming data.
+		let max_inodes = ipg * u64::from(self.superblock.ncg);
+		if cg.cs.nifree < 0 ||
+			cg.cs.nifree as u64 >= ipg ||
+			self.superblock.cstotal.nifree < 0 ||
+			self.superblock.cstotal.nifree as u64 >= max_inodes
+		{
+			return Err(err!(EIO));
+		}
+		let nifree = cg.cs.nifree.checked_add(1).ok_or_else(|| err!(EIO))?;
+		let total_nifree = self.superblock.cstotal.nifree.checked_add(1).ok_or_else(|| err!(EIO))?;
+
+		// Validate external attribute pointers before changing any data.
+		let extents = self.xattr_extents(inr, &ino)?;
+		// Device numbers and inline symlink bytes are not disk addresses.
+		// Use the same direct/indirect reclamation as truncate-to-zero.
+		if ino.has_data() && matches!(ino.data, InodeData::Blocks(_)) {
+			self.inode_shrink(inr, &mut ino, 0)?;
+		}
+		for (bno, size) in extents {
+			self.inode_free_block(&mut ino, bno, size)?;
+		}
+		if ino.blocks != 0 {
+			log::error!("inode_free({inr}): {} unaccounted sectors", ino.blocks);
+			return Err(err!(EIO));
+		}
+
+		// Clear the entire record except its generation. The next allocation
+		// increments it, so a recycled inode never gets the same generation
+		// on consecutive lifetimes.
+		let mut record = [0u8; UFS_INOSZ];
+		let raw = if matches!(self.file.config(), Config::Little(_)) {
+			ino.gen.to_le_bytes()
+		} else {
+			ino.gen.to_be_bytes()
+		};
+		record[INODE_GEN_OFFSET..INODE_GEN_OFFSET + 4].copy_from_slice(&raw);
+		self.file.write_at(self.superblock.ino_to_fso(inr), &record)?;
+
+		// Reclamation may have modified the data bitmap and counters in this
+		// very cylinder group. Reload its header, not the stale pre-free copy.
 		let mut cg: CylGroup = self.file.decode_at(cga)?;
-
-		if cg.magic != CG_MAGIC {
-			panic!("inode_free({inr}): invalid cylinder group: cgi={cgi}, cga={cga:08x}");
-		}
-
-		// free the inode in the inode bitmap
-		let off = cga + cg.iusedoff as u64 + cgo / 8;
-		let mut b: u8 = self.file.decode_at(off)?;
-		let mask = 1 << (cgo % 8);
-		if (b & mask) != mask {
-			panic!("inode_free({inr}): double-free: cgi={cgi}, cgo={cgo}, cga={cga:08x}, off={off:08x}, b={b:02x}, iusedoff={:02x}, ipg={}", cg.iusedoff, sb.ipg);
-		}
-		b &= !mask;
-		self.file.encode_at(off, &b)?;
-
-		// update the CG's free inode count
-		cg.cs.nifree += 1;
-		// TODO: update cg.time
+		cg.cs.nifree = nifree;
+		self.file.encode_at(bitmap_off, &(byte & !mask))?;
 		self.file.encode_at(cga, &cg)?;
-
-		self.update_sb(|sb| sb.cstotal.nifree += 1)?;
-
-		if let InodeData::Blocks(blocks) = &ino.data {
-			let bs = self.superblock.bsize as u64;
-			let mut block = vec![0u64; bs as usize / size_of::<u64>()];
-
-			// free direct blocks
-			for (i, &bno) in blocks.direct.iter().enumerate() {
-				let bno = bno as u64;
-				if bno == 0 {
-					continue;
-				}
-				let size = self.inode_get_block_size(&ino, i as u64)?;
-				self.blk_free(bno, size as u64)?;
-			}
-
-			let blocks = blocks.clone();
-			self.inode_free_l1(&mut ino, blocks.indirect[0] as u64, &mut block)?;
-			self.inode_free_l2(&mut ino, blocks.indirect[1] as u64, &mut block)?;
-			self.inode_free_l3(&mut ino, blocks.indirect[2] as u64, &mut block)?;
-		}
-
-		self.xattr_free_extents(inr, &ino)?;
-
+		self.update_sb(|sb| sb.cstotal.nifree = total_nifree)?;
 		Ok(())
 	}
 
@@ -895,6 +857,7 @@ fn unlink_reclaims_data_and_external_attributes() {
 		let neighbor = unsafe { InodeNum::new(4) };
 		let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
 		ino.nlink = 1;
+		ino.gen = 42;
 		sb.cstotal.nbfree = 8;
 		let cgo = sb.cblkno as u64 * fs;
 		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
@@ -903,6 +866,8 @@ fn unlink_reclaims_data_and_external_attributes() {
 		cg.magic = CG_MAGIC;
 		cg.ndblk = sb.fpg as u32;
 		cg.cs.nbfree = 8;
+		cg.niblk = sb.ipg;
+		cg.initediblk = sb.ipg;
 		cg.iusedoff = 512;
 		cg.freeoff = 1024;
 		let bitmap_off = cgo + u64::from(cg.freeoff);
@@ -946,6 +911,7 @@ fn unlink_reclaims_data_and_external_attributes() {
 			before
 		);
 		ufs.inode_free(inr).unwrap();
+		assert_eq!(ufs.file.decode_at::<u32>(ufs.superblock.ino_to_fso(inr) + INODE_GEN_OFFSET as u64).unwrap(), 42);
 		let mut actual = [0; 8];
 		assert_eq!(ufs.inode_read(neighbor, 0, &mut actual).unwrap(), 8);
 		assert_eq!(&actual, b"neighbor");
@@ -1314,4 +1280,65 @@ mod lazy_inode_tests {
 			assert!(data.iter().all(|&b| b == 0xa5));
 		}
 	}
+	#[test]
+	fn inode_reuse_preserves_generation_and_clears_record() {
+		for config in [Config::little(), Config::big()] {
+			let (mut ufs, cgo, table, bitmap) = fixture(config);
+			let bs = ufs.superblock.bsize as u64;
+			let mut ino = Inode::new(InodeType::RegularFile, 0o644, 17, 23, bs as u32);
+			let inr = ufs.inode_alloc(&mut ino).unwrap();
+			let first = ino.gen;
+			let off = table + bs;
+			ufs.inode_bump(inr).unwrap();
+			ufs.inode_free(inr).unwrap();
+			assert_eq!(ufs.read_inode(inr).unwrap().nlink, 1);
+			assert_eq!(ufs.read_inode(inr).unwrap().gen, first);
+			assert_eq!(ufs.superblock.cstotal.nifree, 255);
+			ufs.inode_free(inr).unwrap();
+			let mut record = [0u8; UFS_INOSZ];
+			ufs.file.read_at(off, &mut record).unwrap();
+			assert_eq!(ufs.file.decode_at::<u32>(off + INODE_GEN_OFFSET as u64).unwrap(), first);
+			record[INODE_GEN_OFFSET..INODE_GEN_OFFSET + 4].fill(0);
+			assert!(record.iter().all(|&b| b == 0));
+			assert_eq!(ufs.file.decode_at::<u8>(bitmap + 16).unwrap(), 0);
+			assert!(ufs.inode_free(inr).is_err());
+			assert_eq!(ufs.superblock.cstotal.nifree, 256);
+			let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+			assert_eq!(cg.cs.nifree, 256);
+			assert_eq!(cg.initediblk, 256);
+
+			let mut next = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
+			assert_eq!(ufs.inode_alloc(&mut next).unwrap(), inr);
+			assert_eq!(next.gen, first + 1);
+			next.gen = u32::MAX;
+			ufs.write_inode(inr, &next).unwrap();
+			ufs.inode_free(inr).unwrap();
+			let mut wrapped = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
+			assert_eq!(ufs.inode_alloc(&mut wrapped).unwrap(), inr);
+			assert_eq!(wrapped.gen, 1);
+		}
+	}
+
+	#[test]
+	fn inode_reclaim_rejects_inconsistent_link_or_bitmap_state() {
+		for config in [Config::little(), Config::big()] {
+			let (mut ufs, cgo, _, bitmap) = fixture(config);
+			let bs = ufs.superblock.bsize as u64;
+			let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
+			let inr = ufs.inode_alloc(&mut ino).unwrap();
+			ufs.file.encode_at(bitmap + 16, &0u8).unwrap();
+			assert_eq!(ufs.inode_free(inr).unwrap_err().raw_os_error(), Some(libc::EIO));
+			assert_eq!(ufs.read_inode(inr).unwrap().nlink, 1);
+			ufs.file.encode_at(bitmap + 16, &1u8).unwrap();
+			ino.nlink = 0;
+			ufs.write_inode(inr, &ino).unwrap();
+			assert_eq!(ufs.inode_free(inr).unwrap_err().raw_os_error(), Some(libc::EIO));
+			assert_eq!(ufs.read_inode(inr).unwrap().nlink, 0);
+			assert_eq!(ufs.file.decode_at::<u8>(bitmap + 16).unwrap(), 1);
+			assert_eq!(ufs.superblock.cstotal.nifree, 255);
+			let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+			assert_eq!(cg.cs.nifree, 255);
+		}
+	}
+
 }
