@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import importlib.util
 import pathlib
+import json
 import struct
 import subprocess
 import sys
@@ -64,5 +65,25 @@ class Tests(unittest.TestCase):
     def test_corrupt_bundle(self):
         with tempfile.TemporaryDirectory() as t:
             d=pathlib.Path(t); fixture(d/'a'); self.command('snapshot',d/'a','-o',d/'S0'); p=d/'S0'/'raw.bin'; data=bytearray(p.read_bytes()); data[0]^=1; p.write_bytes(data); self.command('verify',d/'S0',status=2)
+
+    def test_expanded_capture(self):
+        for endian in ('<','>'):
+            with self.subTest(endian=endian), tempfile.TemporaryDirectory() as t:
+                d=pathlib.Path(t); image=d/'a'; fixture(image,endian,extra=True)
+                original=image.read_bytes()+b'X'*4096
+                image.write_bytes(original)
+                self.command('snapshot',image,'-o',d/'S0','--expanded','--unknown-byte-limit','1024')
+                m=json.loads((d/'S0'/'manifest.json').read_text())
+                cov=m['coverage']
+                self.assertEqual(cov['captured_inode_blocks'],2)
+                self.assertEqual(cov['unknown']['tail']['bytes'],4096)
+                self.assertEqual(cov['unknown']['tail']['captured_bytes'],1024)
+                self.assertEqual(cov['unknown']['tail']['omitted_ranges'],[[1049600,3072]])
+                self.assertEqual(cov['unknown']['unowned']['bytes'],0)
+                rows={r['key']:r for r in map(json.loads,(d/'S0'/'records.jsonl').read_text().splitlines())}
+                self.assertIn('inode-table/0/0',rows)
+                self.assertIn('padding/cg/0/0',rows)
+                self.command('verify',d/'S0')
+                self.assertEqual(image.read_bytes(),original)
 
 if __name__=='__main__': unittest.main()
