@@ -189,7 +189,9 @@ def capture(args, states):
                                  stdout=subprocess.PIPE,text=True).stdout.strip().split(',')
             require('ro' in mount_opts and 'rw' not in mount_opts, 'FUSE mount is not read-only')
             command(['sudo', sys.executable, args.differential, 'capture', mapper,
-                     '-o', args.study_dir / label, '--label', label, *opts])
+                     '-o', args.study_dir / label, '--label', label,
+                     '--unknown-byte-limit', args.unknown_byte_limit,
+                     *(['--full-inode-tables'] if args.full_inode_tables else []), *opts])
             require(completed(args, label), f'{label}: missing capture output')
             # Re-read local metadata only; validates every exported pointer hash.
             exporter.export_state(args.study_dir, label)
@@ -258,8 +260,11 @@ def main():
     p.add_argument('--evidence', type=Path, default=HERE / 'ps5-allocation-evidence.py')
     p.add_argument('-o', '--output', type=Path, help='new archive filename')
     p.add_argument('--notes', type=Path, help='optional operation log to include in archive')
+    p.add_argument('--full-inode-tables', action='store_true', help='capture uninitialized inode blocks as well')
+    p.add_argument('--unknown-byte-limit', type=int, default=16*1024*1024, help='raw bytes per unknown category')
     p.add_argument('--no-diff', action='store_true', help='capture independent summaries, without embedded diffs')
     args = p.parse_args()
+    require(args.unknown_byte_limit >= 0, 'negative unknown byte limit')
     require(not args.device or (args.action == 'capture' and len(args.states) == 1), '--device requires capture and one explicit state')
     require(not args.common_baseline or LABEL.fullmatch(args.common_baseline), 'invalid shared baseline label')
     args.study_dir.mkdir(parents=True, exist_ok=True)

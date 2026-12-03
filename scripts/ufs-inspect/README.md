@@ -53,3 +53,18 @@ Run tests: `python3 test_inspect.py`.
 
 Layout reference: https://github.com/soluwalana/fuse-ufs/blob/main/rufs/src/data.rs
 and https://cgit.freebsd.org/src/tree/sys/ufs/ffs/fs.h .
+
+## Expanded acquisition
+
+PS5 differential captures enable expanded coverage by default. For standalone
+inspection pass `--expanded`. This records initialized inode blocks (including
+free inode records), reserved gaps, small named application metadata files,
+and a conventional-UFS2 candidate ownership audit. Unknown allocated extents
+and bytes after the filesystem boundary on the decrypted provider are captured
+up to 16 MiB per category; omitted ranges are explicitly listed in the coverage
+report. Use `--unknown-byte-limit N` to increase the cap and
+`--full-inode-tables` to include uninitialized inode blocks. This can be large.
+The audit does not establish exclusive ownership, verify all file contents,
+or prove absence of proprietary structures in ordinary file data or free space.
+Old snapshots remain readable; their absence of expanded records is not proof
+of deletion. Expanded records are included in compressed differential summaries.
