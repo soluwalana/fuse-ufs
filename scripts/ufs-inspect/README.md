@@ -69,3 +69,11 @@ The audit does not establish exclusive ownership, verify all file contents,
 or prove absence of proprietary structures in ordinary file data or free space.
 Old snapshots remain readable; their absence of expanded records is not proof
 of deletion. Expanded records are included in compressed differential summaries.
+
+### Concurrent PS5 experiments
+
+`ps5-experiments.py capture` and `run` require an explicit `--mountpoint`
+when mounting a source for a new capture. Use distinct mount directories and
+snapshot labels for parallel captures. Prefer persistent physical device paths
+under `/dev/disk/by-id/`. Packaging, listing and reusing already-completed
+captures do not require a mountpoint.

@@ -150,6 +150,7 @@ def capture(args, states):
             pending.append(label)
     if not pending:
         return
+    require(args.mountpoint is not None, '--mountpoint is required for new captures; use a distinct path for each concurrent capture')
     require(os.environ.get('PS_DRIVE_KEY'), 'export PS_DRIVE_KEY before capture')
     for path in (args.psstorage, args.fuse, args.differential, args.evidence):
         require(path.is_file(), f'missing tool: {path}')
@@ -253,7 +254,7 @@ def main():
     p.add_argument('--common-baseline', help='existing exact restored 256 GB baseline label, e.g. S0 or SA0')
     p.add_argument('--image-dir', type=Path, default=Path('/mnt/devdrive'))
     p.add_argument('--study-dir', type=Path, default=Path('/mnt/devdrive/sony-study'))
-    p.add_argument('--mountpoint', type=Path, default=Path('/mnt/ps5-analysis'))
+    p.add_argument('--mountpoint', type=Path, help='explicit mount directory required for new captures; use a unique path per concurrent capture (no default)')
     p.add_argument('--psstorage', type=Path, default=Path.home() / 'other/ps-extended-storage/.venv/bin/psstorage')
     p.add_argument('--fuse', type=Path, default=HERE.parent / 'fuse-ufs-bin')
     p.add_argument('--differential', type=Path, default=HERE / 'ps5-differential.py')
