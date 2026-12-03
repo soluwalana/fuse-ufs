@@ -136,7 +136,7 @@ class Coverage:
     def unknown_range(self, category, start, length):
         stat = self.report['unknown'].setdefault(category,dict(bytes=0,captured_bytes=0,omitted_ranges=[]))
         stat['bytes'] += length
-        take = min(length,max(0,self.limit-stat['captured_bytes']))
+        take = length if self.limit == -1 else min(length,max(0,self.limit-stat['captured_bytes']))
         if take:
             self.record_range(f'{category}/{start}','unknown-'+category,start,start+take)
             stat['captured_bytes'] += take
@@ -174,7 +174,7 @@ class Coverage:
             for first,count in runs(mask & ~(free|owned)):
                 self.unknown_range('unowned',(start+first)*f,count*f)
         # This is the decrypted provider's tail, not necessarily the physical
-        # disk's tail. Capture a bounded prefix, and disclose any omitted bytes.
+        # disk's tail. Capture all bytes or a bounded prefix; disclose omissions.
         old_limit = self.src.limit
         self.report['unknown']['tail'] = dict(bytes=0,captured_bytes=0,omitted_ranges=[])
         try:

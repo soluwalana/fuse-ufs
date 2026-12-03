@@ -62,7 +62,8 @@ free inode records), reserved gaps, small named application metadata files,
 and a conventional-UFS2 candidate ownership audit. Unknown allocated extents
 and bytes after the filesystem boundary on the decrypted provider are captured
 up to 16 MiB per category; omitted ranges are explicitly listed in the coverage
-report. Use `--unknown-byte-limit N` to increase the cap and
+report. Use `--unknown-byte-limit -1` for unlimited acquisition, `0` for
+inventory only, or a positive byte count for a per-category cap. Use
 `--full-inode-tables` to include uninitialized inode blocks. This can be large.
 The audit does not establish exclusive ownership, verify all file contents,
 or prove absence of proprietary structures in ordinary file data or free space.

@@ -220,7 +220,7 @@ def main():
     c=sub.add_parser('capture',help='run ufs-inspect and capture inode 3 from an offline decrypted source')
     c.add_argument('source'); c.add_argument('-o','--output',type=Path,required=True)
     c.add_argument('--base',type=lambda n:int(n,0),default=0); c.add_argument('--firmware')
-    c.add_argument('--full-inode-tables',action='store_true'); c.add_argument('--unknown-byte-limit',type=int,default=16*1024*1024)
+    c.add_argument('--full-inode-tables',action='store_true'); c.add_argument('--unknown-byte-limit',type=int,default=16*1024*1024,help='raw bytes per unknown category (-1 unlimited, 0 inventory only; default 16 MiB)')
     c.add_argument('--inspector',type=Path,default=Path(__file__).resolve().parent/'ufs-inspect'/'ufs-inspect.py')
     s=sub.add_parser('summarize',help='summarize an existing snapshot plus separately dumped inode 3')
     s.add_argument('snapshot',type=Path); s.add_argument('--inode3',type=Path,required=True); s.add_argument('-o','--output',type=Path,required=True)

@@ -86,4 +86,21 @@ class Tests(unittest.TestCase):
                 self.command('verify',d/'S0')
                 self.assertEqual(image.read_bytes(),original)
 
+    def test_unknown_byte_limit_modes(self):
+        with tempfile.TemporaryDirectory() as t:
+            d=pathlib.Path(t); image=d/'a'; fixture(image)
+            image.write_bytes(image.read_bytes()+b'X'*4096)
+            for limit,captured,omitted in ((-1,4096,[]),(0,0,[[1048576,4096]])):
+                with self.subTest(limit=limit):
+                    out=d/f'S{limit}'
+                    self.command('snapshot',image,'-o',out,'--expanded','--unknown-byte-limit',str(limit))
+                    cov=json.loads((out/'manifest.json').read_text())['coverage']
+                    self.assertEqual(cov['unknown_byte_limit'],limit)
+                    self.assertEqual(cov['unknown']['tail']['bytes'],4096)
+                    self.assertEqual(cov['unknown']['tail']['captured_bytes'],captured)
+                    self.assertEqual(cov['unknown']['tail']['omitted_ranges'],omitted)
+                    self.command('verify',out)
+            self.command('snapshot',image,'-o',d/'invalid','--expanded','--unknown-byte-limit','-2',status=2)
+            self.assertFalse((d/'invalid').exists())
+
 if __name__=='__main__': unittest.main()

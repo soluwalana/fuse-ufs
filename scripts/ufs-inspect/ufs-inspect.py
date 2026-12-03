@@ -407,11 +407,11 @@ def diff(args):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__); sp=p.add_subparsers(dest='cmd',required=True)
-    s=sp.add_parser('snapshot',help='capture metadata from offline decrypted UFS2'); s.add_argument('source'); s.add_argument('--output','-o',required=True); s.add_argument('--base',type=lambda n:int(n,0),default=0); s.add_argument('--label'); s.add_argument('--firmware'); s.add_argument('--expanded',action='store_true',help='capture reserved gaps, initialized inode tables, and candidate unexplained extents'); s.add_argument('--full-inode-tables',action='store_true',help='include all inode blocks, including uninitialized blocks'); s.add_argument('--unknown-byte-limit',type=int,default=16*1024*1024,help='maximum raw bytes per unknown category; report omitted ranges (default 16 MiB)'); s.set_defaults(fn=snapshot)
+    s=sp.add_parser('snapshot',help='capture metadata from offline decrypted UFS2'); s.add_argument('source'); s.add_argument('--output','-o',required=True); s.add_argument('--base',type=lambda n:int(n,0),default=0); s.add_argument('--label'); s.add_argument('--firmware'); s.add_argument('--expanded',action='store_true',help='capture reserved gaps, initialized inode tables, and candidate unexplained extents'); s.add_argument('--full-inode-tables',action='store_true',help='include all inode blocks, including uninitialized blocks'); s.add_argument('--unknown-byte-limit',type=int,default=16*1024*1024,help='raw bytes per unknown category (-1 unlimited, 0 inventory only; default 16 MiB)'); s.set_defaults(fn=snapshot)
     d=sp.add_parser('diff'); d.add_argument('before'); d.add_argument('after'); d.add_argument('--output','-o',help='write complete JSONL diff to a new file'); d.add_argument('--json',action='store_true',help='stream complete JSONL to stdout'); d.add_argument('--limit',type=int,default=20); d.add_argument('--ranges',type=int,default=32); d.set_defaults(fn=diff)
     v=sp.add_parser('verify'); v.add_argument('snapshot'); v.set_defaults(fn=verify)
     a=p.parse_args()
-    if getattr(a,'base',0)<0 or getattr(a,'ranges',1)<1 or getattr(a,'unknown_byte_limit',0)<0: p.error('invalid offset or range limit')
+    if getattr(a,'base',0)<0 or getattr(a,'ranges',1)<1 or getattr(a,'unknown_byte_limit',0)<-1: p.error('invalid offset or range limit')
     if getattr(a,'full_inode_tables',False): a.expanded=True
     try: return a.fn(a) or 0
     except (OSError,ValueError,KeyError,struct.error) as e:
