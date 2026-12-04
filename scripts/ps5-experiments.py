@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import ps5_dedup
 
 HERE = Path(__file__).resolve().parent
 LABEL = re.compile(r'S(?:[A-F]?\d+|[A-D]1\.[0-4]|E-baseline)\Z')
@@ -213,10 +214,19 @@ def load_evidence_module(path):
 def package(args, states):
     for label in states:
         require(completed(args, label), f'{label}: capture is missing')
-    destination = args.output or args.study_dir.parent / 'sony-experiments.tar.gz'
+    destination = args.output or args.study_dir.parent / ('sony-experiments-dedup.tar.zst' if args.dedup else 'sony-experiments.tar.gz')
     require(not destination.exists(), f'archive already exists: {destination}; choose -o a new name')
     destination.parent.mkdir(parents=True, exist_ok=True)
     exporter = load_evidence_module(args.evidence)
+    if args.dedup:
+        manifest = {'schema': 1, 'states': states,
+            'common_baseline': args.common_baseline,
+            'predecessors': {s: dict(references(s, args.common_baseline)).get('--previous') for s in states},
+            'notes': args.notes.read_text() if args.notes else None}
+        ps5_dedup.pack(destination, states, manifest,
+                       lambda label: load_summary(args, label),
+                       lambda label: exporter.export_state(args.study_dir, label))
+        return
     # Reuse the exact verified exporter, bypassing its older S<number>-only CLI.
     with tempfile.TemporaryDirectory(prefix='.ps5-experiments-', dir=destination.parent) as tmp:
         temp = Path(tmp)
@@ -260,6 +270,7 @@ def main():
     p.add_argument('--differential', type=Path, default=HERE / 'ps5-differential.py')
     p.add_argument('--evidence', type=Path, default=HERE / 'ps5-allocation-evidence.py')
     p.add_argument('-o', '--output', type=Path, help='new archive filename')
+    p.add_argument('--dedup', action='store_true', help='deduplicate raw payload chunks across states; output .tar.zst (default) or .tar.gz')
     p.add_argument('--notes', type=Path, help='optional operation log to include in archive')
     p.add_argument('--full-inode-tables', action='store_true', help='capture uninitialized inode blocks as well')
     p.add_argument('--unknown-byte-limit', type=int, default=16*1024*1024, help='raw bytes per unknown category (-1 unlimited, 0 inventory only; default 16 MiB)')

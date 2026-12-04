@@ -77,3 +77,18 @@ when mounting a source for a new capture. Use distinct mount directories and
 snapshot labels for parallel captures. Prefer persistent physical device paths
 under `/dev/disk/by-id/`. Packaging, listing and reusing already-completed
 captures do not require a mountpoint.
+
+### Deduplicated experiment bundles
+
+```sh
+python3 scripts/ps5-experiments.py package SB{0..8} --dedup -o /mnt/devdrive/sony-SB.tar.zst
+python3 scripts/ps5_dedup.py unpack /mnt/devdrive/sony-SB.tar.zst -o /mnt/devdrive/sony-SB-unpacked
+```
+
+Use explicit existing labels. No mountpoint, key, or recapture is required for
+packaging. The bundle stores decoded payload bytes in a shared SHA-256-indexed
+4 KiB chunk store and compresses once. The unpacker validates payload hashes and
+restores analysis-compatible summaries, pointer evidence and experiment manifest
+(not the original local raw.bin directories). Recompressed Base64 strings may
+vary by zlib version; decoded bytes and other JSON values are preserved. A
+`.tar.gz` output works without installing zstd. Existing archive mode is unchanged.
