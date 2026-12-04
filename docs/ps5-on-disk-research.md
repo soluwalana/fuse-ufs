@@ -1,6 +1,6 @@
 # Sony PS5 USB extended storage: on-disk research reference
 
-**Research checkpoint:** 2026-12-04, after SF0–SF20 and retrospective coverage-v4 captures of SF0/SF1.
+**Research checkpoint:** 2026-12-04, after SF0–SF20 and retrospective coverage-v4 captures across three geometries.
 
 This document records reverse-engineered *on-disk observations*, not an official Sony specification. The goal is native-compatible filesystem inspection and reliable backup/restore of legitimately acquired games and their metadata. Game payloads remain opaque. This is not a package authentication or licensing specification.
 
@@ -25,6 +25,7 @@ Evidence inventory:
 | SE-baseline.summary.json.gz | Original 4 TB volume, independent geometry |
 | sony-SF.tar.zst | 500 GB SSD, 21 native/restored checkpoints, coverage v3 |
 | sony-SF-v4.tar.zst | Retrospective SF0/SF1 capture, coverage v4 |
+| sony-historical-v4.tar.zst | 22 retrospective captures across three geometries, coverage v4; see section 3.5 |
 
 The last two original archives were reopened for this document. Their SHA-256 digests are:
 
@@ -260,6 +261,162 @@ bitmap, region masks, standard rotors and newly allocated/freed extents.
 **Implementation rule:** retain the complete tail verbatim. No zeroing,
 reconstruction, allocation decisions derived from candidate indices, or
 tail modification is justified yet.
+
+### 3.5 Cross-geometry evidence: probable uninitialized-buffer persistence
+
+The retrospective coverage-v4 archive (22 states across 256 GB, 500 GB
+and 4 TB geometries) materially changes the ranking of H-T1–H-T3.
+The preceding analysis validated 29,930 payload references representing
+1,540,848,402 logical bytes. SD remains held out.
+
+All offsets below are absolute within the 65,536-byte inode 3 data
+payload, not relative to the tail or volume.
+
+#### Unrelated application telemetry in SC1
+
+SC1 (LittleBigPlanet installation, 144 CGs) contains UTF-16LE telemetry
+JSON in the area following the allocation records:
+
+| Start offset | Characters | Validation |
+|---|---:|---|
+| 0x8010 | 527 | Partial JSON |
+| 0xc010 | 850 | Complete, parses as JSON |
+
+The complete object contains application/network telemetry configuration
+including isBgsSource, config.events, client:ApplicationError,
+client:NetworkError and client:SmartPrefetch. The strings begin 16 KiB
+apart, each 16 bytes after a 16 KiB boundary. Neither the alignment nor
+the contents establish the original memory allocator or privilege level.
+Full telemetry strings and any embedded values are intentionally omitted.
+
+This is direct evidence that unrelated application data exists in the
+nominal tail, not merely an inference from entropy or numerical patterns.
+
+#### Cross-volume identical suffix
+
+SE0 (4 TB, 1,147 CGs) and SF2 (500 GB, 144 CGs) contain identical
+bytes at every absolute inode-relative offset from 0xe90c through
+0xffff inclusive: 5,876 of 5,876 bytes match.
+
+The 4 TB record area ends at 0xe908, followed by a zero u32 and that
+suffix. The 500 GB record area ends at 0x1d4c. This favors a common
+fixed-size buffer or common data source over a volume-specific
+allocation structure anchored to the start of the tail. High entropy
+does not establish that bytes are cryptographic material.
+
+#### Fixed-offset candidate arrays
+
+| Observation | S1 | SB1 |
+|---|---:|---:|
+| CG count | 74 | 144 |
+| Tail size | 61,676 B | 58,036 B |
+| Candidate u32 count | 1,449 | 1,449 |
+| Start offset | 0x6e90 | 0x6e90 |
+| End offset (exclusive) | 0x8534 | 0x8534 |
+| Unique indices | 1,449 | 1,449 |
+| Valid, bitmap-free global block candidates | All | All |
+
+The arrays occupy exactly 5,796 bytes at identical absolute offsets
+despite different record lengths and tail capacities. This weakens a
+universal tail-relative worklist format. It remains possible that some
+remnants originate in allocation candidate arrays; their presence
+does not establish that they are subsequently consumed by the driver.
+
+    S1:   [header + 74 records] [fill ...] [1,449 u32] [fill ...]
+                                 0x0f14    0x6e90     0x8534
+    SB1:  [header + 144 records] [fill ..] [1,449 u32] [fill ...]
+                                  0x1d4c   0x6e90     0x8534
+    SC1:  [header + records] [...] [JSON ...] [...] [JSON ...]
+                                    0x8010           0xc010
+    SE0:  [header + 1,147 records ........] [0] [identical suffix]
+                                             0xe908  0xe90c
+
+#### Other structured remnants
+
+Representative 16-byte tuples, interpreted as four LE u32 values:
+
+| State | Tuple |
+|---|---|
+| S4 | (895452, 0, 9715, 256) |
+| SA0 | (138, 0, 7196, 256) |
+| S5 | (0, 0, 0, 256) |
+| SB0 | (0, 0, 256, 0) |
+
+S4 includes 3,280 unique candidate block addresses in CG16, all
+bitmap-free; the analogous SA0 field includes repeated small values,
+some corresponding to occupied blocks. A universal descriptor
+interpretation is not established. The S5 and SB0 last nonzero words
+are at absolute offset 0xf004, leaving approximately 4 KiB of zeros.
+Compare absolute offsets as well as tail-relative offsets.
+
+#### Revised model and possible kernel origin
+
+    64 KiB inode 3 data block
+    +-----------------------------------------------+
+    | 12-byte header                                |
+    +-----------------------------------------------+
+    | ncg * 52-byte allocation records              |
+    +-----------------------------------------------+
+    | Remaining bytes: probable reused buffer       |
+    |   candidate arrays / descriptor-like data     |
+    |   unrelated telemetry / fill patterns         |
+    |   high-entropy bytes                          |
+    +-----------------------------------------------+
+
+H-T1 (reused buffer remnants) is strongly supported. H-T2 (allocator
+candidate workspace) remains plausible as the origin of some remnants.
+H-T3 (the entire tail is a required persistent allocation index) is
+substantially weakened, although a smaller meaningful structure within
+some tails is not excluded.
+
+The leading architectural hypothesis is incomplete initialization of a
+kernel-side filesystem buffer before full-block writeback. Inode 3 is
+hidden from the normal directory namespace, stores per-CG allocation
+metadata, and carries a mutation marker coupled to the superblock.
+These are normally managed by the kernel filesystem implementation,
+not ordinary application file writes.
+
+A candidate sequence:
+
+    acquire/reuse a 64 KiB buffer
+        -> initialize header and ncg records
+        -> leave some remaining bytes unchanged
+        -> persist the full block
+
+Application telemetry is compatible with this mechanism: kernel-managed
+I/O buffers can contain data supplied by userspace. A privileged
+userspace service, shared buffer, deliberate common template, or
+incomplete copying from another source cannot be excluded. There is no
+native code or runtime memory instrumentation establishing the actual
+write path, buffer provenance, or privilege boundary.
+
+#### Confidentiality implications
+
+Persisting unrelated data on removable storage may constitute an
+unintended information disclosure, even when the filesystem remains
+structurally valid. If the source is recycled privileged memory, the
+possible impact could extend beyond telemetry to sensitive state or
+internal addresses. Such outcomes are conditional, not observed
+findings. No kernel pointer, credential, cryptographic key,
+privilege-boundary crossing, or exploitability has been demonstrated.
+The volume's encryption and access requirements matter to actual impact.
+
+Keep original evidence access-controlled. Publish structural findings,
+offsets, lengths and hashes rather than raw unrelated memory contents.
+If evidence establishes a security defect, consider coordinated
+disclosure to Sony. Do not claim confirmed kernel-memory leakage or
+severity on disk evidence alone.
+
+**Writer implication:** preserve existing tail bytes verbatim for now.
+The observations substantially reduce the likelihood that every byte
+must be reverse engineered, but do not establish that clearing the tail
+is native-compatible. Never serialize uninitialized host memory when
+constructing new metadata. Any deliberate tail initialization requires
+separate validation on disposable images.
+
+SG should continue checking persistence across attach/restart, equivalent
+operations and different geometries, comparing fixed absolute offsets
+and classifying rather than publishing unrelated application data.
 
 ## 4. Allocation management
 
