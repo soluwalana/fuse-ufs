@@ -13,6 +13,11 @@ spec.loader.exec_module(e)
 
 
 class MountpointTests(unittest.TestCase):
+    def test_sg_and_sf_restore_labels(self):
+        self.assertIsNotNone(e.LABEL.fullmatch('SG20'))
+        self.assertEqual(e.references('SG2'),['--previous','SG1','--baseline','SG0'])
+        self.assertEqual(e.references('SF16'),['--baseline','SF1'])
+
     def test_new_capture_requires_explicit_mountpoint(self):
         args = SimpleNamespace(device=Path('/dev/disk/by-id/test'), mountpoint=None)
         with patch.object(e, 'completed', return_value=False), patch.object(e, 'command') as cmd:

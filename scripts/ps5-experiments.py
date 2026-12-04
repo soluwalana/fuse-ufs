@@ -21,7 +21,7 @@ import tempfile
 import ps5_dedup
 
 HERE = Path(__file__).resolve().parent
-LABEL = re.compile(r'S(?:[A-F]?\d+|[A-D]1\.[0-4]|E-baseline)\Z')
+LABEL = re.compile(r'S(?:[A-G]?\d+|[A-D]1\.[0-4]|E-baseline)\Z')
 SUFFIX = '.summary.json.gz'
 
 
@@ -37,7 +37,7 @@ def command(args, **kwargs):
 def label_key(label):
     if label == 'SE-baseline':
         return ('SE', 0, -1)
-    match = re.fullmatch(r'(S[A-F]?)(\d+)(?:\.(\d+))?', label)
+    match = re.fullmatch(r'(S[A-G]?)(\d+)(?:\.(\d+))?', label)
     if match[3] is not None:
         return (match[1], int(match[2]), int(match[3]))
     return (match[1], 0, int(match[2]))
@@ -88,12 +88,12 @@ def discover(args, images):
     labels = set()
     for path in args.study_dir.glob('*' + SUFFIX):
         label = path.name[:-len(SUFFIX)]
-        if LABEL.fullmatch(label) and (label == 'SE-baseline' or label[1:2] in 'ABCDEF'):
+        if LABEL.fullmatch(label) and (label == 'SE-baseline' or label[1:2] in 'ABCDEFG'):
             labels.add(label)
     if images:
         for path in args.image_dir.glob('s*-ps5.img'):
             label = path.name[:-len('-ps5.img')].upper()
-            if LABEL.fullmatch(label) and label[1:2] in 'ABCDEF':
+            if LABEL.fullmatch(label) and label[1:2] in 'ABCDEFG':
                 labels.add(label)
     return sorted(labels, key=label_key)
 
@@ -102,6 +102,9 @@ def references(label, common_baseline=None):
     series, group, number = label_key(label)
     if label == 'SE-baseline':
         return []
+    if label == 'SF16':
+        # A restored SF1 image is not a native transition from SF15.
+        return ['--baseline', 'SF1']
     if series in ('SE', 'SF'):
         baseline = 'SE-baseline'
         previous = (('SE-baseline' if series == 'SE' else 'SE1') if number == 0
@@ -259,7 +262,7 @@ def package(args, states):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action', choices=('capture', 'package', 'run', 'list'))
-    p.add_argument('states', nargs='*', help='explicit labels, e.g. SA0 SA1 SA2 SE-baseline; default discovers SA–SF')
+    p.add_argument('states', nargs='*', help='explicit labels, e.g. SA0 SA1 SA2 SE-baseline; default discovers SA–SG')
     p.add_argument('--device', type=Path, help='physical PS5 disk; capture one explicit state without a full image')
     p.add_argument('--common-baseline', help='existing exact restored 256 GB baseline label, e.g. S0 or SA0')
     p.add_argument('--image-dir', type=Path, default=Path('/mnt/devdrive'))

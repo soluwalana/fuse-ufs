@@ -104,3 +104,14 @@ captured byte totals are listed in the coverage manifest. Ordinary package
 payloads remain excluded. The unknown extent cap does not apply to selected
 metadata files. Existing completed snapshots are not retroactively upgraded;
 reacquire missing file contents from retained images when needed.
+
+### Application metadata coverage v4
+
+Capture all root-reachable regular files up to 1 MiB, plus known application,
+patch, PFS bitmap, and PDB metadata of any logical size. Never read files
+ending in .pkg or .pfs (case-insensitive). Directory traversal is independent
+of inode scan order; paths and hardlink names are recorded losslessly as hex
+alongside display paths. Unknown larger named files are inventoried, not read.
+The hidden inode 3 allocation table remains separately captured. Existing v3
+snapshots are not upgraded in place. Use a separate --study-dir for recaptures.
+Review metadata for private information before sharing.

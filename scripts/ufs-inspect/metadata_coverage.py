@@ -7,10 +7,14 @@ ranges. No ordinary large-file payload is read.
 import collections
 import struct
 
-VERSION = 3
+VERSION = 4
+SMALL_FILE_LIMIT = 1024 * 1024
+PAYLOAD_SUFFIXES = (b'.pkg', b'.pfs')
 CHUNK = 1024 * 1024
 APP_NAMES = frozenset((b'app.json', b'app.json.org', b'app.xml', b'app.pbm',
-                       b'app.crc', b'disc_info.dat', b'app.pbm.backup'))
+                       b'app.crc', b'disc_info.dat', b'app.pbm.backup',
+                       b'patch.json', b'patch.pbm', b'patch.pbm.backup', b'patch.xml',
+                       b'pfs.pbm', b'pfs.pbm.backup'))
 
 
 def ceil(n, d):
@@ -51,10 +55,9 @@ class Coverage:
         self.limit = args.unknown_byte_limit
         self.owners = bytearray(ceil(g['size'],8))
         self.maps = {}
-        self.names = collections.defaultdict(set)
         self.regular = {}
-        self.listener_dirs = set()
-        self.stamp_entries = collections.defaultdict(set)
+        self.entries = collections.defaultdict(set)
+        self.directories = {2}
         self.report = dict(version=VERSION, inode_tables='all' if self.full else 'initialized',
                            unknown_byte_limit=self.limit, source_bytes=src.size,
                            filesystem_bytes=src.limit, initialized_inode_blocks=0,
@@ -124,6 +127,8 @@ class Coverage:
         self.claim(ptr,allocated)
 
     def inode(self, ino, typ, d):
+        if typ == 0o040000:
+            self.directories.add(ino)
         if typ == 0o100000:
             # Retain only roots, not millions of game-data block pointers.
             self.regular[ino] = (d['size'],tuple(d['db']),tuple(d['ib']))
@@ -134,12 +139,40 @@ class Coverage:
             if not ino:
                 continue
             name = bytes.fromhex(entry['name_hex'])
-            if name in APP_NAMES:
-                self.names[ino].add(entry['name_hex'])
-            if parent == 2 and name == b'media_event_listener':
-                self.listener_dirs.add(ino)
-            if name == b'stamps':
-                self.stamp_entries[parent].add(ino)
+            if name not in (b'.', b'..'):
+                self.entries[parent].add((ino,name))
+
+    def file_paths(self):
+        """Resolve root-relative paths after the unordered inode scan.
+
+        Traverse directories once (even malformed cycles). Retain all direct
+        hardlink names for regular files; never follow symlinks.
+        """
+        result = collections.defaultdict(set)
+        pending = collections.deque([(2,b'')])
+        seen = {2}
+        while pending:
+            parent,prefix = pending.popleft()
+            for ino,name in sorted(self.entries[parent]):
+                path = prefix+b'/'+name
+                if ino in self.directories and ino not in seen:
+                    seen.add(ino)
+                    pending.append((ino,path))
+                elif ino in self.regular:
+                    result[ino].add(path)
+        return result
+
+    @staticmethod
+    def metadata_reason(path, size):
+        name = path.rsplit(b'/',1)[-1].lower()
+        if name.endswith(PAYLOAD_SUFFIXES):
+            return None
+        if (name in APP_NAMES or name.endswith(b'.pdb') or
+                path == b'/media_event_listener/stamps'):
+            return 'explicit'
+        if size <= SMALL_FILE_LIMIT:
+            return 'small-file'
+        return None
 
     def metadata_blocks(self, size, direct, indirect):
         """Walk only selected metadata files; preserve holes without reading them."""
@@ -192,30 +225,35 @@ class Coverage:
 
     def finish(self, findings):
         g,f = self.g,self.f
-        stamp_inodes = set()
-        for parent in self.listener_dirs:
-            stamp_inodes.update(self.stamp_entries.get(parent,()))
-        for ino in stamp_inodes:
-            self.names[ino].add(b'stamps'.hex())
-        for ino,names in sorted(self.names.items()):
-            roots = self.regular.get(ino)
-            row = dict(inode=ino,names_hex=sorted(names))
-            if ino in stamp_inodes:
-                row['path'] = '/media_event_listener/stamps'
-            if roots is None:
-                row['status']='not-resolved'
-                self.report['app_files'].append(row)
-                continue
+        paths = self.file_paths()
+        self.report['small_file_limit'] = SMALL_FILE_LIMIT
+        self.report['omitted_regular_files'] = []
+        for ino,roots in sorted(self.regular.items()):
             size,direct,indirect = roots
-            row.update(size=size,status='captured-logical-blocks',captured_bytes=0,hole_ranges=[])
+            aliases = sorted(paths.get(ino,()))
+            # Hidden inode 3 is captured separately by the Sony inspector.
+            # No guesswork about unnamed files or their data contents.
+            if not aliases:
+                continue
+            reasons = {self.metadata_reason(path,size) for path in aliases}
+            names = sorted({p.rsplit(b'/',1)[-1].hex() for p in aliases})
+            row = dict(inode=ino,names_hex=names,
+                       paths_hex=[p.hex() for p in aliases],
+                       paths=[p.decode('utf-8','backslashreplace') for p in aliases],
+                       size=size)
+            row['path'] = row['paths'][0]
+            if not (reasons- {None}):
+                self.report['omitted_regular_files'].append(dict(row,reason='payload-or-over-limit'))
+                continue
+            row.update(selection='explicit' if 'explicit' in reasons else 'small-file',
+                       status='captured-logical-blocks',captured_bytes=0,hole_ranges=[])
             cursor = 0
             for lbn,ptr,n in self.metadata_blocks(size,direct,indirect):
                 offset = lbn*self.b
                 if offset > cursor:
                     row['hole_ranges'].append([cursor,offset-cursor])
-                fields = {'logical_block':lbn,'logical_offset':offset,'names_hex':sorted(names)}
-                if ino in stamp_inodes:
-                    fields['path'] = row['path']
+                fields = {'logical_block':lbn,'logical_offset':offset,'names_hex':names,
+                          'path':row['path'],'paths_hex':row['paths_hex']}
                 self.w.record(f'app-metadata/{ino}/{lbn}','app-metadata',ptr*f,
                               self.src.read(ptr*f,n),fields)
                 row['captured_bytes'] += n
