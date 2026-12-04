@@ -242,7 +242,8 @@ class Coverage:
                        paths=[p.decode('utf-8','backslashreplace') for p in aliases],
                        size=size)
             row['path'] = row['paths'][0]
-            if not (reasons- {None}):
+            if (any(p.lower().endswith(PAYLOAD_SUFFIXES) for p in aliases) or
+                    not (reasons - {None})):
                 self.report['omitted_regular_files'].append(dict(row,reason='payload-or-over-limit'))
                 continue
             row.update(selection='explicit' if 'explicit' in reasons else 'small-file',

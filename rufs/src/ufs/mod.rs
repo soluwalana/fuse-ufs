@@ -1209,6 +1209,24 @@ mod t {
 	}
 
 	#[test]
+	fn sony_extent_and_hidden_inode_are_protected() {
+		let mut ufs = open(image(&superblock())).unwrap();
+		let table = unsafe { InodeNum::new(3) };
+		assert!(ufs.ps5_check_ordinary_inode(table).is_ok());
+		assert!(ufs.check_data_extent(64, 8).is_ok());
+		ufs.profile = Profile::Ps5;
+		ufs.ps5_table_fragment = Some(64);
+		assert_eq!(ufs.ps5_check_ordinary_inode(table).unwrap_err().raw_os_error(), Some(libc::EPERM));
+		assert!(ufs.read_inode(table).is_err());
+		assert!(ufs.inode_write(table, 0, b"x").is_err());
+		for (start, count) in [(64, 8), (64, 1), (71, 1)] {
+			assert!(ufs.check_data_extent(start, count).is_err());
+		}
+		assert!(ufs.check_standard_data_extent(64, 8).is_ok());
+		assert!(ufs.check_data_extent(72, 8).is_ok());
+	}
+
+	#[test]
 	fn negative_fpg() {
 		let mut sb = superblock();
 		sb.fpg = -1;

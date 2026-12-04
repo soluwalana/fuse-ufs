@@ -39,7 +39,7 @@ class Tests(unittest.TestCase):
         c.directory(2,[ent(20,'media_event_listener'),ent(30,'other'),ent(40,'app'),ent(50,'bgft')])
         for n in (20,30,40,50):
             c.inode(n,0o040000,{})
-        c.directory(50,[ent(51,'d0.pdb'),ent(52,'other.dat'),ent(53,'small.pkg'),ent(54,'large.bin')])
+        c.directory(50,[ent(51,'d0.pdb'),ent(52,'other.dat'),ent(53,'small.pkg'),ent(53,'alias.dat'),ent(54,'large.bin')])
         inode(51,21,[56]); inode(52,8,[57]); inode(53,10,[58]); inode(54,2*1024*1024,[])
         c.directory(40,[ent(41,'app.pbm.backup'),ent(42,'app.crc'),ent(43,'app_01.pkg')])
         inode(21,12,[10]); inode(31,12,[11]); inode(41,3,[12])
