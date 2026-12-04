@@ -21,7 +21,7 @@ import tempfile
 import ps5_dedup
 
 HERE = Path(__file__).resolve().parent
-LABEL = re.compile(r'S(?:[A-G]?\d+|[A-D]1\.[0-4]|E-baseline)\Z')
+LABEL = ps5_dedup.LABEL  # One label grammar for discovery, capture, pack and unpack.
 SUFFIX = '.summary.json.gz'
 
 

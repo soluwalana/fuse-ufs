@@ -23,7 +23,7 @@ import zlib
 
 CHUNK = 4096
 SCHEMA = 1
-LABEL = re.compile(r'S(?:[A-F]?\d+|[A-D]1\.[0-4]|E-baseline)\Z')
+LABEL = re.compile(r'S(?:[A-G]?\d+|[A-D]1\.[0-4]|E-baseline)\Z')
 SUFFIX = '.summary.json.gz'
 U32 = struct.Struct('<I')
 
