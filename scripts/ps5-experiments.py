@@ -37,7 +37,7 @@ def command(args, **kwargs):
 def label_key(label):
     if label == 'SE-baseline':
         return ('SE', 0, -1)
-    match = re.fullmatch(r'(S[A-G]?)(\d+)(?:\.(\d+))?', label)
+    match = re.fullmatch(r'(S[A-H]?)(\d+)(?:\.(\d+))?', label)
     if match[3] is not None:
         return (match[1], int(match[2]), int(match[3]))
     return (match[1], 0, int(match[2]))
@@ -264,7 +264,7 @@ def package(args, states):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action', choices=('capture', 'package', 'run', 'list'))
-    p.add_argument('states', nargs='*', help='explicit labels, e.g. SA0 SA1 SA2 SE-baseline; default discovers S0–S9, SA–SG and SE-baseline (all valid labels)')
+    p.add_argument('states', nargs='*', help='explicit labels, e.g. SA0 SA1 SA2 SE-baseline; default discovers S0–S9, SA–SH and SE-baseline (all valid labels)')
     p.add_argument('--device', type=Path, help='physical PS5 disk; capture one explicit state without a full image')
     p.add_argument('--common-baseline', help='existing exact restored 256 GB baseline label, e.g. S0 or SA0')
     p.add_argument('--image-dir', type=Path, default=Path('/mnt/devdrive'))

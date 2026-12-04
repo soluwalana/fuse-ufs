@@ -16,6 +16,7 @@ spec.loader.exec_module(e)
 class MountpointTests(unittest.TestCase):
     def test_sg_and_sf_restore_labels(self):
         self.assertIsNotNone(e.LABEL.fullmatch('SG20'))
+        self.assertEqual(e.references('SH1'),[('--previous','SH0'),('--baseline','SH0')])
         self.assertEqual(e.references('SG2'),[('--previous','SG1'),('--baseline','SG0')])
         self.assertEqual(e.references('SF16'),[('--baseline','SF1')])
 

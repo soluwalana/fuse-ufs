@@ -23,7 +23,7 @@ class Tests(unittest.TestCase):
                 continue
             with self.subTest(extension=extension), tempfile.TemporaryDirectory() as t:
                 root=Path(t)
-                states=['S0','SB0','SB1','SE-baseline','SG32']
+                states=['S0','SB0','SB1','SE-baseline','SG32','SH1']
                 a=b'a'*4096
                 b=b'b'*4096
                 c=b'c'*23
