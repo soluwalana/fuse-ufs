@@ -88,13 +88,15 @@ def discover(args, images):
     labels = set()
     for path in args.study_dir.glob('*' + SUFFIX):
         label = path.name[:-len(SUFFIX)]
-        if LABEL.fullmatch(label) and (label == 'SE-baseline' or label[1:2] in 'ABCDEFG'):
+        if path.is_file() and LABEL.fullmatch(label):
             labels.add(label)
     if images:
         for path in args.image_dir.glob('s*-ps5.img'):
             label = path.name[:-len('-ps5.img')].upper()
-            if LABEL.fullmatch(label) and label[1:2] in 'ABCDEFG':
+            if path.is_file() and LABEL.fullmatch(label):
                 labels.add(label)
+        if image_path(args, 'SE-baseline').is_file():
+            labels.add('SE-baseline')
     return sorted(labels, key=label_key)
 
 
@@ -104,7 +106,7 @@ def references(label, common_baseline=None):
         return []
     if label == 'SF16':
         # A restored SF1 image is not a native transition from SF15.
-        return ['--baseline', 'SF1']
+        return [('--baseline', 'SF1')]
     if series in ('SE', 'SF'):
         baseline = 'SE-baseline'
         previous = (('SE-baseline' if series == 'SE' else 'SE1') if number == 0
@@ -262,7 +264,7 @@ def package(args, states):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action', choices=('capture', 'package', 'run', 'list'))
-    p.add_argument('states', nargs='*', help='explicit labels, e.g. SA0 SA1 SA2 SE-baseline; default discovers SA–SG')
+    p.add_argument('states', nargs='*', help='explicit labels, e.g. SA0 SA1 SA2 SE-baseline; default discovers S0–S9, SA–SG and SE-baseline (all valid labels)')
     p.add_argument('--device', type=Path, help='physical PS5 disk; capture one explicit state without a full image')
     p.add_argument('--common-baseline', help='existing exact restored 256 GB baseline label, e.g. S0 or SA0')
     p.add_argument('--image-dir', type=Path, default=Path('/mnt/devdrive'))
