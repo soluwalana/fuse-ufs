@@ -204,7 +204,7 @@ def snapshot(args):
                 d['inline_symlink_hex']=raw[112:112+min(d['size'],120)].hex()
             w.record(key,'inode',off,raw,d); counts['inodes']+=1
             if not d['mode'] or ino<2: return typ
-            if coverage: coverage.inode(ino,typ,d['size'])
+            if coverage: coverage.inode(ino,typ,d)
             if typ not in (0o100000,0o040000,0o120000): return typ
             seen=set(); data_count=0; storage=0; logical_blocks=ceil(d['size'],b)
             def valid_ptr(ptr,nbytes):
@@ -226,7 +226,7 @@ def snapshot(args):
                         if reclen<8 or reclen%4 or pos+reclen>logical or pos//512!=(pos+reclen-1)//512 or (num and namelen>reclen-8):
                             issue(key,f'invalid directory record at {lbn*b+pos}'); break
                         entries.append({'offset':lbn*b+pos,'ino':num,'reclen':reclen,'type':dt,'name_hex':content[pos+8:pos+8+namelen].hex() if num else ''}); pos+=reclen
-                    if coverage: coverage.directory(entries)
+                    if coverage: coverage.directory(ino,entries)
                     w.record(f'dir/{ino}/{lbn}','directory',ptr*f,content,{'entries':entries})
             def indirect(ptr,level,start):
                 nonlocal storage

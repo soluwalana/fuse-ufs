@@ -5,12 +5,12 @@ decision. Unknown bytes are limited independently for orphan and trailing
 ranges. No ordinary large-file payload is read.
 """
 import collections
+import struct
 
-VERSION = 2
+VERSION = 3
 CHUNK = 1024 * 1024
 APP_NAMES = frozenset((b'app.json', b'app.json.org', b'app.xml', b'app.pbm',
-                       b'app.crc', b'disc_info.dat'))
-APP_MAX = 1024 * 1024
+                       b'app.crc', b'disc_info.dat', b'app.pbm.backup'))
 
 
 def ceil(n, d):
@@ -51,9 +51,10 @@ class Coverage:
         self.limit = args.unknown_byte_limit
         self.owners = bytearray(ceil(g['size'],8))
         self.maps = {}
-        self.small = collections.defaultdict(list)
         self.names = collections.defaultdict(set)
-        self.app_sizes = {}
+        self.regular = {}
+        self.listener_dirs = set()
+        self.stamp_entries = collections.defaultdict(set)
         self.report = dict(version=VERSION, inode_tables='all' if self.full else 'initialized',
                            unknown_byte_limit=self.limit, source_bytes=src.size,
                            filesystem_bytes=src.limit, initialized_inode_blocks=0,
@@ -121,17 +122,63 @@ class Coverage:
 
     def data(self, ino, typ, size, ptr, lbn, logical, allocated):
         self.claim(ptr,allocated)
-        if typ == 0o100000 and size <= APP_MAX:
-            self.small[ino].append((lbn,ptr,logical))
 
-    def inode(self, ino, typ, size):
+    def inode(self, ino, typ, d):
         if typ == 0o100000:
-            self.app_sizes[ino] = size
+            # Retain only roots, not millions of game-data block pointers.
+            self.regular[ino] = (d['size'],tuple(d['db']),tuple(d['ib']))
 
-    def directory(self, entries):
+    def directory(self, parent, entries):
         for entry in entries:
-            if entry['ino'] and bytes.fromhex(entry['name_hex']) in APP_NAMES:
-                self.names[entry['ino']].add(entry['name_hex'])
+            ino = entry['ino']
+            if not ino:
+                continue
+            name = bytes.fromhex(entry['name_hex'])
+            if name in APP_NAMES:
+                self.names[ino].add(entry['name_hex'])
+            if parent == 2 and name == b'media_event_listener':
+                self.listener_dirs.add(ino)
+            if name == b'stamps':
+                self.stamp_entries[parent].add(ino)
+
+    def metadata_blocks(self, size, direct, indirect):
+        """Walk only selected metadata files; preserve holes without reading them."""
+        b,f = self.b,self.f
+        total = ceil(size,b)
+        nindir = b//8
+        seen = set()
+        def valid(ptr, n):
+            if ptr <= 0 or ptr*f+n > self.src.limit:
+                raise ValueError('metadata file pointer outside filesystem')
+        def data(ptr, lbn):
+            if ptr:
+                if lbn >= total:
+                    raise ValueError('metadata file pointer beyond EOF')
+                n = min(b,size-lbn*b)
+                valid(ptr,n)
+                yield lbn,ptr,n
+        def walk(ptr,level,start):
+            if not ptr:
+                return
+            if ptr in seen or start >= total:
+                raise ValueError('invalid metadata indirect pointer')
+            seen.add(ptr)
+            valid(ptr,b)
+            raw = self.src.read(ptr*f,b)
+            stride = nindir**(level-1)
+            for i,(child,) in enumerate(struct.iter_unpack(self.g['_endian']+'q',raw)):
+                if child:
+                    lbn = start+i*stride
+                    if level == 1:
+                        yield from data(child,lbn)
+                    else:
+                        yield from walk(child,level-1,lbn)
+        for i,ptr in enumerate(direct):
+            yield from data(ptr,i)
+        start = len(direct)
+        for level,ptr in enumerate(indirect,1):
+            yield from walk(ptr,level,start)
+            start += nindir**level
 
     def unknown_range(self, category, start, length):
         stat = self.report['unknown'].setdefault(category,dict(bytes=0,captured_bytes=0,omitted_ranges=[]))
@@ -145,19 +192,36 @@ class Coverage:
 
     def finish(self, findings):
         g,f = self.g,self.f
+        stamp_inodes = set()
+        for parent in self.listener_dirs:
+            stamp_inodes.update(self.stamp_entries.get(parent,()))
+        for ino in stamp_inodes:
+            self.names[ino].add(b'stamps'.hex())
         for ino,names in sorted(self.names.items()):
-            size = self.app_sizes.get(ino)
-            if size is None:
-                self.report['app_files'].append(dict(inode=ino,names_hex=sorted(names),status='not-resolved'))
+            roots = self.regular.get(ino)
+            row = dict(inode=ino,names_hex=sorted(names))
+            if ino in stamp_inodes:
+                row['path'] = '/media_event_listener/stamps'
+            if roots is None:
+                row['status']='not-resolved'
+                self.report['app_files'].append(row)
                 continue
-            row = dict(inode=ino,names_hex=sorted(names),size=size)
-            if size>APP_MAX:
-                row['status']='over-limit'
-            else:
-                row['status']='captured-logical-blocks'
-                for lbn,ptr,n in self.small.get(ino,()):
-                    self.w.record(f'app-metadata/{ino}/{lbn}','app-metadata',ptr*f,
-                                  self.src.read(ptr*f,n),{'logical_block':lbn,'names_hex':sorted(names)})
+            size,direct,indirect = roots
+            row.update(size=size,status='captured-logical-blocks',captured_bytes=0,hole_ranges=[])
+            cursor = 0
+            for lbn,ptr,n in self.metadata_blocks(size,direct,indirect):
+                offset = lbn*self.b
+                if offset > cursor:
+                    row['hole_ranges'].append([cursor,offset-cursor])
+                fields = {'logical_block':lbn,'logical_offset':offset,'names_hex':sorted(names)}
+                if ino in stamp_inodes:
+                    fields['path'] = row['path']
+                self.w.record(f'app-metadata/{ino}/{lbn}','app-metadata',ptr*f,
+                              self.src.read(ptr*f,n),fields)
+                row['captured_bytes'] += n
+                cursor = offset+n
+            if cursor < size:
+                row['hole_ranges'].append([cursor,size-cursor])
             self.report['app_files'].append(row)
         self.report['ownership_candidate_complete'] = (len(self.maps)==g['ncg'] and not findings)
         self.report['ownership_groups_scanned'] = len(self.maps)

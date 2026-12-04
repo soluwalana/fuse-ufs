@@ -58,7 +58,7 @@ and https://cgit.freebsd.org/src/tree/sys/ufs/ffs/fs.h .
 
 PS5 differential captures enable expanded coverage by default. For standalone
 inspection pass `--expanded`. This records initialized inode blocks (including
-free inode records), reserved gaps, small named application metadata files,
+free inode records), reserved gaps, selected application metadata files,
 and a conventional-UFS2 candidate ownership audit. Unknown allocated extents
 and bytes after the filesystem boundary on the decrypted provider are captured
 up to 16 MiB per category; omitted ranges are explicitly listed in the coverage
@@ -92,3 +92,15 @@ restores analysis-compatible summaries, pointer evidence and experiment manifest
 (not the original local raw.bin directories). Recompressed Base64 strings may
 vary by zlib version; decoded bytes and other JSON values are preserved. A
 `.tar.gz` output works without installing zstd. Existing archive mode is unchanged.
+
+### Application metadata coverage v3
+
+Expanded captures include `app.json`, `app.json.org`, `app.xml`, `app.pbm`,
+`app.pbm.backup`, `app.crc`, `disc_info.dat` and the exact root-relative
+`/media_event_listener/stamps` file. The previous 1 MiB per-file cutoff is
+removed for these explicitly selected names only. Direct and indirect blocks
+are captured at logical file length (not slack); sparse hole ranges and
+captured byte totals are listed in the coverage manifest. Ordinary package
+payloads remain excluded. The unknown extent cap does not apply to selected
+metadata files. Existing completed snapshots are not retroactively upgraded;
+reacquire missing file contents from retained images when needed.
