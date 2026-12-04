@@ -768,18 +768,18 @@ The dedup bundle stores raw_zlib_b64 payloads as descriptors containing length, 
 
 See [SG protocol](ps5-sg-experiments.md). Prioritize V4 before/after evidence for failed and successful Magicka transfers, including separate safe-eject and reconnect checkpoints; repeat with LBP present on USB to test the cross-reference.
 
-Additional SG controls (labels may be scheduled after the existing SG sequence; record actual predecessors):
+SG12–SG17 now follow SG11 directly (the former repeated batch-pressure proposal is retired because SF already covered it). Record actual predecessors:
 
 | State | Operation |
 |---|---|
-| SG21 | Magicka to USB |
-| SG22 | LBP to USB |
-| SG23 | Magicka to console, leave LBP on USB |
-| SG24 | Reconnect and observe |
-| SG25 | LBP to console |
-| SG26 | Reconnect and observe |
+| SG12 | Magicka to USB |
+| SG13 | LBP to USB |
+| SG14 | Magicka to console, leave LBP on USB |
+| SG15 | Reconnect and observe |
+| SG16 | LBP to console |
+| SG17 | Reconnect and observe |
 
-Record exact prompts, actions, console firmware, title/patch version, base provenance, per-direction timing, free-space report and session boundaries. Compare PDB field-level changes, task IDs, embedded manifest bytes, prefix, stamps and inode 3 independently. During pressure tests measure actual excluded blocks and per-CG eligibility, not just cumulative SSD writes. If releases stay eager, repeated writes alone cannot establish a reservation threshold.
+Record exact prompts, actions, console firmware, title/patch version, base provenance, per-direction timing, free-space report and session boundaries. Compare PDB field-level changes, task IDs, embedded manifest bytes, prefix, stamps and inode 3 independently. Reuse SF for allocation-pressure analysis; no repeat batch workload is required. Any future targeted pressure study should be independent of SG and control eligibility, capacity and placement. Optional SG18–SG23 provide attach/restart and small-title tail controls.
 
 Tail-specific measurements and falsification criteria are in the SG protocol; retain the complete tail at every checkpoint, even when the table marker and record array are unchanged.
 

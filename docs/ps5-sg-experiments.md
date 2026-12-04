@@ -1,4 +1,4 @@
-# SG — transfer metadata and deferred allocation
+# SG — transfer metadata, reconciliation and inode 3 tail controls
 
 Prerequisites: capture coverage v4, a disposable PS5 external volume, Magicka
 installed on the console, and a usable backup or reinstall source. Preserve
@@ -7,9 +7,11 @@ IDs, provenance, per-leg duration, reported free space, exact prompt text and
 selection, and any database repair/eject. Capture metadata after a safe eject;
 never attach the same device to two hosts simultaneously.
 
-Recapture retained SF0 and SF1 images with v4 into a separate study directory.
-Do not claim historical v3 snapshots contain the missing PDB bytes. Do not
-attach restored SF1 to the console simply to recapture its metadata.
+Reuse the completed SF and historical V4 captures. SF already established
+eager/deferred release, excluded-region accumulation and reuse of previously
+excluded regions. SF0/SF1 have been recaptured with V4; later SF v3 snapshots
+lack some application metadata payloads. No additional batch-pressure
+transfers or historical recaptures are required for SG.
 
 ## Transfer lifecycle
 
@@ -34,39 +36,23 @@ and record the action separately; SG3/5/7/9/11 can include reconciliation.
 A clean transfer without a prompt is a useful control. If Magicka is missing
 or cannot be safely moved, stop this sequence and record the actual state.
 If all trials succeed, repeat Magicka pairs under additional labels before
-starting the pressure experiment or note the negative result. Do not
+starting the cross-title control or note the negative result. Do not
 interpret absence of a prompt as proof of no latent inconsistency.
 
-## Allocation pressure (no reformat or restore between rounds)
+## Allocation pressure: completed in SF
 
-Use the four-game CD, Witcher, Astro, LBP workload already measured in SF18
-(~185 GB). Confirm all four exist on the console and sufficient free space
-exists before starting. Each leg uses one uninterrupted session; safe eject
-only at the checkpoints.
+The previously proposed SG12–SG20 batch transfers are removed, not
+repeated. Use SF for existing reclamation and eligibility evidence.
+A future controlled pressure experiment, if needed, should be independent
+of SG and vary advertised eligibility while controlling physical free
+capacity, locality, allocation class and session history. Repeated batch
+transfers alone cannot establish a precise reclamation threshold.
 
-| Label | Native operation before capture |
-| --- | --- |
-| SG12 | Move batch console to external, same order |
-| SG13 | Move batch external to console, same order |
-| SG14 | Repeat SG12 |
-| SG15 | Repeat SG13 |
-| SG16 | Repeat SG12 |
-| SG17 | Repeat SG13 |
-| SG18 | Repeat SG12 only if more pressure needed |
-| SG19 | Repeat SG13 if SG18 performed |
-| SG20 | Reconnect without transfer; safe eject |
-
-Track per-CG bitmap-free-but-mask-excluded regions, their actual block counts,
-mask transitions, counter residuals, marker delta, payload placement and
-PDB paths/content hashes. Pressure is measured by excluded-region state,
-not just cumulative writes. Stop when reuse is observed or no exclusions
-accumulate; additional cycles cannot prove a threshold if releases are eager.
-No snapshots are taken mid-transfer, so direct endpoint transitions cannot
-establish within-transaction ordering.
-
-If the pressure sequence does not reproduce lazy release, perform a separate
-single-title delete-vs-move experiment on a backed-up, reinstallable title
-and record a new baseline; never delete the sole copy of a game.
+SG0–SG11 retain their original operations. The cross-title control now
+uses SG12–SG17. These supersede the previous proposed SG21–SG26 labels.
+The optional tail controls follow as SG18–SG23. These are protocol labels,
+not instructions to rename any existing capture; preserve historical
+manifests and record actual operations if a superseded plan was run.
 
 ## Analysis targets
 
@@ -77,23 +63,24 @@ and record a new baseline; never delete the sole copy of a game.
 - Compare excluded regions and marker/counter residuals per CG against physical
   free bitmap; determine whether eager and lazy release correlate with task
   type or state.
-- Test whether reuse occurs before apparent eligibility exhaustion at global
-  and per-CG scales. No on-disk writer for uncertain fields until validated.
+- Reuse SF for allocation-pressure and fallback analysis. Evaluate new SG
+  accounting changes opportunistically, without extra batch transfers.
+  No on-disk writer for uncertain fields until validated.
 
-## Cross-title task control (SG21–SG26)
+## Cross-title task control (SG12–SG17)
 
-This extension preserves the existing SG0–SG20 labels. SF-v4 identified a
+Continue directly from SG11. SF-v4 identified a
 PlayGo d0 reference from LBP to Magicka's BGFT task. Test coexistence
 without conflating it with the single-title round trips.
 
 | Label | Native operation before capture |
 | --- | --- |
-| SG21 | Magicka console to USB |
-| SG22 | LBP console to USB, Magicka remains present |
-| SG23 | Magicka USB to console, leave LBP on USB |
-| SG24 | Reconnect only; record any duplicate prompt or cleanup |
-| SG25 | LBP USB to console |
-| SG26 | Reconnect only |
+| SG12 | Magicka console to USB |
+| SG13 | LBP console to USB, Magicka remains present |
+| SG14 | Magicka USB to console, leave LBP on USB |
+| SG15 | Reconnect only; record any duplicate prompt or cleanup |
+| SG16 | LBP USB to console |
+| SG17 | Reconnect only |
 
 Safe eject and capture after each row. Start only when both games have
 verified console copies. Compare BGFT IDs, PDB 0xf431a paths, task payload
@@ -103,7 +90,7 @@ fresh install. Keep the verified console copy when resolving prompts.
 
 ## Inode 3 tail investigation (apply to every SG capture)
 
-See [research reference, section 3.4](ps5-on-disk-research.md#34-tail-structure-and-allocator-workspace-hypothesis-sf-follow-up).
+See [research reference, section 3.4](ps5-on-disk-research.md#34-tail-structure-and-allocator-workspace-hypothesis-sf-follow-up) and [section 3.5](ps5-on-disk-research.md#35-cross-geometry-evidence-probable-uninitialized-buffer-persistence). Historical V4 evidence strongly favors reused buffer remnants. Compare absolute inode-relative offsets as well as tail-relative offsets; keep unrelated application data private.
 The tail is already included in the full inode 3 payload; no new raw
 capture scope or additional large image is required for these checks.
 
@@ -140,21 +127,21 @@ For each state, record:
   Compare whether a tail persists or is overwritten after a no-transfer
   attachment, restart, identical operation, or unrelated game operation.
 
-### Additional tail controls (SG27–SG32, optional)
+### Additional tail controls (SG18–SG23, optional)
 
-These are low-cost metadata checkpoints, except for the two small-title
-transfers. Continue from SG26 only if Magicka and LBP are safely back on
+These are optional metadata checkpoints and small-title transfers.
+Continue from SG17 only if Magicka and LBP are safely back on
 the console; otherwise record the actual state and defer the branch.
 Do not reformat between these controls.
 
 | Label | Native operation before capture | Principal question |
 | --- | --- | --- |
-| SG27 | Reconnect, idle for a recorded interval, safely eject | Does tail change absent a transfer? |
-| SG28 | Reconnect, full console restart while external storage is attached, then safe eject | Does a new boot replace/preserve workspace? |
-| SG29 | Magicka console to USB, safe eject | Is a new candidate list/tuple layout produced? |
-| SG30 | Magicka USB to console, safe eject | Does the list track the actual release or another CG? |
-| SG31 | Repeat the Magicka round trip in one session, safe eject | Is the same operation history-dependent? |
-| SG32 | Reconnect only, safe eject | Does tail persistence correlate with application reconciliation? |
+| SG18 | Reconnect, idle for a recorded interval, safely eject | Does tail change absent a transfer? |
+| SG19 | Reconnect, full console restart while external storage is attached, then safe eject | Does a new boot replace/preserve workspace? |
+| SG20 | Magicka console to USB, safe eject | Is a new candidate list/tuple layout produced? |
+| SG21 | Magicka USB to console, safe eject | Does the list track the actual release or another CG? |
+| SG22 | Repeat the Magicka round trip in one session, safe eject | Is the same operation history-dependent? |
+| SG23 | Reconnect only, safe eject | Does tail persistence correlate with application reconciliation? |
 
 Record restart type and duration, idle interval, automatic background
 updates/repairs, and exact chronological predecessors. Use normal console
@@ -169,13 +156,35 @@ restore as a native mutation. This is not a complete reset of the
 console's internal state. Avoid this control if it risks a sole copy or
 the expected internal state cannot be recovered.
 
-For geometry scaling, first reuse existing S/SA/SB/SC/SE/SF evidence rather
-than acquire additional full images. Compare maximum observed list capacity
+For geometry scaling, reuse the completed historical V4 and SF evidence;
+no additional full images are required. The observed fixed-offset arrays
+already weaken a universal tail-relative worklist interpretation. Compare maximum observed list capacity
 to floor((65536 - (12 + 52*ncg))/4), accounting separately for a leading
 word or sentinel. A capacity-limited worklist should change maximum length
 with the available tail size; persistent descriptor arrays should instead
 show reproducible geometry-dependent semantics. Treat either result as
 evidence, not proof.
+
+### Capture and package
+
+Required checkpoints are SG0–SG17. SG18–SG23 are optional.
+Use coverage V4 and safe eject before every capture, including the
+cross-title and optional tail-control rows.
+
+For retained images (or completed V4 captures in the same study directory):
+
+```sh
+python3 scripts/ps5-experiments.py run SG{0..17} \
+    --image-dir /mnt/devdrive \
+    --study-dir /mnt/devdrive/sony-study-v4 \
+    --mountpoint /mnt/ps5-analysis-nvme \
+    --unknown-byte-limit -1 --no-diff --dedup \
+    -o /mnt/devdrive/sony-SG-v4.tar.zst
+```
+
+Add only the optional labels actually performed. If all captures already
+exist, use the same explicit labels with the package action instead.
+The sequential default predecessor mapping needs no code change.
 
 ### Decision criteria
 
