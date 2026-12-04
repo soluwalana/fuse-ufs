@@ -153,6 +153,114 @@ The counter interpretations are strong historical candidates, not immutable iden
 - Final CG counter and mask coordinates may differ. Historical S7 showed an advertised-free region with occupied blocks in the final CG. SF has no such false positives under the fixed region calculation, but that is not a universal invariant.
 - Historical tails include zero, all-0xff, high entropy and increasing integer sequences; they can change independently of the record array. Their purpose is unknown. Preserve them; do not treat them as an operation log or disposable padding.
 
+### 3.4 Tail structure and allocator-workspace hypothesis (SF follow-up)
+
+Reconstructed the inode 3 payload in each of SF0–SF20 directly from the
+deduplicated archive and verified its advertised SHA-256 before analysis.
+In SF the record array ends at byte 7500 (0x1d4c). The tail is therefore
+58,036 bytes, or 14,509 little-endian u32 words. There are eight distinct
+tail SHA-256 values. The following digest prefixes identify exact byte
+equality, not merely similar visual patterns.
+
+| Tail SHA-256 prefix | Snapshots | Observed layout |
+|---|---|---|
+| e2d0ca77f39a | SF0 | 3,372 repeating 16-byte tuples (0, 0, 256, 0), then zeros |
+| 9e6c1119c6d6 | SF1, SF3, SF7, SF15, SF16 | One zero u32, then 14,508 words of 0xffffffff |
+| 2e2d0442f2ef | SF2, SF5, SF11 | Identical high-entropy bytes; 708 leading zero bytes; byte entropy ~7.981 bits |
+| 688c0ad29bdb | SF4, SF9, SF10, SF12–14, SF17 | All zero |
+| 0e112d3ab907 | SF6 | Zero u32, then 14,508 strictly increasing block-number candidates |
+| 3daa3c9b022c | SF8 | Zero u32, 13,079 strictly increasing block-number candidates, then 1,429 words of 0xffffffff |
+| 10ffe5ecd134 | SF18 | Structured 16-byte tuples, followed by zeros |
+| b3ff2c6fe0d9 | SF19, SF20 | Zero u32, then 14,508 strictly increasing block-number candidates |
+
+Illustrative layouts (all offsets relative to the tail, not the inode
+record or the volume):
+
+    SF6 / SF19 / SF20:
+    +--------+-------------------------------------------+
+    | u32 0  | 14,508 ascending candidate block indices  |
+    +--------+-------------------------------------------+
+
+    SF8:
+    +--------+-----------------------+-------------------+
+    | u32 0  | 13,079 indices        | 1,429 0xffffffff  |
+    +--------+-----------------------+-------------------+
+
+    SF0, grouped from tail offset zero:
+    +--------+--------+--------+--------+
+    | u32 0  | u32 0  | u32 256| u32 0  | x 3,372
+    +--------+--------+--------+--------+
+    followed by zero bytes
+
+    SF18, first four tuples at tail offset zero:
+    (0, 7196, 256, 366)
+    (0, 7196, 256, 367)
+    (0, 7196, 256, 368)
+    (0, 7196, 256, 369)
+    ... additional tuples; semantics unknown.
+
+The tuple grouping is a candidate layout, not evidence of a C struct.
+The value 256 also happens to equal the observed number of inodes per
+inode-table block; no semantic link has been established. In particular,
+do not assign descriptor fields solely because their values look familiar.
+
+#### Integer arrays: physical bitmap cross-check
+
+Treat zero and 0xffffffff separately from the candidate block indices.
+With 53,248 complete blocks per full CG, a candidate global block number
+b maps to CG floor(b / 53248), local block b % 53248, global fragment
+8*b, and byte offset 65536*b. Under this interpretation all candidate
+indices in each observed array fall within ONE CG, not a random
+filesystem-wide distribution.
+
+| Snapshot | Index count | Global inclusive range | CG | Local inclusive range | Missing indices inside span |
+|---|---:|---|---:|---|---:|
+| SF6 | 14,508 | 0x1ffe34–0x2036f5 | 39 | 20,020–34,549 | 22 |
+| SF8 | 13,079 | 0x23f679–0x2429b4 | 44 | 13,945–27,060 | 37 |
+| SF19/20 | 14,508 | 0xbf067–0xc2915 | 14 | 36,967–51,477 | 3 |
+
+All listed indices are unique, strictly increasing and point to complete
+bitmap-free blocks (0xff) both before and after the corresponding
+operation (SF5→SF6, SF7→SF8, SF18→SF19). SF19→SF20 retains the exact
+tail. The missing indices within each span are also bitmap-free at both
+endpoints. Thus the gaps are NOT explained by occupied blocks in the
+captured endpoint bitmaps. The lists cannot simply be a complete scan
+of all currently free blocks within their span.
+
+All three lists overlap bitmap-free regions excluded from the Sony FREE
+mask; SF8 also overlaps advertised region 6. The candidate CGs' FREE/PART
+words and standard rotor/frotor fields are unchanged across the respective
+transitions. The standard rotor positions (in fragments) are 16376,
+344056, and 425976 for CG39, CG44, and CG14, respectively; none directly
+matches the candidate list start. A separate Sony search cursor remains
+possible.
+
+#### Competing explanations
+
+| Hypothesis | Supporting observation | What would weaken it |
+|---|---|---|
+| H-T1: Persisted allocator scratch/workspace or reused temporary buffer (leading candidate) | Multiple incompatible layouts; capacity-filling arrays; sentinel padding; identical high-entropy contents after unrelated operations | A reproducible persistent schema whose entries track live state across operations/restart |
+| H-T2: Cached free-block candidates / bounded search worklist | Sorted, nearly consecutive, CG-local free indices; repeated maximum list length; excluded regions represented | Candidate indices routinely outside valid geometry or unrelated to allocator/search state; no stable address interpretation |
+| H-T3: Proprietary persistent secondary allocation/index structure | Structured tuples, list persistence across SF19→SF20 | No stable invariants across geometry, lifecycle or relevant mutations; reproducible arbitrary buffer remnants |
+
+H-T1 and H-T2 need not be mutually exclusive: a transient candidate
+worklist may be serialized as part of an entire 64 KiB allocation-table
+buffer. Identical high-entropy data is not proof of uninitialized memory,
+and persistence over a single reconnect is not proof of required durable
+state. The endpoint evidence cannot show whether a candidate was used
+temporarily or whether a gap reflects a transient allocation, filtering
+rule or earlier search history. Do not infer causal direction from
+coincidence with eager/deferred release.
+
+The SG protocol defines checks for these hypotheses, including identical
+operations repeated from an exact baseline, attach-only/restart controls,
+cross-geometry capacity scaling and correlations with the authoritative
+bitmap, region masks, standard rotors and newly allocated/freed extents.
+
+**Implementation rule:** retain the complete tail verbatim. No zeroing,
+reconstruction, allocation decisions derived from candidate indices, or
+tail modification is justified yet.
+
 ## 4. Allocation management
 
 ### 4.1 Physical truth versus eligibility
@@ -515,6 +623,8 @@ Additional SG controls (labels may be scheduled after the existing SG sequence; 
 | SG26 | Reconnect and observe |
 
 Record exact prompts, actions, console firmware, title/patch version, base provenance, per-direction timing, free-space report and session boundaries. Compare PDB field-level changes, task IDs, embedded manifest bytes, prefix, stamps and inode 3 independently. During pressure tests measure actual excluded blocks and per-CG eligibility, not just cumulative SSD writes. If releases stay eager, repeated writes alone cannot establish a reservation threshold.
+
+Tail-specific measurements and falsification criteria are in the SG protocol; retain the complete tail at every checkpoint, even when the table marker and record array are unchanged.
 
 Research questions still open:
 
