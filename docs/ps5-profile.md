@@ -1,5 +1,8 @@
 # PS5 UFS2 extension (experimental profile)
 
+For byte layouts, experiment results and reverse-engineered allocation and
+application bookkeeping semantics, see [Sony on-disk research reference](ps5-on-disk-research.md).
+
 Use an already mapped, decoded, disposable UFS2 clone:
 
 ```sh

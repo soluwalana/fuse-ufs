@@ -1,0 +1,528 @@
+# Sony PS5 USB extended storage: on-disk research reference
+
+**Research checkpoint:** 2026-12-04, after SF0–SF20 and retrospective coverage-v4 captures of SF0/SF1.
+
+This document records reverse-engineered *on-disk observations*, not an official Sony specification. The goal is native-compatible filesystem inspection and reliable backup/restore of legitimately acquired games and their metadata. Game payloads remain opaque. This is not a package authentication or licensing specification.
+
+See [PS5 profile](ps5-profile.md) for implementation status, [SG experimental protocol](ps5-sg-experiments.md) for next experiments, and [ufs-inspect](../scripts/ufs-inspect/README.md) for acquisition.
+
+## 1. Evidence and confidence
+
+| Classification | Meaning |
+|---|---|
+| Verified (SF) | Recomputed from the supplied SF or SF-v4 archive, using raw payload bytes and hash validation |
+| Historical | Recorded in the preceding S/SA/SB/SC/SE research or handoff; not all calculations were independently rerun for this document |
+| Candidate | A plausible interpretation that fits some observations, not a supported writer specification |
+| Native observation | Console behavior recorded by the operator; internal console state was not acquired |
+
+Evidence inventory:
+
+| Artifact | Scope |
+|---|---|
+| sony-S0-S9.tar.gz and sony-allocation-evidence.json.gz | Earlier 256 GB training sequence, exact indirect pointer evidence |
+| sony-experiments-alpha.tar.gz | SA and SE transitions, shared/restored baselines |
+| sony-SB, sony-SC.tar.zst | Stellar Blade and LittleBigPlanet experiments |
+| SE-baseline.summary.json.gz | Original 4 TB volume, independent geometry |
+| sony-SF.tar.zst | 500 GB SSD, 21 native/restored checkpoints, coverage v3 |
+| sony-SF-v4.tar.zst | Retrospective SF0/SF1 capture, coverage v4 |
+
+The last two original archives were reopened for this document. Their SHA-256 digests are:
+
+    sony-SF.tar.zst
+    5c001b1bcfbbc830bd6a4d7e508fea845f064d10dce124a2b2ee11905909a407
+    sony-SF-v4.tar.zst
+    08444f860a75cc24fb455565ad74b6ff6118cf802ed35e186a098182c85c290c
+
+All 22,037 SF and 2,448 SF-v4 raw payload references (including indirect evidence) reconstructed with the advertised lengths and SHA-256 values. SF logical referenced payload bytes: 1,074,177,350; SF-v4: 122,972,211. These archives are research inputs held separately, not embedded here. No keys, download URLs, raw PDBs or package contents are published by this document.
+
+Every SF checkpoint has zero recorded standard verifier findings, zero candidate claimed-free fragments, and zero bytes classified as unowned or provider tail by the expanded inspector. These are bounded checks, not a full fsck, proof of exclusive ownership, evidence of crash consistency, or certification of writable console compatibility. V3 did not collect many application payloads; absence of a captured PDB is not evidence that the PDB was absent.
+
+## 2. Filesystem geometry and address conventions
+
+All offsets in this document refer to the offline decoded UFS2 volume, unless explicitly relative to a structure. Numbers are little-endian for the Sony samples. Physical encrypted images must be acquired and analyzed through the existing read-only storage workflow.
+
+| Parameter | Observed value |
+|---|---:|
+| Primary superblock byte offset | 0x10000 |
+| UFS2 magic | 0x19540119 at superblock +0x55c |
+| Logical sector accounting unit (di_blocks) | 512 bytes |
+| Fragment | 8,192 bytes |
+| Full filesystem block | 65,536 bytes (8 fragments) |
+| Fragments per full CG (fpg) | 425,984 |
+| Complete blocks per full CG | 53,248 |
+| Inodes per CG (ipg) | 26,624 |
+| Inodes per full inode block | 256 |
+| Indirect pointers per full block | 8,192 (64-bit) |
+| sblkno / cblkno / iblkno / dblkno | 16 / 24 / 32 / 864 fragments |
+| csaddr | 864 fragments |
+| Full CG span | 3,328 MiB = 3.25 GiB |
+| Ordinary Sony allocation region | 2,048 complete blocks = 128 MiB |
+| Regions per full CG | 26 (0 through 25) |
+
+| Sample | Raw device bytes | CGs | Inode 3 record bytes |
+|---|---:|---:|---:|
+| 256 GB Samsung (historical) | 256,641,603,584 | 74 | 3,848 |
+| 500 GB SF | 500,107,862,016 | 144 | 7,488 |
+| 4 TB original (historical) | 4,000,787,030,016 | 1,147 | 59,644 |
+
+A normal CG layout (not to scale):
+
+    CG base (fragment cg * fpg)
+    +-------------------+-----------------------+-------------------+
+    | pre-SB space      | alternate SB / CG     | inode table       |
+    +-------------------+-----------------------+-------------------+
+    0                  16                      32                 864
+    |<------ special handling in region zero ---------------------->|
+    Region 0 includes reserved structures and ordinary data
+    Region 1 ... Region 25: ordinary 2,048-block regions
+
+The CG0 prefix before the alternate superblock is reserved; later CGs can use pre-superblock space for ordinary data. The global summary extent is also reserved. Never assume an entire region zero is physically reserved.
+
+For a full CG, local bitmap byte i describes complete block i: bit j is the free bit for fragment 8*i+j. One means free. 0xff means all fragments free; 0x00 all allocated; other bytes mixed. Compute using cg.ndblk, not bitmap padding, and ignore incomplete final blocks when counting full-block region eligibility.
+
+Historical final CG caveats: the 256 GB sample has 28,936 complete blocks (264 + 14*2,048); the 4 TB sample has 24,957 complete blocks plus three fragments. Some counter fits favor a shortened **first** region, while fixed mask alignment with a shortened **last** region explains many observations. Do not unify these hypotheses without independent tests. Exact-multiple and partial-fragment edge cases remain open.
+
+## 3. Hidden inode 3
+
+This is a proprietary allocation table stored in a structurally ordinary UFS2 regular inode, not a generic UFS2 feature. The PS5 profile must reserve it; normal UFS2 inode 3 remains ordinary.
+
+Verified SF0 inode attributes: mode 0o100000 (regular file, no permission bits), nlink 1, size 65,536, di_blocks 128, direct[0] = 880, all other direct/indirect and external attribute pointers zero. No directory link is expected. The address 880 is an observation, **not a constant**. Resolve the inode, validate the entire extent and its allocation bitmap, and preserve it even if a malformed directory references it.
+
+### 3.1 Table layout
+
+    Inode 3 data (65,536 bytes)
+    +--------+--------+--------+------------+------------+-----+----------+
+    | word 0 | bytes  | marker | CG0 record | CG1 record | ... | tail     |
+    +--------+--------+--------+------------+------------+-----+----------+
+    0x0000   0x0004   0x0008   0x000c       0x0040
+     u32      u32      u32        52 B          52 B          unspecified
+
+| Offset | Encoding | Meaning / observation |
+|---|---|---|
+| 0x00 | u32 | 48,136 (0x0000bc08) on observed images; unknown semantics |
+| 0x04 | u32 | Record area length = ncg * 52 |
+| 0x08 | u32 | Mutation marker; equals low 32 bits at primary superblock +0x290 |
+| 0x0c | array | One 52-byte record per CG in CG order |
+| 12 + ncg * 52 | bytes to EOF | Uninterpreted trailing region; preserve exactly |
+
+For SF, records end at 7,500 (0x1d4c), leaving 58,036 tail bytes. For 74 CGs records end at 3,860, leaving 61,676 bytes; for 1,147 CGs records end at 59,656, leaving 5,880 bytes.
+
+### 3.2 Coupled superblock fields
+
+Offsets below are relative to the primary superblock, not the disk.
+
+    +0x290    +0x294    +0x298    +0x29c    +0x2a0    +0x2a4
+    [marker]  [  0  ]   [  2  ]   [  0  ]   [  3  ]   [0x140000]
+       |
+       +-------------------- matches inode 3 header +0x08
+
+All six values are observed u32 words. Treat these as raw Sony bytes, even if a stock UFS2 decoder assigns them conventional names. The values 2 and 3 help recognize the extension together with geometry and table validation; inode number alone is insufficient. The upper word 0x140000 is not part of inode number 3. Do not normalize unknown fields or assume alternate superblocks must mirror every primary change.
+
+### 3.3 Per-CG record layout
+
+Record n starts at 12 + 52*n.
+
+    Offset   00    04    08    0c    10    14    18
+             [ W0 ][ NB ][ NF ][ H0 ][ H1 ][ H2 ][ H3 ]
+    Offset   1c    20    24    28    2c    30
+             [ H4 ][ H5 ][ H6 ][ H7 ][ FREE ][ PART ]
+             All 13 words are 32-bit little-endian.
+
+| Offset | Name used in research | Interpretation |
+|---|---|---|
+| 0x00 | W0 | Unknown; zero in studied records |
+| 0x04 | NB | Region-zero free full-block count candidate, high bit observed set |
+| 0x08 | NF | Region-zero free-fragment count candidate |
+| 0x0c | H0 | Histogram slot 0, meaning uncertain; nonzero on historical 4 TB final CG |
+| 0x10 | H1 | Free contiguous fragment runs of length 1, candidate |
+| 0x14 | H2 | Length 2 |
+| 0x18 | H3 | Length 3 |
+| 0x1c | H4 | Length 4 |
+| 0x20 | H5 | Length 5 |
+| 0x24 | H6 | Length 6 |
+| 0x28 | H7 | Length 7 |
+| 0x2c | FREE | Completely free region advertisement / eligibility mask |
+| 0x30 | PART | Partial-region eligibility mask (stateful; not simply every mixed region) |
+
+High bit 31 is observed set on NB, FREE and PART. Its semantics are unknown. Bits 0–25 of FREE and PART index regions; bits 26–30 remain uninterpreted. Do not clear them. Region zero is generally omitted from PART. In a full CG with a fixed coordinate convention, region r covers complete blocks [2048*r, 2048*(r+1)). Keep mask coordinates and counter coordinates separate in candidate models.
+
+The counter interpretations are strong historical candidates, not immutable identities. In particular:
+
+- CG0 summary/root fragment accounting can differ from ordinary counts. Historical 256 GB CG0 had two 0xfe bitmap bytes but Sony counted seven free fragments; historical 4 TB CG0 had 0xf8 and 0xfe, with Sony reporting five free fragments and one length-seven histogram run.
+- Historical H3/H6 reached 0xffffffff after earlier zero counts. This suggests stale incremental accounting or a wrong field interpretation; do not intentionally reproduce unsigned underflow.
+- Final CG counter and mask coordinates may differ. Historical S7 showed an advertised-free region with occupied blocks in the final CG. SF has no such false positives under the fixed region calculation, but that is not a universal invariant.
+- Historical tails include zero, all-0xff, high entropy and increasing integer sequences; they can change independently of the record array. Their purpose is unknown. Preserve them; do not treat them as an operation log or disposable padding.
+
+## 4. Allocation management
+
+### 4.1 Physical truth versus eligibility
+
+Standard UFS2 fragment bitmaps, valid geometry and ownership determine whether a physical block can be reused. Sony masks add a state-dependent allocation index; they are not an authoritative measure of available capacity. A cleared mask bit is not evidence of a live owner. A set bit is not permission to overwrite data.
+
+Observed endpoint state diagram:
+
+    +-------------------------+
+    | Bitmap-free / advertised|
+    +------------+------------+
+                 | allocate
+                 v
+    +-------------------------+
+    | Occupied / not advertised|
+    +-------+-----------+-----+
+            |           |
+     eager  |           | deferred release
+     release|           v
+            |   +-------------------------+
+            |   | Bitmap-free / excluded  |
+            |   +-----------+-------------+
+            |               | later reuse
+            |               +----> occupied
+            v
+      free / advertised
+
+A partially free region has additional PART state. The diagram deliberately omits unresolved partial eligibility transitions. The excluded-to-occupied edge is verified at snapshot endpoints, **not** a claim that Sony never sets the free bit transiently inside the transaction.
+
+### 4.2 Allocation classes (historical evidence)
+
+PS4 app.pkg and patch.pkg payload inodes often carry flags 0x60000000 and occupy large contiguous runs outside region zero; their indirect tables were observed in region zero. A historical S1 Magicka payload occupied 47,719 contiguous data blocks. S5 LBP payload runs included 51,200-block runs (25 nonzero regions per CG). Unflagged PS5 payloads have been observed in both region zero and nonzero regions. These are allocation patterns, not fully decoded flag semantics.
+
+A candidate PART rule requires at least one complete free block and accounts for previous eligibility / allocation class. Mixed fragments alone do not explain all observations. Do not write a PART reconstruction based only on nonzero free bitmap bytes. Logical pointer order is not a chronological allocation trace.
+
+### 4.3 Eager and deferred release
+
+Two distinct accounting outcomes occur:
+
+| Outcome | Standard bitmap | Sony record / marker |
+|---|---|---|
+| Eager release | Frees payload blocks | Marker commonly rises near one per full block; availability is restored for many regions |
+| Deferred release | Frees payload blocks | Marker increases by only a few or a few dozen; formerly occupied regions can remain excluded |
+
+These names describe observed effects, not confirmed internal function names. Neither PS4/PS5, disc/digital, move/delete, nor title identity alone determines the behavior. Same-title controlled repeats are necessary. The marker is not a reliable operation count: historical PS4 allocation was approximately one increment per block, PS5 allocations often approximately two; SF11 and SF13 depart from simplistic fixed multipliers. A round trip can increment the marker millions of times with almost no net bitmap changes.
+
+### 4.4 SF transition evidence (recomputed)
+
+Counts A and D are complete blocks transitioning from all-free to not-all-free and vice versa, not counts of allocator calls. Excluded regions = all bitmap bytes 0xff in a complete-block region under the fixed 2,048-block alignment, with corresponding FREE bit clear. Count actual blocks for shortened regions.
+
+| State | Operation | A | D | Marker delta | Excluded regions | Reused excluded regions |
+|---|---|---:|---:|---:|---:|---:|
+| SF0 | Empty | — | — | — | 0 | — |
+| SF1 | Seven games to USB, one session | 4,087,310 | 0 | 6,787,204 | 0 | 0 |
+| SF2 | CD to console | 0 | 1,308,451 | 1,308,471 | 0 | 0 |
+| SF3 | Witcher to console | 0 | 1,114,641 | 29 | 547 | 0 |
+| SF4 | BotDW to console | 0 | 713,172 | 59 | 897 | 0 |
+| SF5 | Stellar to console | 0 | 499,225 | 499,239 | 897 | 0 |
+| SF6 | LBP to console | 0 | 226,477 | 226,503 | 897 | 0 |
+| SF7 | Astro to console | 0 | 177,612 | 20 | 897 | 0 |
+| SF8 | Magicka to console | 0 | 47,727 | 7 | 921 | 0 |
+| SF9 | LBP to USB | 226,479 | 0 | 226,573 | 921 | 0 |
+| SF10 | Astro to USB | 177,609 | 0 | 355,151 | 917 | 4 |
+| SF11 | Stellar to USB | 499,226 | 0 | 988,898 | 914 | 3 |
+| SF12 | BotDW to USB | 713,171 | 0 | 1,426,306 | 914 | 0 |
+| SF13 | Witcher to USB | 1,114,639 | 0 | 1,114,869 | 914 | 0 |
+| SF14 | CD to USB | 1,308,453 | 0 | 2,615,110 | 794 | 120 |
+| SF15 | Delete all, reverse order | 0 | 4,039,576 | 33 | 2,710 | 0 |
+| SF16 | Restore SF1 | — | — | reset | 0 | — |
+| SF17 | All games to console, one session | 0 | 4,087,302 | 4,087,400 | 0 | 0 |
+| SF18 | Four-game round trip, one session | 2 | 2 | 5,832,781 | 595 | 0 |
+| SF19 | Magicka round trip | 0 | 3 | 95,516 | 595 | 0 |
+| SF20 | Reconnect only | 0 | 0 | 0 | 595 | 0 |
+
+SF15 -> SF16 is NOT a native transition. SF16 restores SF1 and starts a separate branch of the experiment. The marker returns from 15,548,484 to 6,787,216. SF17 is measured from restored SF16.
+
+SF15 excludes 5,548,224 fully free blocks = 338.75 GiB, while the console reports approximately 459.1 GB free (459.2 GB at format). SF14 consumes at least some space in 120 previously excluded regions spanning 15 GiB. This is **not** a measurement of 15 GiB of allocated bytes: occupation of any block changes region state. Across SF9–SF14, 127 regions transition to occupied and none are observed reappearing as advertised fully free at checkpoint boundaries.
+
+SF10/11 reuse shows the fallback is not necessarily gated by global exhaustion. Per-CG exhaustion, allocation class, locality, contiguous run size or an internal search policy may explain the choice. Do not claim a precise threshold. The operator observed slow transfers during SF13–SF18 (~90 MB/s outward, ~140 MB/s returning in SF18 intervals); SSD cache exhaustion/garbage collection and filesystem work are confounded. Internal PS5 allocation behavior is unmeasured.
+
+### 4.5 Earlier experiment constraints (historical)
+
+- S5 -> S6: release of LBP app and patch, about 226,473 fully allocated blocks; marker +15; 111 region exclusions. Subsequent ordinary attach/eject S8 -> S9 did not repair them.
+- SA1 -> SA2: Astro deletion, marker +15 despite ~177,610 full blocks released; SA4 -> SA5 later eager release of essentially the same size. Therefore the behavior is not confined to PS4.
+- SB1 -> SB2 and SB7 -> SB8: historical Stellar release marker +36; SB3 -> SB4 marker +499,232 for a similar full-block release.
+- SC1 -> SC2, SC5 -> SC6 and SC7 -> SC8: historical LBP lazy release; after the last cycle exclusions reportedly accumulated to 222 regions. LBP SF6 was eager.
+- SE-baseline -> SE0: historical 4 TB combined move-out released ~676,834 blocks with marker +676,852.
+- Historical fitted models and exact scores are not certified here. Evaluate changed fields and residuals, not just whole-record agreement dominated by unchanged CGs. SD remains independent held-out validation.
+
+## 5. Application bookkeeping layout
+
+Filesystem ownership and application registration are distinct layers. The console may reconcile the external filesystem with its own database at attachment. An empty directory or stale task is not automatically an orphaned filesystem extent.
+
+    /
+    |-- media_event_listener/
+    |   `-- stamps
+    |-- user/
+    |   |-- app/CUSAxxxxx/                 PS4 base packages + metadata
+    |   |-- patch/CUSAxxxxx/               PS4 patches + metadata
+    |   |-- bgft/task/100000xx/
+    |   |   |-- d0.pdb
+    |   |   `-- d1.pdb
+    |   `-- playgo/app/<content-id>/00/
+    |       |-- d0.pdb
+    |       |-- d1.pdb
+    |       `-- f0.pdb (sometimes empty)
+    |-- system_data/
+    |   |-- playgo/CUSAxxxxx/
+    |   |   |-- pfs.pbm
+    |   |   `-- pfs.pbm.backup
+    |   `-- temp/move/                    transfer scratch namespace
+    `-- ps5/
+        |-- user/app/PPSAxxxxx/           PS5 split packages and metadata
+        |   |-- app.json / app.json.org
+        |   |-- app.xml / app.crc
+        |   |-- app.pbm / app.pbm.backup
+        |   |-- d0.pdb / d1.pdb / f0.pdb
+        |   `-- app_*.pkg                opaque payload
+        |-- user/addcont/PPSAxxxxx/        DLC namespace (historical)
+        `-- system_data/priv/appmeta/PPSAxxxxx/disc_info.dat
+
+The tree combines observed and historical paths; not every title has every file. The disc_info.dat file is not a sufficient provenance discriminator. Base source in a BGFT record is stronger evidence; a disc base may coexist with a downloaded patch.
+
+## 6. PDB container format (verified SF-v4)
+
+All 20 nonempty SF1 PDBs parse to their exact end using this layout. The 6 BGFT d0/d1 records have header 0; the 14 PlayGo/PS5 application d0/d1 records have header 1. Five f0.pdb files in this capture are empty and should not be parsed as malformed nonempty containers.
+
+    version 0:
+    +-------------+-------------------------------------+
+    | u32 version | repeated field records               |
+    +-------------+-------------------------------------+
+
+    version 1:
+    +-------------+-------------------------------------+---------------+
+    | u32 version | repeated field records               | u32 CRC32C    |
+    +-------------+-------------------------------------+---------------+
+
+    one record (no alignment padding observed):
+    +--------------+------------+------------+------------------+
+    | u32 field ID | u32 len A  | u32 len B  | len B raw bytes  |
+    +--------------+------------+------------+------------------+
+    offset 0       4            8            12
+
+All integers are little-endian. No record-count field was needed. Zero-length records are valid. All observed len A and len B agree; their distinct meanings and behavior for unequal lengths are unknown. Reject or preserve unsupported encodings rather than guessing their lengths. Fields need not be sorted or unique; preserve order, duplicates, unknown IDs, raw payloads, zero-length fields and trailing NUL bytes. A string may contain a NUL terminator; the recorded length counts bytes, not Unicode characters.
+
+Version 1 has a reflected CRC32C (Castagnoli, polynomial 0x82f63b78, initial and final XOR 0xffffffff) stored little-endian. It covers every byte preceding the last four, including the version word. All 14 checksums match. Version 0 consumes the file without a checksum trailer in these samples. An empty file is a separate observed state.
+
+### 6.1 Minimal read-only reference decoder
+
+This parser intentionally supports only the observed equal-length variants.
+
+```python
+import struct
+
+def crc32c(data):
+    crc = 0xffffffff
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82f63b78 if crc & 1 else 0)
+    return crc ^ 0xffffffff
+
+def parse_pdb(data):
+    if not data:
+        return None, []
+    if len(data) < 4:
+        raise ValueError("truncated version")
+    version, = struct.unpack_from("<I", data)
+    if version not in (0, 1):
+        raise ValueError("unknown version")
+    end = len(data)
+    if version == 1:
+        if end < 8:
+            raise ValueError("truncated CRC")
+        end -= 4
+        expected, = struct.unpack_from("<I", data, end)
+        if crc32c(data[:end]) != expected:
+            raise ValueError("CRC32C mismatch")
+    pos, fields = 4, []
+    while pos < end:
+        if end - pos < 12:
+            raise ValueError("truncated record")
+        field, a, b = struct.unpack_from("<III", data, pos)
+        pos += 12
+        if a != b or b > end - pos:
+            raise ValueError("unsupported or truncated record")
+        fields.append((field, a, b, data[pos:pos+b]))
+        pos += b
+    return version, fields
+```
+
+CRC32C test vector: crc32c(b"123456789") == 0xe3069283. This is an integrity check, not an authentication or signing algorithm.
+
+### 6.2 Observed field meanings
+
+| Field ID | Type / length observed | Interpretation |
+|---|---|---|
+| 0x69 | text | Display title |
+| 0x74 | 36 bytes | Content ID (including termination) |
+| 0x7c | 9 bytes | Title ID (including termination) |
+| 0x7a | 8 bytes, LE u64 | Application size plus patch size in the observed d0 records; candidate total-size semantics |
+| 0x84 | 5 bytes | Application version text |
+| 0x1388 | variable text | Base package source, disc path or download URL; can be empty |
+| 0x1390 | bytes | Base application JSON, can be empty |
+| 0x13b0 | bytes | Patch JSON |
+| 0xf431a | 33 bytes | BGFT task directory path in observed PlayGo records |
+
+The IDs above were verified by inspecting fields and matching metadata; do not extrapolate to every PDB context. Five nonempty embedded JSON values (three base, two patch) are byte-for-byte equal to the associated standalone JSON. Preserve formatting, not just parsed JSON semantics. Source URLs may be private or time-sensitive; they are intentionally not reproduced.
+
+### 6.3 Task identities and the cross-title reference
+
+| Task | Title | d0.pdb bytes | d1.pdb bytes | Observed base source |
+|---|---|---:|---:|---|
+| 10000001 | CUSA02421 (Magicka 2) | 2,165 | 369 | Download URL |
+| 10000002 | CUSA00473 (LittleBigPlanet 3) | 1,898 | 369 | /mnt/disc/ |
+| 10000003 | CUSA00527 (The Witcher 3) | 4,612 | 369 | /mnt/disc/ |
+
+SF1 PlayGo field 0xf431a references (dash = field absent):
+
+| Title | d0.pdb | d1.pdb |
+|---|---|---|
+| Magicka | — | 10000001 |
+| LBP | **10000001** | 10000002 |
+| Witcher | 10000003 | — |
+
+    Magicka PlayGo d1 ---------------> BGFT task 10000001 (Magicka)
+    LBP PlayGo d0 ------------------^
+    LBP PlayGo d1 --------------------> BGFT task 10000002 (LBP)
+    Witcher PlayGo d0 ----------------> BGFT task 10000003 (Witcher)
+
+The cross-title reference is real, not a conclusion from filenames. It could reflect task reuse, installation history or stale bookkeeping. Whether it is erroneous or causes duplicate detection remains unknown. No tool should automatically delete or rewrite it.
+
+## 7. Other verified consistency relationships
+
+SF1 v4 reconstructed 82 selected files, totaling 12,648,999 logical bytes, and inventoried 17 excluded package files.
+
+| Relationship | SF1 result |
+|---|---|
+| Nonempty PDB structural parse | 20/20 |
+| Version-1 CRC32C | 14/14 |
+| SHA-256(app.crc) equals app.json playgoChunkCrcHashValue, case-insensitive hex | 4/4 |
+| PBM file equals corresponding .backup byte-for-byte | 12/12 |
+| BGFT embedded nonempty base/patch JSON equals standalone JSON | 5/5 |
+
+Note the hash direction: the SHA-256 of app.crc is stored as hexadecimal in app.json, NOT a hash of JSON stored in app.crc. The internal app.crc record layout, PBM bit semantics, package digest calculation, PDB field schema beyond the identified IDs and transaction update ordering are unresolved. Matching checksums does not establish package authenticity, launchability or licensing.
+
+### 7.1 Reserved prefix 0x6020
+
+A changing 32-byte field lies at decoded volume offsets 0x6020 through 0x603f inclusive, before the primary superblock. SF1 and restored SF16 match, as do SF15/SF17 and SF8/SF18. SF19 and SF20 differ despite an identical inode 3 payload and marker. Conversely, SF15 and SF17 have different allocation-table payloads while this field is identical.
+
+This supports a relationship to application or namespace state rather than a simple inode 3 checksum. Algorithm, inputs, ownership and whether the bytes are a digest, identifier or other structure are unknown. Preserve them as opaque data.
+
+### 7.2 Media event stamps
+
+Observed /media_event_listener/stamps is 12 bytes, first four bytes 01 00 fe ca (LE 0xcafe0001). Remaining eight bytes change across native events, including attach/eject. Timestamp/counter interpretation is a candidate only. For example SF19 contains 0100fecaaa13fa1d041b0000 and SF20 contains 0100feca3fe925c0121b0000. These differ while the allocation table remains identical. Do not synthesize values based on wall time.
+
+### 7.3 Inode lifecycle (historical)
+
+Initialized inode-table blocks are distinct from uninitialized regions, which may contain unrelated bytes. Native deleted records can retain timestamps/generation/revision while clearing allocation-relevant fields; reuse changes generation. Do not infer that retained fields imply a live inode. Preserve the distinction between inode number and generation in cross-state ownership analysis.
+
+## 8. Intermittent Magicka duplicate-title defect
+
+Operator reports a duplicate-title prompt on reattachment after an apparent successful move to the console. The SF8 and SF17 endpoints retain the original BGFT task; the second prompt is reported during attachment leading to SF18, not during SF17's transfer. SF18 included resolution selecting deletion of the external copy, not the console copy, and a four-title round trip. Exact ordering inside that checkpoint is not recoverable from the final snapshot alone.
+
+| Snapshot | Magicka payload files | Magicka app directory | BGFT task 10000001 |
+|---|---|---|---|
+| SF7 | Present | Present | Present |
+| SF8 | Absent | Empty | Present |
+| SF15 | Absent | Empty | Present |
+| SF17 | Absent | Empty | Present |
+| SF18 | Absent | Absent | Absent |
+| SF19 | Absent | Empty | Absent |
+| SF20 | Absent | Absent | Absent |
+
+SF8 and SF17 task directory and d0/d1 inode records have identical hashes. V4 SF1 confirms those task IDs refer to Magicka. V3 lacks later task payload bytes, so identical inode hashes cannot prove that the later PDB bytes remained identical. SF8 uses deferred release; SF17 uses eager release; SF19/SF20 succeeds without a duplicate prompt while 595 excluded regions persist. Thus stale eligibility is neither necessary nor sufficient in this observed set to explain the defect.
+
+SF19 -> SF20: inode 3 SHA identical; marker identical; complete-block bitmap transitions zero; app directory removed; prefix field and stamps change. This is evidence of namespace/application cleanup independently of an inode 3 update, not evidence that every attach performs identical cleanup.
+
+Most promising hypothesis: stale transfer bookkeeping or internal/external application database reconciliation. LBP cross-title reference is a testable lead, not proven causality. The internal PS5 database was not acquired. Never resolve an experimental prompt by deleting the only verified copy of a title.
+
+## 9. Safe implementation boundary
+
+Current implementation on the research branch:
+
+- PS5-profile recognition and structural audit; protect hidden inode 3 and its dynamically located extent. Ordinary UFS2 unchanged.
+- Read-only accounting diagnostics for physical free regions versus advertised eligibility. Do not use mask exclusions as physical ENOSPC.
+- V4 metadata capture: root-reachable small regular files <= 1 MiB plus explicitly recognized application/PDB/PBM/patch metadata at full logical length; exclude .pkg and .pfs payloads; preserve paths, sparse holes, logical offsets, hash and omission inventory.
+- No supported live Sony allocation-record writer or package-registration writer. The current experimental RW profile can still make the extension stale; use disposable clones only.
+
+Future allocator constraints:
+
+1. Standard bitmap/ownership verification always precedes allocation or freeing; never overwrite inode 3 or other reserved structures.
+2. Preserve unknown bytes/flag bits and the primary/alternate superblock relationship; no speculative normalization.
+3. Treat FREE/PART as an advisory secondary index. Native fallback, region-class placement and exact counter/marker increments are not yet determined.
+4. Implement a validated state-transition model before updating records; specify error and crash recovery behavior. Correct standard accounting alone cannot establish Sony compatibility.
+5. For a future writer, coordinate table/header marker, CG bitmap/counters, inode and indirect-pointer publication, superblock changes and durable fences; ordering across power loss is not inferable from clean snapshots.
+6. Keep package registration, checksum/manifest verification and stale transfer task reconciliation as a separate layer. Do not regenerate opaque metadata merely because a known checksum can be recomputed.
+
+Roadmap: #36 characterize metadata; #37 protect proprietary objects; #38 decode lifecycle; #39 maintain Sony summaries; #40 durability; #41 native round-trip; proposed #42 application registration consistency. #26 native FreeBSD validation remains deferred. Regression tests were added with the preceding branch changes, but their execution and console validation have not been demonstrated in this document.
+
+## 10. Reproducing the analysis
+
+Capture only offline and through the existing read-only mapping. Keep original captures and use a new study directory for upgrades.
+
+```sh
+python3 scripts/ps5-experiments.py run SF0 SF1 \
+    --study-dir /mnt/devdrive/sony-study-v4 \
+    --mountpoint /mnt/ps5-analysis-nvme \
+    --unknown-byte-limit -1 --no-diff --dedup \
+    -o /mnt/devdrive/sony-SF-v4.tar.zst
+python3 scripts/ps5_dedup.py unpack /mnt/devdrive/sony-SF-v4.tar.zst \
+    -o /mnt/devdrive/sony-SF-v4-unpacked
+```
+
+Use unique mountpoints for concurrent acquisitions. If a mount lifecycle race occurs, stop and inspect managed mount state; do not automatically unmount unknown stacked mounts. Capture and packaging must never modify the source. Unpacking restores compressed summaries and pointer evidence, not original raw snapshot directories.
+
+In a rehydrated schema-1 summary:
+
+```python
+import base64, gzip, json, struct, zlib
+with gzip.open("SF1.summary.json.gz", "rt") as f:
+    s = json.load(f)
+def raw(encoded):
+    return zlib.decompress(base64.b64decode(encoded))
+table = raw(s["sony"]["raw_zlib_b64"])
+header = struct.unpack_from("<3I", table)
+assert header[1] == 52 * len(s["groups"])
+for g in s["groups"]:
+    cg, f = g["cg"], g["fields"]
+    words = struct.unpack_from("<13I", table, 12 + 52*cg)
+    b = raw(g["raw_zlib_b64"])
+    bitmap = b[f["freeoff"]:f["freeoff"] + f["ndblk"]//8]
+    for first in range(0, len(bitmap), 2048):
+        region = first // 2048
+        physical_free = all(x == 0xff for x in bitmap[first:first+2048])
+        advertised = bool(words[11] & (1 << region))
+        if physical_free and not advertised:
+            print(cg, region, "excluded")
+```
+
+This fixed-alignment classifier reproduces SF exclusions; it is deliberately not a universal counter/mask decoder. To compare states, derive the physical free/occupied status independently, then compare Sony bits, marker and counter residuals. Separate restored images from native transitions.
+
+App-metadata records are keyed by inode and logical block; use coverage.app_files for path and file size, record logical_offset for placement, and hole_ranges for missing logical zero runs. Reconstruct file length exactly; validate each raw record SHA before assembling. Do not concatenate by lexical key order, hash physical slack, or confuse absent records from older coverage with file deletion.
+
+The dedup bundle stores raw_zlib_b64 payloads as descriptors containing length, SHA-256 and offsets in chunks.bin. Each referenced chunk starts with a little-endian u32 length followed by bytes; concatenate in order and verify length/hash. Use the existing unpacker rather than altering evidence.
+
+## 11. Next experiments
+
+See [SG protocol](ps5-sg-experiments.md). Prioritize V4 before/after evidence for failed and successful Magicka transfers, including separate safe-eject and reconnect checkpoints; repeat with LBP present on USB to test the cross-reference.
+
+Additional SG controls (labels may be scheduled after the existing SG sequence; record actual predecessors):
+
+| State | Operation |
+|---|---|
+| SG21 | Magicka to USB |
+| SG22 | LBP to USB |
+| SG23 | Magicka to console, leave LBP on USB |
+| SG24 | Reconnect and observe |
+| SG25 | LBP to console |
+| SG26 | Reconnect and observe |
+
+Record exact prompts, actions, console firmware, title/patch version, base provenance, per-direction timing, free-space report and session boundaries. Compare PDB field-level changes, task IDs, embedded manifest bytes, prefix, stamps and inode 3 independently. During pressure tests measure actual excluded blocks and per-CG eligibility, not just cumulative SSD writes. If releases stay eager, repeated writes alone cannot establish a reservation threshold.
+
+Research questions still open:
+
+- Exact meaning of header word 0, unknown high bits, histogram slot zero, tail and CG0/final-CG exceptions.
+- Trigger and ordering of eager/deferred bookkeeping, partial eligibility, marker deltas and fallback policy.
+- Whether the internal PS5 filesystem shares the same reservation mechanisms.
+- Prefix field generation and media stamp semantics.
+- PDB remaining field IDs, unequal-length semantics, PBM/app.crc internal layouts, task lifecycle and console database reconciliation.
+- Crash-consistent update ordering and native PS5 acceptance of driver-written changes.
+
+Do not turn unresolved correlations into writer invariants. Keep the raw experimental evidence, and update this reference when a hypothesis is contradicted or independently verified.
