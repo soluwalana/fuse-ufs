@@ -110,6 +110,8 @@ pub enum Profile {
 /// Berkley Unix (Fast) Filesystem v2
 pub struct Ufs<R: Backend> {
 	profile:    Profile,
+	// Validated full-block extent owned by Sony's hidden inode 3.
+	ps5_table_fragment: Option<u64>,
 	session:    std::cell::Cell<WriteSession>,
 	pins:       std::collections::BTreeMap<InodeNum, u64>,
 	file:       Decoder<BlockReader<R>>,
@@ -319,6 +321,7 @@ impl<R: Backend> Ufs<R> {
 		}
 		let mut s = Self {
 			profile,
+			ps5_table_fragment: None,
 			file,
 			superblock,
 			pins: Default::default(),
@@ -711,6 +714,17 @@ impl<R: Backend> Ufs<R> {
 	// Data extents must fit a single physical block and cylinder group.
 	// This is also used for indirect tables and external attribute storage.
 	fn check_data_extent(&self, bno: u64, count: u64) -> IoResult<()> {
+		self.check_standard_data_extent(bno, count)?;
+		if let Some(table) = self.ps5_table_fragment {
+			if bno < table + 8 && table < bno + count {
+				log::error!("extent {bno}+{count} overlaps protected Sony allocation table");
+				return Err(err!(EIO));
+			}
+		}
+		Ok(())
+	}
+
+	fn check_standard_data_extent(&self, bno: u64, count: u64) -> IoResult<()> {
 		let sb = &self.superblock;
 		let size = sb.size as u64;
 		let frag = sb.frag as u64;
@@ -954,6 +968,7 @@ mod t {
 				.unwrap();
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
+				ps5_table_fragment: None,
 				session:    Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 				superblock: sb,
@@ -998,6 +1013,7 @@ mod t {
 				.unwrap();
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
+				ps5_table_fragment: None,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -1072,6 +1088,7 @@ mod t {
 			file.rewind().unwrap();
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
+				ps5_table_fragment: None,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(file, fs, true), config),
@@ -1130,6 +1147,7 @@ mod t {
 			d.encode_at(summary, &cg.cs).unwrap();
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
+				ps5_table_fragment: None,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(

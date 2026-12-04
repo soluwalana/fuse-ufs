@@ -682,6 +682,7 @@ mod t {
 			}
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
+				ps5_table_fragment: None,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -796,6 +797,7 @@ mod t {
 		}
 		let mut ufs = Ufs {
 			profile:    Profile::Ufs2,
+			ps5_table_fragment: None,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(

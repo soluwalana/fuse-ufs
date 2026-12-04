@@ -1,7 +1,7 @@
 //! Sony UFS2 allocation extension, observed on a PS5 extended-storage image.
 //! Inspection is read-only; explicit experimental PS5 mounts may write
-//! standard UFS2 metadata without updating the Sony table. Standard UFS2
-//! inode 3 is not reserved.
+//! standard UFS2 metadata without updating the Sony table. The PS5 profile
+//! protects the hidden inode and its validated extent. Standard UFS2 is unchanged.
 
 use super::*;
 use crate::err;
@@ -46,6 +46,13 @@ fn table_records(bytes: &[u8], ncg: u32, marker: u64) -> IoResult<&[u8]> {
 }
 
 impl<R: Backend> Ufs<R> {
+	pub(super) fn ps5_check_ordinary_inode(&self, inr: InodeNum) -> IoResult<()> {
+		if self.profile == Profile::Ps5 && inr.get() == TABLE_INODE {
+			return Err(err!(EPERM));
+		}
+		Ok(())
+	}
+
 	// Recognize the observed Sony marker combination, not inode number
 	// alone. These are raw little-endian superblock fields, not FreeBSD
 	// semantic fields. Do not normalize or overwrite them.
@@ -80,7 +87,7 @@ impl<R: Backend> Ufs<R> {
 		})?;
 		// SAFETY: the observed extension uses inode number 3.
 		let inr = unsafe { InodeNum::new(TABLE_INODE) };
-		let ino = self.read_inode(inr)?;
+		let ino = self.read_inode_raw(inr)?;
 		let InodeData::Blocks(blocks) = &ino.data else {
 			return Err(err!(EIO));
 		};
@@ -96,11 +103,12 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EIO));
 		}
 		let table_bno = blocks.direct[0] as u64;
-		self.check_data_extent(table_bno, 8)?;
-		let mut table = vec![0; ino.size as usize];
-		if self.inode_read(inr, 0, &mut table)? != table.len() {
+		if table_bno % 8 != 0 {
 			return Err(err!(EIO));
 		}
+		self.check_standard_data_extent(table_bno, 8)?;
+		let mut table = vec![0; ino.size as usize];
+		self.file.read_at(table_bno * self.superblock.fsize as u64, &mut table)?;
 		let records = table_records(&table, self.superblock.ncg, marker)?;
 		let trailing = HEADER_SIZE + records.len();
 		log::warn!("PS5 allocation table: inode 3, fragment {table_bno}, {} records; header word0={}, marker={marker}, padding={} bytes (nonzero={})",
@@ -109,6 +117,9 @@ impl<R: Backend> Ufs<R> {
 		let mut free_matches = 0usize;
 		let mut partial_matches = 0usize;
 		let mut unknown_upper = 0usize;
+		let mut excluded_free = 0u64;
+		let mut excluded_blocks = 0u64;
+		let mut impossible_free = 0u64;
 		let fpg = self.superblock.fpg as u64;
 		let table_group = table_bno / fpg;
 		let local_table = (table_bno % fpg) / 8;
@@ -145,6 +156,14 @@ impl<R: Backend> Ufs<R> {
 			let (free, partial) = region_maps(&bitmap);
 			let disk_free = word(record, 0x2c);
 			let disk_partial = word(record, 0x30);
+			let excluded = free & !disk_free & REGION_MASK;
+			excluded_free += u64::from(excluded.count_ones());
+			for (region, blocks) in bitmap.chunks(REGION_BLOCKS).enumerate() {
+				if excluded & (1 << region) != 0 {
+					excluded_blocks += blocks.len() as u64;
+				}
+			}
+			impossible_free += u64::from((disk_free & REGION_MASK & !free).count_ones());
 			free_matches += usize::from(free == disk_free & REGION_MASK);
 			partial_matches += usize::from(partial == disk_partial & REGION_MASK);
 			unknown_upper += usize::from(
@@ -157,6 +176,12 @@ impl<R: Backend> Ufs<R> {
 		}
 		log::warn!("PS5 allocation audit: free map {free_matches}/{}, partial map {partial_matches}/{}, unexpected upper bits in {unknown_upper} groups; unknown fields preserved; inspection only",
 			self.superblock.ncg, self.superblock.ncg);
+		log::warn!("PS5 allocation eligibility: {excluded_free} bitmap-free regions excluded ({excluded_blocks} full blocks), {impossible_free} advertised-free regions not bitmap-free; mask is advisory");
+		// Install only after the inode, table header and allocated bitmap bits
+		// have all been validated. Never infer this extent from a fixed address.
+		if self.profile == Profile::Ps5 {
+			self.ps5_table_fragment = Some(table_bno);
+		}
 		Ok(())
 	}
 }

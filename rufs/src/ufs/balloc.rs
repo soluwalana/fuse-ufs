@@ -1074,6 +1074,7 @@ fn zeroed_indirect_block_has_no_length_prefix() {
 	// mount-time checks, which require unrelated cylinder-group metadata.
 	let mut ufs = Ufs {
 		profile:    Profile::Ufs2,
+		ps5_table_fragment: None,
 		session:    Default::default(),
 		pins:       Default::default(),
 		file:       Decoder::new(
@@ -1141,6 +1142,7 @@ mod reclamation_tests {
 		(
 			Ufs {
 				profile:    Profile::Ufs2,
+				ps5_table_fragment: None,
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(
@@ -1332,6 +1334,7 @@ fn cluster_metadata_tracks_full_block_transitions() {
 		d.encode_at(sum + 12, &1u32).unwrap();
 		let mut ufs = Ufs {
 			profile:    Profile::Ufs2,
+			ps5_table_fragment: None,
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(

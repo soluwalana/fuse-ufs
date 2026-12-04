@@ -20,7 +20,11 @@ standard UFS2 audit, NOT Sony compatibility.
 Use writable mounts only on disposable clones. Never infer PS5 console
 compatibility from a successful FUSE remount. Restore the original clone
 before each experiment. The profile audits the table at mount and reports
-differences, but does not attempt to repair them.
+differences, including bitmap-free regions excluded from the Sony free mask.
+It protects inode 3 and its dynamically validated full-block extent from
+ordinary inode operations, allocation, freeing and pointer traversal. The
+standard UFS2 profile does not reserve inode 3. The audit does not repair
+or synthesize Sony records.
 
 Observed layout on the 4 TB S0 sample:
 
@@ -39,7 +43,9 @@ Observed layout on the 4 TB S0 sample:
   The high bit is observed set, but its meaning is unknown.
 - Offsets 0x00..0x2b include unidentified words and specialized counts.
 
-Before supported writable operation: decode remaining fields, reserve inode
-3 and its extents explicitly, maintain the extension with durability
-ordering, and establish console round-trip validation. Do not use an
+Before supported writable operation: decode remaining fields, maintain the
+extension with durability ordering, and establish console round-trip
+validation. SF demonstrates that masks can exclude physically free regions;
+never use them as authoritative ownership or capacity accounting. Do not
+rewrite stale counters or markers until the update protocol is validated. Do not use an
 unmodified FreeBSD repair utility on a Sony image.
