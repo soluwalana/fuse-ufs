@@ -7,6 +7,14 @@ use std::{
 	path::Path,
 };
 
+// Bounds-check all offsets originating in on-disk metadata.
+fn audit_slice(bytes: &[u8], offset: u64, len: u64) -> IoResult<&[u8]> {
+	let start = usize::try_from(offset).map_err(|_| err!(EIO))?;
+	let len = usize::try_from(len).map_err(|_| err!(EIO))?;
+	let end = start.checked_add(len).ok_or_else(|| err!(EIO))?;
+	bytes.get(start..end).ok_or_else(|| err!(EIO))
+}
+
 mod acl;
 mod balloc;
 mod checkhash;
@@ -248,7 +256,6 @@ impl Ufs<File> {
 			if !self.ps5_pending.is_empty() {
 				return Err(err!(EIO));
 			}
-			self.inspect_ps5_extension()?;
 			log::warn!("standard accounting and Sony marker audited; eager policy remains experimental");
 		}
 		self.update_sb(|sb| sb.clean = 1)?;
@@ -339,11 +346,8 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EOPNOTSUPP));
 		}
 		s.check()?;
-		if profile == Profile::Ps5 {
-			s.inspect_ps5_extension()?;
-			if s.write_enabled() {
-				log::warn!("EXPERIMENTAL Sony writes: eager accounting for touched groups; use disposable clones only");
-			}
+		if profile == Profile::Ps5 && s.write_enabled() {
+			log::warn!("EXPERIMENTAL Sony writes: eager accounting for touched groups; use disposable clones only");
 		}
 		Ok(s)
 	}
@@ -565,8 +569,12 @@ impl<R: Backend> Ufs<R> {
 
 		// Validate before using any checksummed metadata. Decode the primary
 		// directly to avoid borrowing the in-memory struct across a mutable read.
-		let primary: Superblock = self.file.decode_at(SBLOCK_UFS2 as u64)?;
-		self.verify_superblock_hash(SBLOCK_UFS2 as u64, &primary)?;
+		let audit_start = std::time::Instant::now();
+		let config = self.file.config();
+		let mut primary_bytes = [0u8; SBLOCKSIZE];
+		self.file.read_extent_at(SBLOCK_UFS2 as u64, &mut primary_bytes)?;
+		let primary: Superblock = Decoder::new(Cursor::new(&primary_bytes[..]), config).decode()?;
+		Self::verify_superblock_buffer(&primary_bytes, &primary)?;
 		let sb = &self.superblock;
 		if self.write_enabled() &&
 			sb.flags & checkhash::FS_METACKHASH != 0 &&
@@ -577,7 +585,10 @@ impl<R: Backend> Ufs<R> {
 
 		// Only the allocator uses the cylinder groups.
 		if !self.write_enabled() {
-			log::info!("OK (cylinder groups not checked)");
+		if self.profile == Profile::Ps5 {
+				self.inspect_ps5_extension()?;
+			}
+			log::info!("OK (standard writable cylinder-group checks skipped)");
 			return Ok(());
 		}
 
@@ -585,59 +596,76 @@ impl<R: Backend> Ufs<R> {
 		let sblkno = sb.sblkno as u64;
 		let fs = sb.fsize as u64;
 
-		// check that all superblocks are ok.
-		for i in 0..sb.ncg {
-			let addr = (i as u64 * fpg + sblkno) * fs;
-			let csb: Superblock = self.file.decode_at(addr)?;
-			if csb.magic != FS_UFS2_MAGIC {
-				log::error!("CG{i} has invalid superblock magic: {:x}", csb.magic);
-				return Err(err!(EIO));
-			}
-			// Alternate superblocks are recovery copies, not live accounting
-			// mirrors. Compare invariant geometry only; free counts and times
-			// may legitimately be older (FreeBSD ffs_sbupdate / sbwrite).
-			if csb.bsize != sb.bsize ||
-				csb.fsize != sb.fsize ||
-				csb.frag != sb.frag ||
-				csb.fpg != sb.fpg ||
-				csb.ipg != sb.ipg ||
-				csb.sblkno != sb.sblkno ||
-				csb.cblkno != sb.cblkno ||
-				csb.iblkno != sb.iblkno ||
+		// Keep allocation metadata together in one bounded read per CG
+		// when alternate superblock and CG are adjacent. Unusual layouts
+		// fall back to two reads instead of reading an arbitrarily large gap.
+		let cg_bytes = sb.bsize as usize;
+		let gap = (sb.cblkno as u64 - sblkno) * fs;
+		let combined = gap <= 128 * 1024;
+		let span = if combined { (gap as usize + cg_bytes).max(SBLOCKSIZE) } else { cg_bytes };
+		let mut group_bytes = vec![0u8; span];
+		let mut alt_bytes = [0u8; SBLOCKSIZE];
+		let summary = self.cg_summary_base()?;
+		let mut summary_bytes = Vec::new();
+		let mut summary_first = 0u32;
+		let mut totals = [0i64; 4];
+		let mut sony = if self.profile == Profile::Ps5 { Some(self.ps5_begin_audit()?) } else { None };
+		let mut reads = 1u64;
+		let mut bytes_read = SBLOCKSIZE as u64;
+		for i in 0..self.superblock.ncg {
+			let idx = u64::from(i);
+			let addr = (idx * fpg + sblkno) * fs;
+			let (alt, group) = if combined {
+				self.file.read_extent_at(addr, &mut group_bytes)?;
+				reads += 1;
+				bytes_read += span as u64;
+				(&group_bytes[..SBLOCKSIZE], &group_bytes[gap as usize..gap as usize + cg_bytes])
+			} else {
+				self.file.read_extent_at(addr, &mut alt_bytes)?;
+				self.file.read_extent_at(self.cg_addr(idx), &mut group_bytes)?;
+				reads += 2;
+				bytes_read += (SBLOCKSIZE + cg_bytes) as u64;
+				(&alt_bytes[..], &group_bytes[..])
+			};
+			let csb: Superblock = Decoder::new(Cursor::new(alt), config).decode()?;
+			let sb = &self.superblock;
+			if csb.magic != FS_UFS2_MAGIC ||
+				csb.bsize != sb.bsize || csb.fsize != sb.fsize ||
+				csb.frag != sb.frag || csb.fpg != sb.fpg ||
+				csb.ipg != sb.ipg || csb.sblkno != sb.sblkno ||
+				csb.cblkno != sb.cblkno || csb.iblkno != sb.iblkno ||
 				csb.dblkno != sb.dblkno
 			{
-				log::error!("CG{i}: alternate superblock geometry differs from primary");
+				log::error!("CG{i}: invalid alternate superblock magic or geometry");
 				return Err(err!(EIO));
 			}
-		}
-		for i in 0..self.superblock.ncg {
-			let addr = (u64::from(i) * fpg + sblkno) * fs;
-			let csb: Superblock = self.file.decode_at(addr)?;
-			self.verify_superblock_hash(addr, &csb)?;
-		}
-
-		// The on-disk summary table is separate from the superblock and
-		// cylinder group headers. Validate its location before any mutation.
-		let summary = self.cg_summary_base()?;
-		let mut totals = [0i64; 4];
-		// check that all cylgroups are ok.
-		for i in 0..self.superblock.ncg {
-			let addr = self.cg_addr(i as u64);
-			let cg: CylGroup = self.file.decode_at(addr)?;
+			Self::verify_superblock_buffer(alt, &csb)?;
+			let cg: CylGroup = Decoder::new(Cursor::new(group), config).decode()?;
 			if cg.magic != CG_MAGIC {
 				log::error!("CG{i} has invalid cg magic: {:x}", cg.magic);
 				return Err(err!(EIO));
 			}
-			self.verify_cg_hash(u64::from(i), &cg)?;
-			self.cg_check_fragments(u64::from(i), &cg)?;
-			self.cg_check_clusters(u64::from(i), &cg)?;
+			self.verify_cg_buffer(group, &cg)?;
+			self.cg_check_fragments_buffer(idx, &cg, group)?;
+			self.cg_check_clusters_buffer(idx, &cg, group)?;
 			if let Some(base) = summary {
-				let counts = self.cg_check_inode_summary(u64::from(i), &cg, base)?;
-				for (total, count) in totals.iter_mut().zip(counts) {
-					*total = total
-						.checked_add(i64::from(count))
-						.ok_or_else(|| err!(EIO))?;
+				if summary_bytes.is_empty() || i - summary_first >= (summary_bytes.len() / 16) as u32 {
+					summary_first = i;
+					let count = (self.superblock.ncg - i).min(4096);
+					summary_bytes.resize(count as usize * 16, 0);
+					self.file.read_extent_at(base + idx * 16, &mut summary_bytes)?;
+					reads += 1;
+					bytes_read += summary_bytes.len() as u64;
 				}
+				let record = audit_slice(&summary_bytes, u64::from(i - summary_first) * 16, 16)?;
+				let disk: Csum = Decoder::new(Cursor::new(record), config).decode()?;
+				let counts = self.cg_check_inode_summary(idx, &cg, group, &disk)?;
+				for (total, count) in totals.iter_mut().zip(counts) {
+					*total = total.checked_add(i64::from(count)).ok_or_else(|| err!(EIO))?;
+				}
+			}
+			if let Some(audit) = &mut sony {
+				self.ps5_audit_group(audit, i, &cg, group)?;
 			}
 		}
 		if summary.is_some() {
@@ -649,6 +677,11 @@ impl<R: Backend> Ufs<R> {
 				return Err(err!(EIO));
 			}
 		}
+		if let Some(audit) = sony {
+			self.ps5_finish_audit(audit);
+		}
+		log::info!("allocation_audit groups={} buffered_reads={reads} buffered_bytes={bytes_read} elapsed_ms={}",
+			self.superblock.ncg, audit_start.elapsed().as_millis());
 		log::info!("OK");
 		Ok(())
 	}
@@ -657,14 +690,14 @@ impl<R: Backend> Ufs<R> {
 	// and global totals. This inexpensive audit deliberately does not
 	// reconstruct ownership or repair a damaged filesystem.
 	fn cg_check_inode_summary(
-		&mut self,
+		&self,
 		idx: u64,
 		cg: &CylGroup,
-		summary: u64,
+		bytes: &[u8],
+		disk: &Csum,
 	) -> IoResult<[i32; 4]> {
 		let ipg = u64::from(self.superblock.ipg);
 		let inopb = u64::from(self.superblock.inopb);
-		let cgo = self.cg_addr(idx);
 		let len = ipg.div_ceil(8);
 		let initialized = u64::from(cg.initediblk);
 		if u64::from(cg.cgx) != idx ||
@@ -678,9 +711,7 @@ impl<R: Backend> Ufs<R> {
 		{
 			return Err(err!(EIO));
 		}
-		let mut bitmap = vec![0; len as usize];
-		self.file
-			.read_at(cgo + u64::from(cg.iusedoff), &mut bitmap)?;
+		let bitmap = audit_slice(bytes, u64::from(cg.iusedoff), len)?;
 		let mut used = 0i64;
 		for n in 0..ipg {
 			let allocated = bitmap[(n / 8) as usize] & (1 << (n % 8)) != 0;
@@ -691,7 +722,6 @@ impl<R: Backend> Ufs<R> {
 		}
 		let cs = &cg.cs;
 		let counts = [cs.ndir, cs.nbfree, cs.nifree, cs.nffree];
-		let disk: Csum = self.file.decode_at(summary + idx * 16)?;
 		if counts.iter().any(|&n| n < 0) ||
 			i64::from(cs.nifree) != ipg as i64 - used ||
 			i64::from(cs.ndir) > used ||
@@ -953,6 +983,16 @@ mod testfs {
 #[cfg(test)]
 mod t {
 	use super::{testfs::*, *};
+
+	#[test]
+	fn audit_slice_rejects_invalid_ranges() {
+		let bytes = [1, 2, 3, 4];
+		assert_eq!(audit_slice(&bytes, 1, 2).unwrap(), &[2, 3]);
+		assert!(audit_slice(&bytes, 3, 2).is_err());
+		assert!(audit_slice(&bytes, u64::MAX, 2).is_err());
+		assert!(audit_slice(&bytes, 1, u64::MAX).is_err());
+	}
+
 
 	/// The errno of opening a file system with the superblock `sb`.
 	fn open_errno(sb: &Superblock) -> Option<i32> {
