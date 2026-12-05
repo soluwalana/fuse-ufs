@@ -365,6 +365,98 @@ impl<R: Backend> Ufs<R> {
 mod tests {
 	use super::*;
 
+	// Minimal synthetic image for integration of the actual allocator and
+	// accounting checkpoint. This deliberately bypasses mount inspection;
+	// mount-time recognition/protection is covered separately.
+	fn checkpoint_fixture() -> (Ufs<Cursor<Vec<u8>>>, u64) {
+		let mut sb = super::super::testfs::superblock();
+		sb.bsize = 65536;
+		sb.fsize = 8192;
+		sb.fpg = (REGION_COUNT * REGION_BLOCKS * 8) as i32;
+		sb.size = 2048;
+		sb.cstotal.nbfree = 1;
+		let config = Config::little();
+		let mut bytes = [0u8; 1376];
+		Decoder::new(Cursor::new(&mut bytes[..]), config).encode(&sb).unwrap();
+		bytes[0x290..0x294].copy_from_slice(&100u32.to_le_bytes());
+		bytes[0x298..0x29c].copy_from_slice(&2u32.to_le_bytes());
+		bytes[0x2a0..0x2a4].copy_from_slice(&3u32.to_le_bytes());
+		bytes[0x2a4..0x2a8].copy_from_slice(&0x140000u32.to_le_bytes());
+		let sb: Superblock = Decoder::new(Cursor::new(&bytes[..]), config).decode().unwrap();
+		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+		cg.magic = CG_MAGIC;
+		cg.ndblk = 2048;
+		cg.freeoff = 1024;
+		cg.cs.nbfree = 1;
+		cg.rotor = 1024;
+		let cgo = sb.cblkno as u64 * sb.fsize as u64;
+		let table = 880 * sb.fsize as u64;
+		let mut image = vec![0u8; sb.size as usize * sb.fsize as usize];
+		let mut d = Decoder::new(Cursor::new(&mut image[..]), config);
+		d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
+		d.encode_at(cgo, &cg).unwrap();
+		d.encode_at(cgo + u64::from(cg.freeoff) + 128, &0xffu8).unwrap();
+		let mut raw = vec![0x5a; 65536];
+		raw[4..8].copy_from_slice(&(RECORD_SIZE as u32).to_le_bytes());
+		raw[8..12].copy_from_slice(&100u32.to_le_bytes());
+		raw[HEADER_SIZE + 4..HEADER_SIZE + 8].copy_from_slice(&0x80000001u32.to_le_bytes());
+		d.write_at(table, &raw).unwrap();
+		(Ufs {
+			profile: Profile::Ps5,
+			ps5_table_fragment: Some(880),
+			ps5_pending: Default::default(),
+			session: Default::default(),
+			pins: Default::default(),
+			file: Decoder::new(BlockReader::new(Cursor::new(image), 8192, true), config),
+			superblock: sb,
+		}, table)
+	}
+
+	#[test]
+	fn allocator_checkpoint_synchronizes_markers_and_preserves_tail() {
+		let (mut fs, offset) = checkpoint_fixture();
+		let mut original = vec![0; 65536];
+		fs.file.read_at(offset, &mut original).unwrap();
+		let block = fs.blk_alloc_full().unwrap();
+		assert_eq!(block.get(), 1024);
+		assert_eq!(fs.ps5_pending.get(&0), Some(&1));
+		assert_eq!(fs.ps5_extension_marker().unwrap(), Some(100));
+		fs.commit_pending().unwrap();
+		let mut allocated = vec![0; 65536];
+		fs.file.read_at(offset, &mut allocated).unwrap();
+		assert_eq!(word(&allocated, 8), 101);
+		assert_eq!(fs.ps5_extension_marker().unwrap(), Some(101));
+		assert_eq!(word(&allocated, HEADER_SIZE + 4), 0x80000000);
+		assert_eq!(&allocated[..8], &original[..8]);
+		assert_eq!(&allocated[HEADER_SIZE..HEADER_SIZE + 4], &original[HEADER_SIZE..HEADER_SIZE + 4]);
+		assert_eq!(&allocated[HEADER_SIZE + 12..HEADER_SIZE + 16], &original[HEADER_SIZE + 12..HEADER_SIZE + 16]);
+		assert_eq!(&allocated[HEADER_SIZE + RECORD_SIZE..], &original[HEADER_SIZE + RECORD_SIZE..]);
+		assert!(fs.ps5_pending.is_empty());
+		fs.blk_free(block.get(), 65536).unwrap();
+		fs.commit_pending().unwrap();
+		let mut released = vec![0; 65536];
+		fs.file.read_at(offset, &mut released).unwrap();
+		assert_eq!(word(&released, 8), 102);
+		assert_eq!(fs.ps5_extension_marker().unwrap(), Some(102));
+		assert_eq!(word(&released, HEADER_SIZE + 4), 0x80000001);
+		assert_eq!(&released[HEADER_SIZE + RECORD_SIZE..], &original[HEADER_SIZE + RECORD_SIZE..]);
+		fs.commit_pending().unwrap();
+		assert_eq!(fs.ps5_extension_marker().unwrap(), Some(102));
+		let companion: u32 = fs.file.decode_at(SBLOCK_UFS2 as u64 + 0x2a4).unwrap();
+		assert_eq!(companion, 0x140000);
+	}
+
+	#[test]
+	fn marker_mismatch_poisoned_before_checkpoint_write() {
+		let (mut fs, offset) = checkpoint_fixture();
+		fs.blk_alloc_full().unwrap();
+		fs.file.encode_at(offset + 8, &99u32).unwrap();
+		assert!(fs.commit_pending().is_err());
+		assert_eq!(fs.session.get(), WriteSession::Failed);
+		assert_eq!(fs.ps5_pending.get(&0), Some(&1));
+		assert!(fs.commit_pending().is_err());
+	}
+
 	#[test]
 	fn eager_record_preserves_unknowns_and_reclaims_regions() {
 		let mut rec = [0u8; RECORD_SIZE];
