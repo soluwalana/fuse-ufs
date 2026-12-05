@@ -7,14 +7,6 @@ use std::{
 	path::Path,
 };
 
-// Bounds-check all offsets originating in on-disk metadata.
-fn audit_slice(bytes: &[u8], offset: u64, len: u64) -> IoResult<&[u8]> {
-	let start = usize::try_from(offset).map_err(|_| err!(EIO))?;
-	let len = usize::try_from(len).map_err(|_| err!(EIO))?;
-	let end = start.checked_add(len).ok_or_else(|| err!(EIO))?;
-	bytes.get(start..end).ok_or_else(|| err!(EIO))
-}
-
 mod acl;
 mod balloc;
 mod checkhash;
@@ -48,6 +40,42 @@ macro_rules! iobail {
 	($kind:expr, $($tk:tt)+) => {
 		return Err(IoError::new($kind, format!($($tk)+)))
 	};
+}
+
+// Bounds-check all offsets originating in on-disk metadata.
+fn audit_slice(bytes: &[u8], offset: u64, len: u64) -> IoResult<&[u8]> {
+	let start = usize::try_from(offset).map_err(|_| err!(EIO))?;
+	let len = usize::try_from(len).map_err(|_| err!(EIO))?;
+	let end = start.checked_add(len).ok_or_else(|| err!(EIO))?;
+	bytes.get(start..end).ok_or_else(|| err!(EIO))
+}
+
+// Count initialized inode bits in bytes instead of visiting each inode.
+// Ignore padding beyond ipg exactly as the original per-inode audit did.
+fn audit_inode_bitmap(bitmap: &[u8], ipg: u64, initialized: u64, first: bool) -> IoResult<i64> {
+	if initialized > ipg || bitmap.len() as u64 != ipg.div_ceil(8) {
+		return Err(err!(EIO));
+	}
+	if first && ipg >= 2 && bitmap[0] & 3 != 3 {
+		return Err(err!(EIO));
+	}
+	if first && ipg == 1 && bitmap[0] & 1 == 0 {
+		return Err(err!(EIO));
+	}
+	let mut used = 0i64;
+	for (i, &byte) in bitmap.iter().enumerate() {
+		let start = i as u64 * 8;
+		let valid = ipg.saturating_sub(start).min(8);
+		let allowed = initialized.saturating_sub(start).min(8);
+		let valid_mask = ((1u16 << valid) - 1) as u8;
+		let allowed_mask = ((1u16 << allowed) - 1) as u8;
+		let bits = byte & valid_mask;
+		if bits & !allowed_mask != 0 {
+			return Err(err!(EIO));
+		}
+		used += i64::from(bits.count_ones());
+	}
+	Ok(used)
 }
 
 /// Summary of filesystem statistics.
@@ -585,7 +613,7 @@ impl<R: Backend> Ufs<R> {
 
 		// Only the allocator uses the cylinder groups.
 		if !self.write_enabled() {
-		if self.profile == Profile::Ps5 {
+			if self.profile == Profile::Ps5 {
 				self.inspect_ps5_extension()?;
 			}
 			log::info!("OK (standard writable cylinder-group checks skipped)");
@@ -712,14 +740,7 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EIO));
 		}
 		let bitmap = audit_slice(bytes, u64::from(cg.iusedoff), len)?;
-		let mut used = 0i64;
-		for n in 0..ipg {
-			let allocated = bitmap[(n / 8) as usize] & (1 << (n % 8)) != 0;
-			if allocated && n >= initialized || idx == 0 && n < 2 && !allocated {
-				return Err(err!(EIO));
-			}
-			used += i64::from(allocated);
-		}
+		let used = audit_inode_bitmap(bitmap, ipg, initialized, idx == 0)?;
 		let cs = &cg.cs;
 		let counts = [cs.ndir, cs.nbfree, cs.nifree, cs.nffree];
 		if counts.iter().any(|&n| n < 0) ||
@@ -983,6 +1004,35 @@ mod testfs {
 #[cfg(test)]
 mod t {
 	use super::{testfs::*, *};
+
+	#[test]
+	fn buffered_inode_bitmap_matches_bitwise_reference() {
+		for ipg in 0..=8u64 {
+			for initialized in 0..=ipg {
+				for first in [false, true] {
+					for byte in 0..=u8::MAX {
+						let bitmap = [byte];
+						let bitmap = &bitmap[..ipg.div_ceil(8) as usize];
+						let mut expected = Ok(0i64);
+						for n in 0..ipg {
+							let allocated = byte & (1 << n) != 0;
+							if allocated && n >= initialized || first && n < 2 && !allocated {
+								expected = Err(libc::EIO);
+								break;
+							}
+							if let Ok(count) = &mut expected {
+								*count += i64::from(allocated);
+							}
+						}
+						assert_eq!(audit_inode_bitmap(bitmap, ipg, initialized, first)
+							.map_err(|e| e.raw_os_error().unwrap()), expected);
+					}
+				}
+			}
+		}
+		assert_eq!(audit_inode_bitmap(&[0xff, 0x0f], 16, 12, true).unwrap(), 12);
+		assert!(audit_inode_bitmap(&[0xff, 0x1f], 16, 12, true).is_err());
+	}
 
 	#[test]
 	fn audit_slice_rejects_invalid_ranges() {
