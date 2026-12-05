@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SH: reintroduce only the original Magicka BGFT task on a disposable image.
+"""SH: prepare four independent BGFT metadata restoration controls.
 
 Run as the ordinary user with PS_DRIVE_KEY exported. No physical disk writes.
 The SG2 source archive and baseline image are never edited.
@@ -30,8 +30,11 @@ EXPECTED = {
     'd0.pdb': (2165, '72cad893dc1d75c80da1a8f2f123fd7882bc4306c9bacd34b3c36ffc14fc48fe'),
     'd1.pdb': (369, '55ec048bf9caf0be8239245011a30c285ff73253b0f5c0f28199919705d2e6a1'),
 }
+APP = '/user/app/' + TITLE
+VARIANTS = {'SH0': (False, False), 'SH1': (True, False),
+            'SH2': (False, True), 'SH3': (True, True)}
 ABSENT = (
-    '/user/app/' + TITLE, '/user/patch/' + TITLE,
+    APP, '/user/patch/' + TITLE,
     '/user/playgo/app/' + CONTENT, '/system_data/playgo/' + TITLE,
     '/user/appmeta/' + TITLE,
 )
@@ -130,6 +133,7 @@ def recover(archive):
                      for name in EXPECTED}
         return {'files': files, 'task': attributes(s, TASK, stat.S_IFDIR),
                 'target': attributes(s, TARGET, stat.S_IFDIR),
+                'app': attributes(s, APP, stat.S_IFDIR),
                 'source_archive': str(archive), 'source_state': 'SG2'}
 
 
@@ -183,8 +187,9 @@ def set_attrs(path, attrs):
                       attrs['mtime'] * 10**9 + attrs['mtimensec']), follow_symlinks=False)
 
 
-def inject(root, mount_id, recovered, control=False):
-    require(os.geteuid() == 0, 'internal injection requires sudo')
+def restore_metadata(root, mount_id, recovered, label):
+    require(os.geteuid() == 0, 'metadata restoration requires sudo')
+    want_task, want_app = VARIANTS[label]
     validate_mount(root, mount_id)
     require(set(recovered['files']) == set(EXPECTED), 'unexpected payload inventory')
     for name, item in recovered['files'].items():
@@ -197,30 +202,36 @@ def inject(root, mount_id, recovered, control=False):
     task = safe_path(root, TASK, missing=True)
     if task is not None:
         require(task.is_dir() and not any(task.iterdir()), 'baseline BGFT task root is not empty')
-    if control:
-        return
-    created_parent = task is None
-    if created_parent:
-        task = bgft / 'task'
-        task.mkdir(mode=0o770)
-    target = task / '10000001'
-    target.mkdir(mode=0o770)  # exclusive; never overwrite existing task
-    for name, item in recovered['files'].items():
-        path = target / name
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o770)
-        with os.fdopen(fd, 'wb') as f:
-            f.write(base64.b64decode(item['data'], validate=True))
-            f.flush()
-            set_attrs(path, item['attrs'])
-            os.fsync(f.fileno())
-        require((path.stat().st_size, sha(path.read_bytes())) == EXPECTED[name],
-                f'write verification failed: {name}')
-        info = path.stat()
-        require(info.st_uid == info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o770,
-                f'owner/mode verification failed: {name}')
-    set_attrs(target, recovered['target'])
-    if created_parent:
-        set_attrs(task, recovered['task'])
+    if want_task:
+        created_parent = task is None
+        if created_parent:
+            task = bgft / 'task'
+            task.mkdir(mode=0o770)
+        target = task / '10000001'
+        target.mkdir(mode=0o770)  # exclusive; never overwrite existing task
+        for name, item in recovered['files'].items():
+            path = target / name
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o770)
+            with os.fdopen(fd, 'wb') as f:
+                f.write(base64.b64decode(item['data'], validate=True))
+                f.flush()
+                set_attrs(path, item['attrs'])
+                os.fsync(f.fileno())
+            require((path.stat().st_size, sha(path.read_bytes())) == EXPECTED[name],
+                    f'write verification failed: {name}')
+            info = path.stat()
+            require(info.st_uid == info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o770,
+                    f'owner/mode verification failed: {name}')
+        set_attrs(target, recovered['target'])
+        if created_parent:
+            set_attrs(task, recovered['task'])
+    if want_app:
+        parent = safe_path(root, '/user/app')
+        require(parent.is_dir(), 'native app parent is missing')
+        app = parent / TITLE
+        app.mkdir(mode=0o770)
+        set_attrs(app, recovered['app'])
+        require(not any(app.iterdir()), 'application directory not empty')
     validate_mount(root, mount_id)
     cmd('sync', '-f', root)
 
@@ -243,6 +254,45 @@ def check_baseline(s):
                             for e in rec['fields']['entries']), 'baseline has other BGFT tasks')
 
 
+def children(s, path):
+    ino = inode_at(s, path)
+    require(ino is not None, f'missing directory: {path}')
+    attributes(s, path, stat.S_IFDIR)
+    return sorted(bytes.fromhex(e['name_hex']).decode()
+                  for k, rec in s['records'].items()
+                  if k.startswith(f'dir/{ino}/')
+                  for e in rec['fields']['entries']
+                  if e['ino'] and bytes.fromhex(e['name_hex']) not in (b'.', b'..'))
+
+
+def check_candidate(s, label, recovered):
+    want_task, want_app = VARIANTS[label]
+    require(not s['verification']['findings'], f'{label}: standard verification findings')
+    for path in ABSENT:
+        if path == APP and want_app:
+            require(children(s, APP) == [], f'{label}: nonempty application directory')
+            actual = attributes(s, APP, stat.S_IFDIR)
+            require(all(actual[k] == recovered['app'][k] for k in ('mode', 'uid', 'gid')),
+                    f'{label}: application directory attributes differ')
+        else:
+            require(inode_at(s, path) is None, f'{label}: unexpected {path}')
+    root_ino = inode_at(s, TASK)
+    if want_task:
+        require(children(s, TASK) == ['10000001'], f'{label}: unexpected BGFT task inventory')
+        require(children(s, TARGET) == sorted(EXPECTED), f'{label}: unexpected task files')
+        for name in EXPECTED:
+            payload(s, name)
+            actual = attributes(s, TARGET + '/' + name, stat.S_IFREG)
+            require(all(actual[k] == recovered['files'][name]['attrs'][k]
+                        for k in ('mode', 'uid', 'gid')), f'{label}: file attributes differ')
+        for path, key in ((TASK, 'task'), (TARGET, 'target')):
+            actual = attributes(s, path, stat.S_IFDIR)
+            require(all(actual[k] == recovered[key][k] for k in ('mode', 'uid', 'gid')),
+                    f'{label}: task directory attributes differ')
+    else:
+        require(root_ino is None or children(s, TASK) == [], f'{label}: unexpected BGFT task')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--baseline', type=Path, required=True, help='clean native image, e.g. sg0-ps5.img')
@@ -252,7 +302,7 @@ def main():
     p.add_argument('--psstorage', type=Path, default=Path.home()/'other/ps-extended-storage/.venv/bin/psstorage')
     p.add_argument('--fuse', type=Path, default=HERE.parent/'fuse-ufs-bin')
     p.add_argument('--full-copy', action='store_true', help='allow a full sparse copy instead of requiring reflink')
-    p.add_argument('--control-only', action='store_true', help='RW mount/unmount without injecting, in a separate work-dir')
+    p.add_argument('--control-only', action='store_true', help='generate only the RW no-op control SH0')
     a = p.parse_args()
     require(os.geteuid() != 0, 'run as ordinary user; the tool invokes sudo')
     require(os.environ.get('PS_DRIVE_KEY'), 'export PS_DRIVE_KEY first')
@@ -281,73 +331,73 @@ def main():
     wrapper = work/'fuse-ps5'
     wrapper.write_text('#!/bin/sh\nexec ' + shlex.quote(str(fuse)) + ' --profile ps5 "$@"\n')
     wrapper.chmod(0o700)
-    (work/'sh0-ps5.img').symlink_to(baseline)
-    clone = work/'sh1-ps5.img'
+    original = work/'original'
+    original.mkdir()
+    (original/'sh0-ps5.img').symlink_to(baseline)
 
-    def capture(label):
+    def capture(label, image_dir=work, study_dir=study):
         cmd(sys.executable, HERE/'ps5-experiments.py', 'capture', label,
-            '--image-dir', work, '--study-dir', study, '--mountpoint', target,
+            '--image-dir', image_dir, '--study-dir', study_dir, '--mountpoint', target,
             '--psstorage', psstorage, '--fuse', wrapper,
             '--unknown-byte-limit', '-1', '--no-diff')
-        return summary(study, label)
+        return summary(study_dir, label)
 
-    before = capture('SH0')
+    before = capture('SH0', original, original/'captures')
     check_baseline(before)
-    # GNU cp requires --sparse=auto when reflinking.
+    labels = ['SH0'] if a.control_only else list(VARIANTS)
     copy_opts = ('--reflink=never', '--sparse=always') if a.full_copy else (
         '--reflink=always', '--sparse=auto')
-    cmd('cp', *copy_opts, '--', baseline, clone)
-    clone.chmod(stat.S_IMODE(clone.stat().st_mode) | stat.S_IWUSR)
-    require(not os.path.samefile(baseline, clone), 'clone is not independent')
-    state = json.loads(cmd('sudo', '--preserve-env=PS_DRIVE_KEY', psstorage,
-                           'mount', clone, target, '--rw', '--fuse-bin', wrapper,
-                           capture_output=True, text=True).stdout)
-    try:
-        require(state['read_write'] is True and state['mapped'] is True
-                and Path(state['source']).resolve() == clone.resolve()
-                and Path(state['target']).resolve() == target, 'unexpected RW mapping')
-        validate_mount(target, state['mount_id'])
-        for dev in ('/dev/mapper/' + state['name'], state['loop']):
-            require(dev and cmd('sudo', 'blockdev', '--getro', dev,
-                                capture_output=True, text=True).stdout.strip() == '0',
-                    'mapping is not writable')
-        cmd('sudo', sys.executable, Path(__file__).resolve(), '_inject', target,
-            state['mount_id'], 'control' if a.control_only else 'inject',
-            input=json.dumps(recovered), text=True)
-    finally:
-        cmd('sudo', psstorage, 'umount', target)
-
-    after = capture('SH1')
-    if a.control_only:
-        check_baseline(after)
-    else:
-        for name in EXPECTED:
-            payload(after, name)
-        for path in ABSENT:
-            require(inode_at(after, path) is None, f'unexpected application path: {path}')
     report['standard_findings_before'] = before['verification']['findings']
-    report['standard_findings_after'] = after['verification']['findings']
     report['inode3_before'] = before['sony']['sha256']
-    report['inode3_after'] = after['sony']['sha256']
-    report['clone'] = str(clone)
+    report['variants'] = {}
     report['warning'] = ('Experimental RW profile does not maintain Sony allocation records; '
                          'native acceptance and reconciliation are not established.')
+    for label in labels:
+        want_task, want_app = VARIANTS[label]
+        clone = work/(label.lower() + '-ps5.img')
+        require(not clone.exists(), f'clone already exists: {clone}')
+        cmd('cp', *copy_opts, '--', baseline, clone)
+        clone.chmod(stat.S_IMODE(clone.stat().st_mode) | stat.S_IWUSR)
+        require(not os.path.samefile(baseline, clone), 'clone is not independent')
+        state = json.loads(cmd('sudo', '--preserve-env=PS_DRIVE_KEY', psstorage,
+                               'mount', clone, target, '--rw', '--fuse-bin', wrapper,
+                               capture_output=True, text=True).stdout)
+        try:
+            require(state['read_write'] is True and state['mapped'] is True
+                    and Path(state['source']).resolve() == clone.resolve()
+                    and Path(state['target']).resolve() == target, 'unexpected RW mapping')
+            validate_mount(target, state['mount_id'])
+            for dev in ('/dev/mapper/' + state['name'], state['loop']):
+                require(dev and cmd('sudo', 'blockdev', '--getro', dev,
+                                    capture_output=True, text=True).stdout.strip() == '0',
+                        'mapping is not writable')
+            cmd('sudo', sys.executable, Path(__file__).resolve(), '_restore', target,
+                state['mount_id'], label, input=json.dumps(recovered), text=True)
+        finally:
+            cmd('sudo', psstorage, 'umount', target)
+        after = capture(label)
+        check_candidate(after, label, recovered)
+        report['variants'][label] = {
+            'clone': str(clone), 'bgft_task': want_task, 'empty_app_directory': want_app,
+            'standard_findings': after['verification']['findings'],
+            'inode3_sha256': after['sony']['sha256'],
+            'native_result': None,
+        }
+        print(f'{label}: verified {clone}', flush=True)
     notes = work/'SH-notes.json'
     notes.write_text(json.dumps(report, indent=2) + '\n')
-    cmd(sys.executable, HERE/'ps5-experiments.py', 'package', 'SH0', 'SH1',
+    cmd(sys.executable, HERE/'ps5-experiments.py', 'package', *labels,
         '--study-dir', study, '--notes', notes, '--dedup', '-o', work/'sony-SH-pre-attach.tar.zst')
-    require(not after['verification']['findings'],
-            'post-write verification findings: do not attach clone; inspect packaged evidence')
-    print(f'\nVerified clone: {clone}\nEvidence: {work/"sony-SH-pre-attach.tar.zst"}', flush=True)
+    print(f'\nEvidence: {work/"sony-SH-pre-attach.tar.zst"}', flush=True)
     print(report['warning'], flush=True)
 
 
 if __name__ == '__main__':
     try:
-        if len(sys.argv) > 1 and sys.argv[1] == '_inject':
-            require(len(sys.argv) == 5 and sys.argv[4] in ('control', 'inject'),
+        if len(sys.argv) > 1 and sys.argv[1] == '_restore':
+            require(len(sys.argv) == 5 and sys.argv[4] in VARIANTS,
                     'invalid internal arguments')
-            inject(Path(sys.argv[2]), sys.argv[3], json.load(sys.stdin), sys.argv[4] == 'control')
+            restore_metadata(Path(sys.argv[2]), sys.argv[3], json.load(sys.stdin), sys.argv[4])
         else:
             main()
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
