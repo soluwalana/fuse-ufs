@@ -99,7 +99,7 @@ enum WriteSession {
 }
 
 /// On-disk filesystem dialect. Sony writes are experimental and require
-/// explicit selection; the extension's allocation table is not updated yet.
+/// explicit selection; eager allocation accounting is experimental.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Profile {
 	#[default]
@@ -112,6 +112,8 @@ pub struct Ufs<R: Backend> {
 	profile:    Profile,
 	// Validated full-block extent owned by Sony's hidden inode 3.
 	ps5_table_fragment: Option<u64>,
+	// Dirty cylinder groups and changed-block event counts since checkpoint.
+	ps5_pending: std::collections::BTreeMap<u32, u64>,
 	session:    std::cell::Cell<WriteSession>,
 	pins:       std::collections::BTreeMap<InodeNum, u64>,
 	file:       Decoder<BlockReader<R>>,
@@ -243,9 +245,11 @@ impl Ufs<File> {
 		// Audit standard UFS2 accounting before publishing a clean marker.
 		self.check()?;
 		if self.profile == Profile::Ps5 {
-			log::warn!(
-				"standard UFS2 accounting audited; Sony allocation extension remains unmaintained"
-			);
+			if !self.ps5_pending.is_empty() {
+				return Err(err!(EIO));
+			}
+			self.inspect_ps5_extension()?;
+			log::warn!("standard accounting and Sony marker audited; eager policy remains experimental");
 		}
 		self.update_sb(|sb| sb.clean = 1)?;
 		self.sync_all()
@@ -322,6 +326,7 @@ impl<R: Backend> Ufs<R> {
 		let mut s = Self {
 			profile,
 			ps5_table_fragment: None,
+			ps5_pending: Default::default(),
 			file,
 			superblock,
 			pins: Default::default(),
@@ -337,7 +342,7 @@ impl<R: Backend> Ufs<R> {
 		if profile == Profile::Ps5 {
 			s.inspect_ps5_extension()?;
 			if s.write_enabled() {
-				log::warn!("EXPERIMENTAL Sony writes: inode 3 allocation summaries will become stale; use disposable clones only");
+				log::warn!("EXPERIMENTAL Sony writes: eager accounting for touched groups; use disposable clones only");
 			}
 		}
 		Ok(s)
@@ -384,7 +389,7 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	fn commit_pending_for(&mut self, reason: &str) -> IoResult<()> {
-		if !self.file.inner().has_staged_writes() {
+		if !self.file.inner().has_staged_writes() && self.ps5_pending.is_empty() {
 			return Ok(());
 		}
 		if self.session.get() == WriteSession::Failed {
@@ -403,7 +408,8 @@ impl<R: Backend> Ufs<R> {
 					result.is_ok()
 				);
 			}
-			result
+			result?;
+			self.ps5_flush_accounting()
 		})();
 		if result.is_err() {
 			self.fail_write_session();
@@ -414,6 +420,11 @@ impl<R: Backend> Ufs<R> {
 	/// Threshold commits alone may run concurrently with preparation.
 	/// All other commit reasons remain synchronous drain points.
 	fn submit_threshold(&mut self) -> IoResult<()> {
+		// Sony checkpoints must include both marker copies. Do not let the
+		// asynchronous worker publish a standard-only epoch as completed.
+		if self.profile == Profile::Ps5 {
+			return self.commit_pending_for("sony-threshold");
+		}
 		match self.file.inner_mut().submit_staged() {
 			Ok(true) => Ok(()),
 			Ok(false) => self.commit_pending_for("threshold"),
@@ -969,6 +980,7 @@ mod t {
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
 				ps5_table_fragment: None,
+				ps5_pending: Default::default(),
 				session:    Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 				superblock: sb,
@@ -1014,6 +1026,7 @@ mod t {
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
 				ps5_table_fragment: None,
+				ps5_pending: Default::default(),
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -1089,6 +1102,7 @@ mod t {
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
 				ps5_table_fragment: None,
+				ps5_pending: Default::default(),
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(file, fs, true), config),
@@ -1148,6 +1162,7 @@ mod t {
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
 				ps5_table_fragment: None,
+				ps5_pending: Default::default(),
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(

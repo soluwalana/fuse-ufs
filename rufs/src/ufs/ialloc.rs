@@ -1093,6 +1093,7 @@ fn pointer_block_bulk_io_preserves_layout() {
 		let mut ufs = Ufs {
 			profile:    Profile::Ufs2,
 			ps5_table_fragment: None,
+			ps5_pending: Default::default(),
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(
@@ -1158,6 +1159,7 @@ fn indirect_allocation_accounting_persists() {
 	let mut ufs = Ufs {
 		profile:    Profile::Ufs2,
 		ps5_table_fragment: None,
+		ps5_pending: Default::default(),
 		session:    Default::default(),
 		pins:       Default::default(),
 		file:       Decoder::new(
@@ -1241,6 +1243,7 @@ fn fragment_growth_relocation_and_reclamation() {
 	let mut ufs = Ufs {
 		profile:    Profile::Ufs2,
 		ps5_table_fragment: None,
+		ps5_pending: Default::default(),
 		session:    Default::default(),
 		pins:       Default::default(),
 		file:       Decoder::new(
@@ -1359,6 +1362,7 @@ fn unlink_reclaims_data_and_external_attributes() {
 		let mut ufs = Ufs {
 			profile:    Profile::Ufs2,
 			ps5_table_fragment: None,
+			ps5_pending: Default::default(),
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(
@@ -1450,6 +1454,7 @@ fn truncate_sparse_indirect_boundaries() {
 		let mut ufs = Ufs {
 			profile:    Profile::Ufs2,
 			ps5_table_fragment: None,
+			ps5_pending: Default::default(),
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -1557,6 +1562,7 @@ fn sparse_growth_and_hole_writes_preserve_zeroes() {
 		let mut ufs = Ufs {
 			profile:    Profile::Ufs2,
 			ps5_table_fragment: None,
+			ps5_pending: Default::default(),
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -1684,6 +1690,7 @@ mod lazy_inode_tests {
 			Ufs {
 				profile:    Profile::Ufs2,
 				ps5_table_fragment: None,
+				ps5_pending: Default::default(),
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(
@@ -1911,6 +1918,7 @@ fn cylinder_group_summary_follows_allocator() {
 		let mut ufs = Ufs {
 			profile:    Profile::Ufs2,
 			ps5_table_fragment: None,
+			ps5_pending: Default::default(),
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(
@@ -2025,6 +2033,7 @@ fn detached_indirect_allocation_rolls_back_on_enospc() {
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
 				ps5_table_fragment: None,
+				ps5_pending: Default::default(),
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -2115,6 +2124,7 @@ fn enospc_preserves_eof_and_reports_completed_prefix() {
 		let mut ufs = Ufs {
 			profile:    Profile::Ufs2,
 			ps5_table_fragment: None,
+			ps5_pending: Default::default(),
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -2166,6 +2176,7 @@ fn indirect_entry_update_preserves_table_neighbors() {
 		let mut ufs = Ufs {
 			profile:    Profile::Ufs2,
 			ps5_table_fragment: None,
+			ps5_pending: Default::default(),
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
