@@ -293,8 +293,10 @@ def main():
 
     before = capture('SH0')
     check_baseline(before)
-    cmd('cp', '--reflink=' + ('never' if a.full_copy else 'always'),
-        '--sparse=always', '--', baseline, clone)
+    # GNU cp requires --sparse=auto when reflinking.
+    copy_opts = ('--reflink=never', '--sparse=always') if a.full_copy else (
+        '--reflink=always', '--sparse=auto')
+    cmd('cp', *copy_opts, '--', baseline, clone)
     clone.chmod(stat.S_IMODE(clone.stat().st_mode) | stat.S_IWUSR)
     require(not os.path.samefile(baseline, clone), 'clone is not independent')
     state = json.loads(cmd('sudo', '--preserve-env=PS_DRIVE_KEY', psstorage,
