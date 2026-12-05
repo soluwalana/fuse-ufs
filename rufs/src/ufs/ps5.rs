@@ -278,7 +278,7 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EIO));
 		}
 		let table_bno = blocks.direct[0] as u64;
-		if table_bno % 8 != 0 {
+		if !table_bno.is_multiple_of(8) {
 			return Err(err!(EIO));
 		}
 		self.check_standard_data_extent(table_bno, 8)?;
