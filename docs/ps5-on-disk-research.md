@@ -101,7 +101,7 @@ Verified SF0 inode attributes: mode 0o100000 (regular file, no permission bits),
 
 | Offset | Encoding | Meaning / observation |
 |---|---|---|
-| 0x00 | u32 | 48,136 (0x0000bc08) on observed images; unknown semantics |
+| 0x00 | u32 | 48,136 (0x0000bc08), observed invariant in the 97-capture sweep; semantics unknown |
 | 0x04 | u32 | Record area length = ncg * 52 |
 | 0x08 | u32 | Mutation marker; equals low 32 bits at primary superblock +0x290 |
 | 0x0c | array | One 52-byte record per CG in CG order |
@@ -118,7 +118,11 @@ Offsets below are relative to the primary superblock, not the disk.
        |
        +-------------------- matches inode 3 header +0x08
 
-All six values are observed u32 words. Treat these as raw Sony bytes, even if a stock UFS2 decoder assigns them conventional names. The values 2 and 3 help recognize the extension together with geometry and table validation; inode number alone is insufficient. The upper word 0x140000 is not part of inode number 3. Do not normalize unknown fields or assume alternate superblocks must mirror every primary change.
+All six values are observed u32 words. Treat these as raw Sony bytes, even if a stock UFS2 decoder assigns them conventional names. The values 2 and 3 help recognize the extension together with geometry and table validation; inode number alone is insufficient. The upper word 0x140000 is not part of inode number 3.
+
+**Historical sweep (2026-12-06):** reconstructed and SHA-256-verified all 97 primary superblocks, corresponding inode 3 payloads and 13,268 captured cylinder-group superblocks from S0–S9, SB, SC, SF, SF-v4, SG, S105–S114, P, SP, X and Z. This covers 95 named states (two retrospective duplicates), 74- and 144-CG geometries, not the 4 TB baseline. The five words following the primary marker were exactly 0, 2, 0, 3, 0x00140000 in every capture; the marker matched inode 3 header +0x08 in all 97 captures. Every captured cylinder-group superblock had **all 24 bytes at +0x290–0x2a7 zero**, including the CG0 copy. Do not propagate the primary extension into these alternate copies. Preserve the five observed primary-format constants rather than assigning speculative semantic names. The raw extension occupies the final 24 bytes of the region decoded as fsmnt by the current UFS decoder, beyond the NUL-terminated mountpoint string. The value 0x140000 equals 20 filesystem blocks in the sampled geometry, but a length interpretation is not established.
+
+Across the sampled primary superblocks the bytes after the UFS2 magic at +0x560 through the end of the 8 KiB captured extent were all zero. Variation in the preceding bytes was confined to the marker and decoded ordinary filesystem fields (geometry, filesystem identity, time, CG rotor and free/directory/inode counters). No further changing opaque superblock field was found in this sweep.
 
 ### 3.3 Per-CG record layout
 
@@ -132,10 +136,10 @@ Record n starts at 12 + 52*n.
 
 | Offset | Name used in research | Interpretation |
 |---|---|---|
-| 0x00 | W0 | Unknown; zero in studied records |
+| 0x00 | W0 | Observed invariant: zero; semantics unknown |
 | 0x04 | NB | Region-zero free full-block count candidate, high bit observed set |
 | 0x08 | NF | Region-zero free-fragment count candidate |
-| 0x0c | H0 | Histogram slot 0, meaning uncertain; nonzero on historical 4 TB final CG |
+| 0x0c | H0 | Candidate incomplete-terminal-block indicator; see 3.3.1 |
 | 0x10 | H1 | Free contiguous fragment runs of length 1, candidate |
 | 0x14 | H2 | Length 2 |
 | 0x18 | H3 | Length 3 |
@@ -146,7 +150,7 @@ Record n starts at 12 + 52*n.
 | 0x2c | FREE | Completely free region advertisement / eligibility mask |
 | 0x30 | PART | Partial-region eligibility mask (stateful; not simply every mixed region) |
 
-High bit 31 is observed set on NB, FREE and PART. Its semantics are unknown. Bits 0–25 of FREE and PART index regions; bits 26–30 remain uninterpreted. Do not clear them. Region zero is generally omitted from PART. In a full CG with a fixed coordinate convention, region r covers complete blocks [2048*r, 2048*(r+1)). Keep mask coordinates and counter coordinates separate in candidate models.
+High bit 31 is an observed invariant on NB, FREE and PART in all 13,268 swept records. Its semantics are unknown. Bits 0–25 of FREE and PART index regions; bits 26–30 were clear in every swept record. Preserve the existing upper bits on write; a genuinely different layout requires independent validation. Region zero is generally omitted from PART. In a full CG with a fixed coordinate convention, region r covers complete blocks [2048*r, 2048*(r+1)). Keep mask coordinates and counter coordinates separate in candidate models.
 
 The counter interpretations are strong historical candidates, not immutable identities. In particular:
 
@@ -154,6 +158,25 @@ The counter interpretations are strong historical candidates, not immutable iden
 - Historical H3/H6 reached 0xffffffff after earlier zero counts. This suggests stale incremental accounting or a wrong field interpretation; do not intentionally reproduce unsigned underflow.
 - Final CG counter and mask coordinates may differ. Historical S7 showed an advertised-free region with occupied blocks in the final CG. SF has no such false positives under the fixed region calculation, but that is not a universal invariant.
 - Historical tails include zero, all-0xff, high entropy and increasing integer sequences; they can change independently of the record array. Their purpose is unknown. Preserve them; do not treat them as an operation log or disposable padding.
+
+#### 3.3.1 Historical record sweep and final-CG geometry
+
+The same 97 captures yielded 13,268 inode 3 records (740 from the 74-CG geometry and 12,528 from the 144-CG geometry). Each decoded record matched the recorded parsed words. W0 was zero everywhere, bit 31 was always set on NB/FREE/PART, and FREE/PART bits 26–30 were always clear. The leading inode 3 word was 0xBC08 in all captures. These are observed format invariants, not proof of their semantic names.
+
+H0 was zero in every record except the final CG of the 144-CG geometry, where it was 1 in all 87 capture instances. The final CG has 132,611 fragments (16,576 complete blocks plus three fragments), while the final CG of the 74-CG geometry has 231,488 fragments (28,936 complete blocks). The terminal bitmap byte on the 144-CG volume varied: 0x07 (all three fragments free) in 69 captures, 0x00 (none free) in 16, and 0x04 (one free) in two. H0 remained 1 regardless of the allocation state, while NF was respectively 3, 0 and 1. Thus the strongest candidate for H0 is a geometric incomplete-terminal-block indicator, rather than a count of free runs. It matched bool(cg.ndblk % fs_frag) for every sampled final CG. The historical 4 TB final CG also had a partial block and a nonzero H0 according to the earlier record, but its exact bytes were not included in this sweep. Preserve H0 on existing volumes until additional geometries validate synthesis.
+
+For the final CG's NB count (with bit 31 masked off), the short-first-region candidate is materially better than a fixed first region or a short last region:
+
+| Candidate NB window | 74-CG matches (of 10) | 144-CG matches (of 87) | Total (of 97) |
+|---|---:|---:|---:|
+| First shortened region, full_blocks % 2048 (or 2048) | 8 | 74 | 82 |
+| Fixed first 2048 blocks, minus missing blocks | 7 | 57 | 64 |
+| Fixed first 2048 blocks | 0 | 1 | 1 |
+| Last shortened region | 0 | 0 | 0 |
+
+Computed by counting 0xff bitmap bytes in the specified windows; final partial bitmap byte excluded. On clean empty baselines the short first region contains 264 or 192 full blocks, of which 158 or 86 are free, respectively (106 metadata blocks). Remaining mismatches include S8/S9 (advertised 183, physical 158), SF5–SF9/SF17–SF20 and SB4 (87 vs 86), and SF15/SB2/SB8 (0 vs 86). These are not explained by the simple candidate; stale native incremental accounting and differences in update policy remain plausible. Do not assert that masks share the counter window's coordinates. The existing eager writer already uses the short-first counter candidate and preserves H0, W0 and upper flag bits.
+
+High-valued H1–H7 words (at least 0x80000000) occurred in 58 slot observations across the sweep, reinforcing that raw native histogram values are not always physical run counts. Do not deliberately reproduce apparent underflows.
 
 ### 3.4 Tail structure and allocator-workspace hypothesis (SF follow-up)
 
@@ -877,7 +900,7 @@ Tail-specific measurements and falsification criteria are in the SG protocol; re
 
 Research questions still open:
 
-- Exact meaning of header word 0, unknown high bits, histogram slot zero, tail and CG0/final-CG exceptions.
+- Native incremental allocation bookkeeping and CG0/final-CG counter residuals; validate H0 on additional geometries. Header word 0, W0 and upper mask bits are observed invariants of the sampled format; their semantic names and the inode 3 tail remain unknown, but are not active synthesis targets.
 - Trigger and ordering of eager/deferred bookkeeping, partial eligibility, marker deltas and fallback policy.
 - Whether the internal PS5 filesystem shares the same reservation mechanisms.
 - Native validation of plaintext capacity-record synchronization and recognition of any genuinely different format; media stamp semantics. The sampled prefix constants 7/0/3 are no longer active decoding targets.
