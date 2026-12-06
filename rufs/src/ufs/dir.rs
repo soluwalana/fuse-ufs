@@ -878,8 +878,19 @@ impl<R: Backend> Ufs<R> {
 		uid: u32,
 		gid: u32,
 	) -> IoResult<InodeAttr> {
+		self.mknod_identity(dinr, name, kind, perm, uid, gid, None)
+	}
+
+	/// Experimental exact inode creation. No relocation of an existing inode.
+	pub fn mknod_identity(
+		&mut self, dinr: InodeNum, name: &OsStr, kind: InodeType,
+		perm: u16, uid: u32, gid: u32, identity: Option<(u32, u32)>,
+	) -> IoResult<InodeAttr> {
+		if identity.is_some() && kind != InodeType::RegularFile {
+			return Err(err!(EINVAL));
+		}
 		self.mutation("mknod", |fs| {
-			fs.mknod_inner(dinr, name, kind, perm, uid, gid)
+			fs.mknod_inner(dinr, name, kind, perm, uid, gid, identity)
 		})
 	}
 
@@ -891,11 +902,12 @@ impl<R: Backend> Ufs<R> {
 		perm: u16,
 		uid: u32,
 		gid: u32,
+		identity: Option<(u32, u32)>,
 	) -> IoResult<InodeAttr> {
 		self.assert_rw()?;
 		self.dir_require_absent(dinr, name)?;
 		let mut ino = Inode::new(kind, perm, uid, gid, self.superblock.bsize as u32);
-		let inr = self.inode_alloc(&mut ino)?;
+		let inr = self.inode_alloc_identity(&mut ino, identity)?;
 		if let Err(e) = self.inherit_creation_acl(dinr, inr) {
 			return self.rollback_new_inode(inr, 1, e);
 		}
@@ -913,7 +925,14 @@ impl<R: Backend> Ufs<R> {
 		uid: u32,
 		gid: u32,
 	) -> IoResult<InodeAttr> {
-		self.mutation("mkdir", |fs| fs.mkdir_inner(dinr, name, perm, uid, gid))
+		self.mkdir_identity(dinr, name, perm, uid, gid, None)
+	}
+
+	pub fn mkdir_identity(
+		&mut self, dinr: InodeNum, name: &OsStr, perm: u16,
+		uid: u32, gid: u32, identity: Option<(u32, u32)>,
+	) -> IoResult<InodeAttr> {
+		self.mutation("mkdir", |fs| fs.mkdir_inner(dinr, name, perm, uid, gid, identity))
 	}
 
 	fn mkdir_inner(
@@ -923,6 +942,7 @@ impl<R: Backend> Ufs<R> {
 		perm: u16,
 		uid: u32,
 		gid: u32,
+		identity: Option<(u32, u32)>,
 	) -> IoResult<InodeAttr> {
 		self.assert_rw()?;
 		self.dir_require_absent(dinr, name)?;
@@ -936,7 +956,7 @@ impl<R: Backend> Ufs<R> {
 			gid,
 			self.superblock.bsize as u32,
 		);
-		let inr = self.inode_alloc(&mut ino)?;
+		let inr = self.inode_alloc_identity(&mut ino, identity)?;
 		let block = newdir(dinr, inr, self.file.config())?;
 		if let Err(e) = self.inode_write(inr, 0, &block) {
 			return self.rollback_new_inode(inr, 1, e);
