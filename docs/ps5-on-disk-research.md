@@ -693,10 +693,10 @@ The headers at 0x5000 and 0xd000 are identical after normal derived-volume decry
 |---|---|---|
 | 0x00–0x1c | ASCII, 29 bytes | PS4 External Storage Metadata |
 | 0x1d–0x1f | Bytes | Zero |
-| 0x20–0x23 | Bytes / candidate BE u32 | 00 00 00 07 (big-endian 7; possible format revision, not verified) |
+| 0x20–0x23 | Bytes / candidate BE u32 | 00 00 00 07 (observed invariant; big-endian 7, possible format revision) |
 | 0x24–0x1ff | Bytes | Zero |
 
-Preserve these headers unchanged. The numeric interpretation of 7 is a candidate, not a supported modification.
+Preserve these headers unchanged. The observed byte pattern is an invariant of the sampled format; interpreting it as a format revision remains a candidate, not a supported modification.
 
 #### 7.1.2 Plaintext capacity record
 
@@ -705,12 +705,12 @@ The raw 0x6000 sector has 468 zero bytes. Its meaningful structure occupies the 
 | Absolute offset | Relative offset | Encoding | Z1 value / meaning |
 |---|---|---|---|
 | 0x6000 | 0x00 | ASCII + NUL, 32 B | PS4 External Storage Metadata R |
-| 0x6020 | 0x20 | LE u32 | 0; unknown status/reserved word |
-| 0x6024 | 0x24 | LE u32 | 3; unknown version/flags/type word |
+| 0x6020 | 0x20 | LE u32 | 0; observed format invariant, semantics unknown |
+| 0x6024 | 0x24 | LE u32 | 3; observed format invariant, semantics unknown |
 | 0x6028 | 0x28 | LE u64 | 386,129,502,208 B available to ordinary allocations |
 | 0x6030 | 0x30 | LE u64 | 499,107,381,248 B total filesystem data capacity |
 | 0x6038 | 0x38 | LE u64 | 426,058,088,448 B total free capacity including reserve |
-| 0x6040–0x61ff | 0x40–0x1ff | Bytes | Zero padding in Z1 |
+| 0x6040–0x61ff | 0x40–0x1ff | Bytes | Zero padding in all 95 recovered named states |
 
 Raw bytes from the operator's native Z1 dump:
 
@@ -730,13 +730,37 @@ Z1 worked example: fs_frag = 8, fs_fsize = 8192, fs_minfree = 8, fs_dsize = 60,9
 
 The Z3 restored filesystem's reported nbfree = 6,501,131 and nffree = 0 yield 52,009,048 free fragments, four more than Z1 (32 KiB). This illustrates why the destination record should be derived from its own accounting rather than copied verbatim from the source title archive. Historical comparisons of transformed 0x6020 bytes (including SF1/SF16, SF15/SF17, SF8/SF18 and SF19/SF20) remain valid as equality comparisons within the same encryption identity, but do not establish the raw numeric contents of those states. Older captures with only the decoded prefix need raw-sector evidence or local key-assisted reconstruction before claiming exact plaintext values.
 
-#### 7.1.3 Writer ownership and durability
+#### 7.1.3 Historical invariants and native reconciliation
+
+The operator ran the historical capacity-record probe against four original encrypted images (S0, SF0, S105 and Z1), recovering the raw plaintext capacity records from the archived decoded-sector evidence. The probe reported no unmatched encryption groups. Counts below refer to named states reported by the probe, not duplicate retrospective capture instances.
+
+| Encryption group (representative) | Geometry | Named states | Capacity words +0x20/+0x24 |
+|---|---|---:|---|
+| S0 | 74 CGs | 10 | 0 / 3 in every state |
+| SF0 | 144 CGs | 40 | 0 / 3 in every state |
+| S105 | 144 CGs | 39 | 0 / 3 in every state |
+| Z1 | 144 CGs | 6 | 0 / 3 in every state |
+| Total | Two geometries | 95 | No exceptions |
+
+In all recovered records the 448-byte tail is entirely zero. The reported historical decoded metadata-header comparisons likewise found the byte pattern 00 00 00 07 and matching primary/secondary decoded headers throughout the sampled states. Treat 7 (BE representation), 0 and 3 (LE representation), and the observed padding as **format invariants for this sampled layout**, not universal invariants of every PlayStation firmware or format. Their precise semantic names remain unknown; preserve them rather than regenerating or modifying them. Other layouts require independent recognition and validation. The historical plaintext probe was not repeated on the 4 TB geometry.
+
+The recovered raw capacity counts also establish a stale-record transition in the Z experiment:
+
+| State | Recorded available bytes | Recorded total bytes | Recorded free bytes |
+|---|---:|---:|---:|
+| Z0, Z2, Z3 | 459178655744 | 499107381248 | 499107241984 |
+| Z1 | 386129502208 | 499107381248 | 426058088448 |
+| Z5, Z6 | 386129534976 | 499107381248 | 426058121216 |
+
+Z3 contains the restored payload but retains the empty baseline's record: its recorded free capacity exceeds its superblock-derived free capacity by 73,049,120,768 bytes. By Z5 (native attachment/ejection) the record has been corrected to the observed restored-filesystem accounting. The console can therefore reconcile this discrepancy, at least in this experiment; the stale record is not established as the sole cause of the persistent PS4 restore failure. The reserve in recovered records is constant per geometry: 20,490,190,848 B for the 74-CG group and 39,928,586,240 B for the 144-CG groups, consistent with the observed 8% minimum-free policy and fragment rounding.
+
+#### 7.1.4 Writer ownership and durability
 
 The plaintext record belongs to the raw backing-device management layer, not the UFS driver. The experimental implementation is in ps-extended-storage (feature/title-backup-restore, commit b230ffe29bf763712dc85afa5cc3c104145eb001): after clean FUSE shutdown, read the final decoded superblock while the mapping is still available; prepare a validated capacity update and retain it in the managed recovery record; close the mapping and detach any loop device; update the raw 512-byte sector at 0x6000, preserving all bytes except the three u64 values at 0x6028–0x603f; fsync and verify readback. Do not write through dm-crypt. Preserve both unknown u32 words, the signature, and padding. Unrecognized formats must not be normalized speculatively. The earlier decrypted-sector synthetic xattr/replay approach has been withdrawn.
 
 This is an implemented experimental path with committed regression coverage, **not yet runtime-validated on the console** at this checkpoint. It is not established that stale capacity metadata is necessary or sufficient to explain unplayable PS4 restores. Further testing should compare the raw record and destination superblock at the clean-unmount boundary, before the first console attachment.
 
-Future evidence acquisition should capture both the raw and volume-decrypted 64 KiB prefix (or a sector classification and explicitly selected non-sensitive records), clearly label encryption domains and hash the respective bytes separately. Store any encryption-header evidence privately; no keys or decrypted master-key headers in published reports. The Z1 proof is complete for sector classification; repeat on other formats/geometries before broadening the writer's recognized layout. The three unresolved numeric words (header 7, record 0 and 3) remain read-only observations.
+Future evidence acquisition should capture both the raw and volume-decrypted 64 KiB prefix (or a sector classification and explicitly selected non-sensitive records), clearly label encryption domains and hash the respective bytes separately. Store any encryption-header evidence privately; no keys or decrypted master-key headers in published reports. The Z1 proof is complete for sector classification; repeat on other formats/geometries before broadening the writer's recognized layout. The three numeric words (header 7, record 0 and 3) are observed format invariants; their semantic labels are deliberately unspecified.
 
 ### 7.2 Media event stamps
 
@@ -856,7 +880,7 @@ Research questions still open:
 - Exact meaning of header word 0, unknown high bits, histogram slot zero, tail and CG0/final-CG exceptions.
 - Trigger and ordering of eager/deferred bookkeeping, partial eligibility, marker deltas and fallback policy.
 - Whether the internal PS5 filesystem shares the same reservation mechanisms.
-- Cross-geometry validation of plaintext capacity-record synchronization; semantics of the header word 7 and capacity words 0/3; media stamp semantics.
+- Native validation of plaintext capacity-record synchronization and recognition of any genuinely different format; media stamp semantics. The sampled prefix constants 7/0/3 are no longer active decoding targets.
 - PDB remaining field IDs, unequal-length semantics, PBM/app.crc internal layouts, task lifecycle and console database reconciliation.
 - Crash-consistent update ordering and native PS5 acceptance of driver-written changes.
 
