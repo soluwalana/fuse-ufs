@@ -1093,9 +1093,10 @@ impl<R: Backend> Ufs<R> {
 		previous: Option<u64>,
 		wanted: usize,
 		ps5: bool,
+		home: u64,
 	) -> IoResult<Option<AllocationClass>> {
 		if !ps5 {
-			return self.sony_payload_candidate(previous, wanted);
+			return self.sony_payload_candidate(previous, wanted, home);
 		}
 		const REGION: usize = 2048;
 		let sb = &self.superblock;
@@ -1202,6 +1203,7 @@ impl<R: Backend> Ufs<R> {
 		&mut self,
 		previous: Option<u64>,
 		wanted: usize,
+		home: u64,
 	) -> IoResult<Option<AllocationClass>> {
 		const REGION: usize = 2048;
 		let sb = &self.superblock;
@@ -1219,7 +1221,7 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EINVAL));
 		}
 		let (start, next) =
-			previous.map_or((0, REGION), |p| (p / fpg, (p % fpg / frag) as usize + 1));
+			previous.map_or((home, REGION), |p| (p / fpg, (p % fpg / frag) as usize + 1));
 		if start >= ncg {
 			return Err(err!(EIO));
 		}
