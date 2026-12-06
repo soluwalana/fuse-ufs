@@ -878,19 +878,19 @@ impl<R: Backend> Ufs<R> {
 		uid: u32,
 		gid: u32,
 	) -> IoResult<InodeAttr> {
-		self.mknod_identity(dinr, name, kind, perm, uid, gid, None)
+		self.mknod_identity(dinr, name, kind, perm, (uid, gid), None)
 	}
 
 	/// Experimental exact inode creation. No relocation of an existing inode.
 	pub fn mknod_identity(
 		&mut self, dinr: InodeNum, name: &OsStr, kind: InodeType,
-		perm: u16, uid: u32, gid: u32, identity: Option<(u32, u32)>,
+		perm: u16, owner: (u32, u32), identity: Option<(u32, u32)>,
 	) -> IoResult<InodeAttr> {
 		if identity.is_some() && kind != InodeType::RegularFile {
 			return Err(err!(EINVAL));
 		}
 		self.mutation("mknod", |fs| {
-			fs.mknod_inner(dinr, name, kind, perm, uid, gid, identity)
+			fs.mknod_inner(dinr, name, kind, perm, owner, identity)
 		})
 	}
 
@@ -900,12 +900,12 @@ impl<R: Backend> Ufs<R> {
 		name: &OsStr,
 		kind: InodeType,
 		perm: u16,
-		uid: u32,
-		gid: u32,
+		owner: (u32, u32),
 		identity: Option<(u32, u32)>,
 	) -> IoResult<InodeAttr> {
 		self.assert_rw()?;
 		self.dir_require_absent(dinr, name)?;
+		let (uid, gid) = owner;
 		let mut ino = Inode::new(kind, perm, uid, gid, self.superblock.bsize as u32);
 		let inr = self.inode_alloc_identity(&mut ino, identity)?;
 		if let Err(e) = self.inherit_creation_acl(dinr, inr) {
