@@ -898,6 +898,50 @@ The corresponding package sizes match between states, but their three-sample fin
 
 The reconstructed Witcher base, patch and PFS PBM payloads are byte-identical at Z1, Z3, Z5 and Z6, spanning native installation, Linux restore and failed native reconciliation. Each passes footer and backup checks. Combined with the independent native placement comparisons above, the PBM contents are unlikely to require rewriting merely because package blocks or inode numbers change. No PBM or app.crc writer changes follow from this result. Preserve original metadata byte for byte; checksum validity is not native compatibility. Investigate PDB field/lifecycle differences, filesystem placement/identity and internal console reconciliation separately.
 
+### 7.5 Native directory fragment padding and PS4 allocation locality (2026-12-06)
+
+The Z1 native Witcher installation and Z3 Linux restoration differ in bytes beyond the logical directory EOF, and in the placement of package data and indirect blocks.
+
+#### 7.5.1 Empty directory records beyond EOF
+
+Rechecked the deduplicated Z-series directory payloads against their recorded SHA-256 and length. All sampled directory records occupy an 8192-byte fragment with a logical size of 512 bytes. Native non-root directories initialize each of the remaining fifteen 512-byte slots as an empty directory record:
+
+| Offset within unused slot | Length | Value |
+|---|---:|---|
+| 0 | 4 | inode number = 0 |
+| 4 | 2 | record length = 512 (little endian, 00 02) |
+| 6 | 1 | type = 0 |
+| 7 | 1 | name length = 0 |
+| 8 | 504 | all zero |
+
+The complete slot starts with hex 00 00 00 00 00 02 00 00 and has 504 trailing zero bytes. The logical inode size remains 512 bytes; these slots are allocated slack, not additional live entries.
+
+| State | Native-pattern slack | All-zero slack | Other (root inode 2) |
+|---|---:|---:|---:|
+| Z0 | 7 | 0 | 1 |
+| Z1 | 25 | 0 | 1 |
+| Z2 | 7 | 0 | 1 |
+| Z3 | 7 | 14 | 1 |
+| Z5 | 7 | 14 | 1 |
+| Z6 | 7 | 14 | 1 |
+
+The root fragment is an exception, not a target for normalization. The fourteen Linux-created directories retained zero slack through native attachment and failed move. The driver now initializes unused slots on directory creation/growth and retained slack on shrink for Profile::Ps5 only. It does not extend logical EOF or rewrite existing native slack on ordinary in-place edits. No regular file or ordinary UFS2 padding policy is changed. See rufs/src/ufs/dir.rs, inode.rs and ialloc.rs, through commit b42806204add79374abde9aad06ca223deaf3054.
+
+#### 7.5.2 PS4 inode-home allocation
+
+Rechecked captured inode fields (ipg = 26624, fpg = 425984 fragments). Inode numbers are identical between Z1 and Z3, but placement differs:
+
+| Package | Inode | Home CG | Z1 first data fragment | Z3 first data fragment | Z1 / Z3 indirect root CGs |
+|---|---:|---:|---:|---:|---|
+| Base | 1624068 | 61 | 26001408 (CG61) | 16384 (CG0) | 61 / 0 |
+| Patch | 1863682 | 70 | 29933568 (CG70) | 3948544 (CG9) | 70 / 0 |
+
+Both initial data offsets differ by 25985024 fragments (61 CGs). Native direct and indirect-root locality motivated a narrow allocator change: when the Sony allocator handles a PS4 package, its initial aligned payload search begins at the inode home CG; the first indirect-table search prefers region zero of the home CG. Subsequent payload placement follows the previous logical data block; existing indirect-root locality and ENOSPC fallback remain. PS5 allocation policy is unchanged. The complete native allocation algorithm and exact reproduction of every pointer remain unproven.
+
+#### 7.5.3 Z7/Z8 experiment and current outcome
+
+The operator discarded the physical test SSD, restored the Z0 image using sparse dd, mounted writable with the Sony allocator and restored the existing CUSA00527 backup with --preserve-inode-identity. Z7 combines the two driver fixes above with the newer psstorage plaintext capacity synchronization on clean unmount. No deliberate support-directory fix was added for this experiment. The operator reported correct capacity and initial title recognition when attaching Z7, safely ejected to capture Z8, then reported that the native move started at approximately 150 MB/s. This is a substantial functional improvement over the earlier failed moves. Completion, launch and post-move validation have not yet been reported in this record. Z7/Z8 raw captures have not yet been inspected here. The experiment does not isolate which of the three changes is necessary; preserve the working configuration and capture the successful lifecycle before further changes. Performance tuning is deferred.
+
 ## 8. Intermittent Magicka duplicate-title defect
 
 Operator reports a duplicate-title prompt on reattachment after an apparent successful move to the console. The SF8 and SF17 endpoints retain the original BGFT task; the second prompt is reported during attachment leading to SF18, not during SF17's transfer. SF18 included resolution selecting deletion of the external copy, not the console copy, and a four-title round trip. Exact ordering inside that checkpoint is not recoverable from the final snapshot alone.
