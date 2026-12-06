@@ -20,6 +20,16 @@ impl AllocationClass {
 	}
 }
 
+#[cfg(test)]
+#[test]
+fn sony_placement_bounds_preserve_short_groups() {
+	assert_eq!(AllocationClass::Ps4Payload.bounds(53248), (2048, 53248));
+	assert_eq!(AllocationClass::Ps4Indirect.bounds(53248), (0, 2048));
+	assert_eq!(AllocationClass::Ps4Payload.bounds(100), (100, 100));
+	assert_eq!(AllocationClass::Ps4Indirect.bounds(100), (0, 100));
+	assert_eq!(AllocationClass::Any.bounds(100), (0, 100));
+}
+
 // Scan complete blocks, starting at the allocation hint and wrapping once.
 // Incomplete blocks at the end of a cylinder group are never candidates.
 #[cfg(test)]

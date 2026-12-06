@@ -316,6 +316,80 @@ fn newdir(dinr: InodeNum, inr: InodeNum, config: Config) -> IoResult<[u8; DIRBLK
 }
 
 impl<R: Backend> Ufs<R> {
+	/// Read a native directory entry's type byte, without normalizing Sony's
+	/// observed 0x88 package marker into the POSIX regular-file type.
+	pub fn ps5_dirent_type(&mut self, parent: InodeNum, name: &[u8]) -> IoResult<u8> {
+		if self.profile != Profile::Ps5 {
+			return Err(err!(EOPNOTSUPP));
+		}
+		self.ps5_dirent_type_inner(parent, name, None)
+	}
+
+	/// Update only the observed regular/package type marker, not the inode,
+	/// link count, record length, name, or any unrelated directory entry.
+	pub fn ps5_set_dirent_type(&mut self, parent: InodeNum, name: &[u8], value: u8) -> IoResult<()> {
+		if self.profile != Profile::Ps5 || !matches!(value, 0x08 | 0x88) {
+			return Err(err!(EINVAL));
+		}
+		self.mutation("sony-dirent-type", |fs| {
+			fs.ps5_dirent_type_inner(parent, name, Some(value)).map(|_| ())
+		})
+	}
+
+	fn ps5_dirent_type_inner(
+		&mut self, parent: InodeNum, name: &[u8], value: Option<u8>,
+	) -> IoResult<u8> {
+		check_name_is_legal(name, false)?;
+		if value.is_some() {
+			self.assert_rw()?;
+		}
+		let ino = self.read_inode(parent)?;
+		ino.assert_dir()?;
+		self.dir_check_size(parent, &ino)?;
+		let mut block = [0; DIRBLKSIZE];
+		for pos in (0..ino.size).step_by(DIRBLKSIZE) {
+			if self.dir_read_chunk(parent, &ino, pos, &mut block)? != DIRBLKSIZE {
+				return Err(err!(EIO));
+			}
+			let mut file = Decoder::new(Cursor::new(&block[..]), self.file.config());
+			while let Some(hdr) = {
+				let off = file.pos()?;
+				Header::parse(&mut file, DIRBLKSIZE as u64)?.map(|hdr| (off, hdr))
+			} {
+				let (off, hdr) = hdr;
+				if hdr.inr.get() == 0 || hdr.name() != name {
+					continue;
+				}
+				if let Some(value) = value {
+					let child = self.read_inode(hdr.inr)?;
+					if child.kind() != InodeType::RegularFile ||
+						!matches!(hdr.dtype, 0x08 | 0x88) ||
+						(value == 0x88 && child.flags & 0x6000_0000 != 0x6000_0000)
+					{
+						return Err(err!(EINVAL));
+					}
+					if value != hdr.dtype {
+						drop(file);
+						block[off as usize + 6] = value;
+						self.inode_write(parent, pos, &block)?;
+					}
+				}
+				return Ok(hdr.dtype);
+			}
+		}
+		Err(err!(ENOENT))
+	}
+
+	fn native_link_type(&mut self, inr: InodeNum, kind: InodeType) -> IoResult<u8> {
+		if self.profile == Profile::Ps5 && kind == InodeType::RegularFile &&
+			self.read_inode(inr)?.flags & 0x6000_0000 == 0x6000_0000
+		{
+			Ok(0x88)
+		} else {
+			Ok(dtype_of(kind))
+		}
+	}
+
 	/// Find a file named `name` in the directory referenced by `pinr`.
 	///
 	/// `name` is compared as `as_encoded_bytes()`. On non-Unix targets that is
@@ -473,6 +547,7 @@ impl<R: Backend> Ufs<R> {
 		// Directory entries must not reference an uncommitted inode.
 		self.ordering_barrier()?;
 		let mut entry = Header::new(inr, kind, name.as_encoded_bytes());
+		entry.dtype = self.native_link_type(inr, kind)?;
 
 		let mut block = [0u8; DIRBLKSIZE];
 		let mut pos = 0;
@@ -532,7 +607,7 @@ impl<R: Backend> Ufs<R> {
 						return Err(err!(EIO));
 					}
 					hdr.inr = new;
-					hdr.dtype = dtype_of(kind);
+					hdr.dtype = self.native_link_type(new, kind)?;
 					file.seek(off)?;
 					hdr.write(&mut file)?;
 					self.inode_write(dinr, pos, &block)?;
