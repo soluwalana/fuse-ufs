@@ -81,3 +81,14 @@ superblock is rewritten merely to mirror the primary.
 Native console validation is still required, especially CG0/final CG,
 marker rollover, excluded region reuse, and clean/dirty interruption.
 Do not use an unmodified FreeBSD repair utility on a Sony image.
+
+## Buffered mount/unmount audit
+
+Writable checks use a single bounded read of each adjacent alternate superblock
+and cylinder-group block, with a two-read fallback for unusually large gaps.
+The header, checksums, fragment/cluster maps and histograms, inode bitmap and
+Sony eligibility audit consume the same snapshot. The global summary is read
+in batches of up to 4096 records. All previous checks remain enabled; Sony
+mask discrepancies remain advisory. No cross-session metadata cache is used.
+The `allocation_audit` info log reports elapsed milliseconds and logical
+buffered read calls/bytes (not physical disk I/O; excludes Sony table setup).

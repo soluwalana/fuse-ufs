@@ -114,6 +114,17 @@ fn advance_marker(marker: u32, events: u64) -> u32 {
 	((u64::from(marker) - 1 + events % cycle) % cycle + 1) as u32
 }
 
+pub(super) struct Ps5Audit {
+	table: Vec<u8>,
+	table_bno: u64,
+	free_matches: usize,
+	partial_matches: usize,
+	unknown_upper: usize,
+	excluded_free: u64,
+	excluded_blocks: u64,
+	impossible_free: u64,
+}
+
 impl<R: Backend> Ufs<R> {
 	/// Exactly one event per changed physical bitmap block (including
 	/// fragments and allocator rollback); bulk allocation supplies a count.
@@ -256,6 +267,18 @@ impl<R: Backend> Ufs<R> {
 	/// Inspect the observed Sony allocation table without changing disk data.
 	/// A successful inspection is not a certification of writable compatibility.
 	pub fn inspect_ps5_extension(&mut self) -> IoResult<()> {
+		let mut audit = self.ps5_begin_audit()?;
+		let mut bytes = vec![0; self.superblock.bsize as usize];
+		for idx in 0..self.superblock.ncg {
+			self.file.read_extent_at(self.cg_addr(u64::from(idx)), &mut bytes)?;
+			let cg: CylGroup = Decoder::new(Cursor::new(&bytes[..]), self.file.config()).decode()?;
+			self.ps5_audit_group(&mut audit, idx, &cg, &bytes)?;
+		}
+		self.ps5_finish_audit(audit);
+		Ok(())
+	}
+
+	pub(super) fn ps5_begin_audit(&mut self) -> IoResult<Ps5Audit> {
 		let marker = self.ps5_extension_marker()?.ok_or_else(|| {
 			log::error!("unrecognized PS5 UFS2 extension signature or geometry");
 			err!(EOPNOTSUPP)
@@ -289,66 +312,67 @@ impl<R: Backend> Ufs<R> {
 		log::warn!("PS5 allocation table: inode 3, fragment {table_bno}, {} records; header word0={}, marker={marker}, padding={} bytes (nonzero={})",
 			self.superblock.ncg, word(&table, 0), table.len() - trailing,
 			table[trailing..].iter().filter(|&&b| b != 0).count());
-		let mut free_matches = 0usize;
-		let mut partial_matches = 0usize;
-		let mut unknown_upper = 0usize;
-		let mut excluded_free = 0u64;
-		let mut excluded_blocks = 0u64;
-		let mut impossible_free = 0u64;
+		Ok(Ps5Audit {
+			table, table_bno, free_matches: 0, partial_matches: 0,
+			unknown_upper: 0, excluded_free: 0, excluded_blocks: 0, impossible_free: 0,
+		})
+	}
+
+	pub(super) fn ps5_audit_group(&self, audit: &mut Ps5Audit, idx: u32,
+		cg: &CylGroup, bytes: &[u8]) -> IoResult<()> {
+		let start = HEADER_SIZE + idx as usize * RECORD_SIZE;
+		let record = audit.table.get(start..start + RECORD_SIZE).ok_or_else(|| err!(EIO))?;
 		let fpg = self.superblock.fpg as u64;
-		let table_group = table_bno / fpg;
-		let local_table = (table_bno % fpg) / 8;
-		for (idx, record) in records.chunks(RECORD_SIZE).enumerate() {
-			let cgo = self.cg_addr(idx as u64);
-			let cg: CylGroup = self.file.decode_at(cgo)?;
-			let ndblk = u64::from(cg.ndblk);
-			if cg.magic != CG_MAGIC ||
-				cg.cgx as usize != idx ||
-				ndblk > fpg ||
-				ndblk > (self.superblock.size as u64).saturating_sub(idx as u64 * fpg) ||
-				u64::from(cg.freeoff) + ndblk.div_ceil(8) > self.superblock.bsize as u64
-			{
+		let table_group = audit.table_bno / fpg;
+		let local_table = (audit.table_bno % fpg) / 8;
+		let ndblk = u64::from(cg.ndblk);
+		if cg.magic != CG_MAGIC || cg.cgx != idx || ndblk > fpg ||
+			ndblk > (self.superblock.size as u64).saturating_sub(u64::from(idx) * fpg) ||
+			u64::from(cg.freeoff) + ndblk.div_ceil(8) > self.superblock.bsize as u64
+		{
+			return Err(err!(EIO));
+		}
+		let bitmap = audit_slice(bytes, u64::from(cg.freeoff), ndblk / 8)?;
+		if idx == 0 {
+			if cg.iusedoff >= cg.freeoff {
 				return Err(err!(EIO));
 			}
-			let mut bitmap = vec![0; (ndblk / 8) as usize];
-			self.file
-				.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
-			if idx == 0 {
-				let mut inode_byte = [0];
-				if cg.iusedoff >= cg.freeoff {
-					return Err(err!(EIO));
-				}
-				self.file
-					.read_at(cgo + u64::from(cg.iusedoff), &mut inode_byte)?;
-				if inode_byte[0] & (1 << TABLE_INODE) == 0 {
-					return Err(err!(EIO));
-				}
-			}
-			if idx as u64 == table_group && bitmap.get(local_table as usize).copied() != Some(0) {
-				log::error!("PS5 allocation table block is not fully allocated");
+			let inode_byte = audit_slice(bytes, u64::from(cg.iusedoff), 1)?;
+			if inode_byte[0] & (1 << TABLE_INODE) == 0 {
 				return Err(err!(EIO));
-			}
-			let (free, partial) = region_maps(&bitmap);
-			let disk_free = word(record, 0x2c);
-			let disk_partial = word(record, 0x30);
-			let excluded = free & !disk_free & REGION_MASK;
-			excluded_free += u64::from(excluded.count_ones());
-			for (region, blocks) in bitmap.chunks(REGION_BLOCKS).enumerate() {
-				if excluded & (1 << region) != 0 {
-					excluded_blocks += blocks.len() as u64;
-				}
-			}
-			impossible_free += u64::from((disk_free & REGION_MASK & !free).count_ones());
-			free_matches += usize::from(free == disk_free & REGION_MASK);
-			partial_matches += usize::from(partial == disk_partial & REGION_MASK);
-			unknown_upper += usize::from(
-				disk_free & !REGION_MASK != 0x8000_0000 ||
-					disk_partial & !REGION_MASK != 0x8000_0000,
-			);
-			if free != disk_free & REGION_MASK || partial != disk_partial & REGION_MASK {
-				log::warn!("PS5 CG{idx}: region maps differ: stored {disk_free:#010x}/{disk_partial:#010x}, reconstructed {free:#010x}/{partial:#010x}");
 			}
 		}
+		if u64::from(idx) == table_group && bitmap.get(local_table as usize).copied() != Some(0) {
+			log::error!("PS5 allocation table block is not fully allocated");
+			return Err(err!(EIO));
+		}
+		let (free, partial) = region_maps(bitmap);
+		let disk_free = word(record, 0x2c);
+		let disk_partial = word(record, 0x30);
+		let excluded = free & !disk_free & REGION_MASK;
+		audit.excluded_free += u64::from(excluded.count_ones());
+		for (region, blocks) in bitmap.chunks(REGION_BLOCKS).enumerate() {
+			if excluded & (1 << region) != 0 {
+				audit.excluded_blocks += blocks.len() as u64;
+			}
+		}
+		audit.impossible_free += u64::from((disk_free & REGION_MASK & !free).count_ones());
+		audit.free_matches += usize::from(free == disk_free & REGION_MASK);
+		audit.partial_matches += usize::from(partial == disk_partial & REGION_MASK);
+		audit.unknown_upper += usize::from(
+			disk_free & !REGION_MASK != 0x8000_0000 ||
+				disk_partial & !REGION_MASK != 0x8000_0000,
+		);
+		if free != disk_free & REGION_MASK || partial != disk_partial & REGION_MASK {
+			log::warn!("PS5 CG{idx}: region maps differ: stored {disk_free:#010x}/{disk_partial:#010x}, reconstructed {free:#010x}/{partial:#010x}");
+		}
+		Ok(())
+	}
+
+	pub(super) fn ps5_finish_audit(&mut self, audit: Ps5Audit) {
+		let Ps5Audit { table_bno, free_matches, partial_matches, unknown_upper,
+			excluded_free, excluded_blocks, impossible_free, .. } = audit;
+
 		log::warn!("PS5 allocation audit: free map {free_matches}/{}, partial map {partial_matches}/{}, unexpected upper bits in {unknown_upper} groups; unknown fields preserved; inspection only",
 			self.superblock.ncg, self.superblock.ncg);
 		log::warn!("PS5 allocation eligibility: {excluded_free} bitmap-free regions excluded ({excluded_blocks} full blocks), {impossible_free} advertised-free regions not bitmap-free; mask is advisory");
@@ -357,7 +381,6 @@ impl<R: Backend> Ufs<R> {
 		if self.profile == Profile::Ps5 {
 			self.ps5_table_fragment = Some(table_bno);
 		}
-		Ok(())
 	}
 }
 

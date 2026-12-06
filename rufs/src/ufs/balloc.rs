@@ -293,6 +293,9 @@ fn fragment_summary(bitmap: &[u8], ndblk: u64, frag: u64) -> (i64, i64, [u32; MA
 	for start in (0..ndblk).step_by(frag as usize) {
 		let width = frag.min(ndblk - start);
 		let bits = (bitmap[(start / 8) as usize] >> (start % 8)) & ((1u16 << width) - 1) as u8;
+		if bits == 0 {
+			continue;
+		}
 		if width == frag && bits == ((1u16 << frag) - 1) as u8 {
 			nbfree += 1;
 		} else {
@@ -452,17 +455,20 @@ impl<R: Backend> Ufs<R> {
 		Ok(Some((cap, count, sum, map)))
 	}
 
+	#[cfg(test)]
 	pub(super) fn cg_check_clusters(&mut self, idx: u64, cg: &CylGroup) -> IoResult<()> {
+		let mut bytes = vec![0; self.superblock.bsize as usize];
+		self.file.read_extent_at(self.cg_addr(idx), &mut bytes)?;
+		self.cg_check_clusters_buffer(idx, cg, &bytes)
+	}
+
+	pub(super) fn cg_check_clusters_buffer(&self, idx: u64, cg: &CylGroup, bytes: &[u8]) -> IoResult<()> {
 		let Some((cap, count, sum, map)) = self.cluster_layout(cg)? else {
 			return Ok(());
 		};
-		let cgo = self.cg_addr(idx);
 		let frag = self.superblock.frag as usize;
-		let mut bitmap = vec![0u8; (cg.ndblk as usize).div_ceil(8)];
-		self.file
-			.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
-		let mut clusters = vec![0u8; count.div_ceil(8)];
-		self.file.read_at(cgo + map, &mut clusters)?;
+		let bitmap = audit_slice(bytes, u64::from(cg.freeoff), u64::from(cg.ndblk).div_ceil(8))?;
+		let clusters = audit_slice(bytes, map, count.div_ceil(8) as u64)?;
 		let full = ((1u16 << frag) - 1) as u8;
 		for block in 0..count {
 			let start = block * frag;
@@ -472,9 +478,10 @@ impl<R: Backend> Ufs<R> {
 				return Err(err!(EIO));
 			}
 		}
-		let expected = cluster_runs(&clusters, count, cap);
+		let expected = cluster_runs(clusters, count, cap);
 		for (i, &n) in expected.iter().enumerate().skip(1) {
-			if self.file.decode_at::<u32>(cgo + sum + i as u64 * 4)? != n {
+			let raw = audit_slice(bytes, sum + i as u64 * 4, 4)?;
+			if Decoder::new(Cursor::new(raw), self.file.config()).decode::<u32>()? != n {
 				log::error!("CG{idx}: invalid cluster run summary");
 				return Err(err!(EIO));
 			}
@@ -526,7 +533,14 @@ impl<R: Backend> Ufs<R> {
 
 	// Audit rather than silently repair pre-existing inconsistencies.
 	// This is called once at writable mount, not on every allocation.
+	#[cfg(test)]
 	pub(super) fn cg_check_fragments(&mut self, idx: u64, cg: &CylGroup) -> IoResult<()> {
+		let mut bytes = vec![0; self.superblock.bsize as usize];
+		self.file.read_extent_at(self.cg_addr(idx), &mut bytes)?;
+		self.cg_check_fragments_buffer(idx, cg, &bytes)
+	}
+
+	pub(super) fn cg_check_fragments_buffer(&self, idx: u64, cg: &CylGroup, bytes: &[u8]) -> IoResult<()> {
 		let frag = self.superblock.frag as u64;
 		let ndblk = u64::from(cg.ndblk);
 		let fpg = self.superblock.fpg as u64;
@@ -540,9 +554,7 @@ impl<R: Backend> Ufs<R> {
 		{
 			return Err(err!(EIO));
 		}
-		let mut bitmap = vec![0; len as usize];
-		self.file
-			.read_at(self.cg_addr(idx) + u64::from(cg.freeoff), &mut bitmap)?;
+		let bitmap = audit_slice(bytes, u64::from(cg.freeoff), len)?;
 		let base = idx * fpg;
 		for (start, end) in self.reserved_ranges(idx) {
 			for bno in start.max(base)..end.min(base + ndblk) {
@@ -553,7 +565,7 @@ impl<R: Backend> Ufs<R> {
 				}
 			}
 		}
-		let (blocks, frags, runs) = fragment_summary(&bitmap, ndblk, frag);
+		let (blocks, frags, runs) = fragment_summary(bitmap, ndblk, frag);
 		if blocks != i64::from(cg.cs.nbfree) ||
 			frags != i64::from(cg.cs.nffree) ||
 			runs[1..frag as usize] != cg.frsum[1..frag as usize]
