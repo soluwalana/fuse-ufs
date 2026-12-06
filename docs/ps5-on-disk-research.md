@@ -952,6 +952,27 @@ These are adopted compatibility requirements for subsequent restore experiments,
 
 The operator discarded the physical test SSD, restored the Z0 image using sparse dd, mounted writable with the Sony allocator and restored the existing CUSA00527 backup with --preserve-inode-identity. Z7 combines the two driver fixes above with the newer psstorage plaintext capacity synchronization on clean unmount. No deliberate support-directory fix was added for this experiment. The operator reported correct capacity and initial title recognition when attaching Z7, safely ejected to capture Z8, then reported that the native move started at approximately 150 MB/s. This is a substantial functional improvement over the earlier failed moves. The operator subsequently confirmed a clean game launch after the native move (2026-12-06). This demonstrates a successful end-to-end file-level restore, native migration to internal storage, and launch for CUSA00527. Broader PS4 title compatibility and independent post-move structural validation remain outstanding. Z7/Z8 raw captures have not yet been inspected here. The experiment does not isolate which of the three changes is necessary; all three are adopted writer invariants for now. Preserve the working configuration and capture the successful lifecycle before further changes. Performance tuning and isolation experiments are deferred.
 
+#### 7.5.5 Z7–Z9 captured validation and residual differences
+
+The expanded Z-series archive supplied by the operator includes Z7 (restored), Z8 (recognized and safely ejected), and Z9 (successful move to internal storage). Reconstructed record payloads, including indirect-pointer evidence and the CG records and Sony table, were checked against captured SHA-256 hashes and lengths.
+
+Z7 and Z8 each have 21 directories with native initialized slack, no all-zero directory slack and the original root exception. Z1 has 25 native-pattern directories plus root; the four missing support directories remain absent in Z7/Z8. Their absence therefore did not prevent this title from being moved and launched. Existing parent directory modrev/nlink differences and small metadata physical placement differences also persisted.
+
+The Z1/Z7/Z8 direct data pointers for the two Witcher packages are identical, as are every leaf indirect data pointer, including all unused slots: 472657 base and 641829 patch data pointers, 1114486 total. All 137 level-1 indirect tables have identical contents; the two level-2 tables differ in their child table addresses. Their roots are now in the native inode home CGs, but individual indirect-table addresses differ. Thus exact indirect-table placement is unnecessary for this observed successful move. This does not prove exact data placement is required.
+
+Z7 -> Z8 native reconciliation changes the PlayGo d0.pdb from 5133 to 5088 bytes, with exactly the same resulting SHA-256 as failed-state Z5. The paired d1.pdb remains 5133 bytes and byte-identical to Z7 (unlike Z5, in which both were shortened). Both file inodes change location/modrev; the media stamp also changes. The successful move therefore does not require the paired PDB payloads to be identical or the BGFT-reference removal to occur in both before migration. Preserve original PDBs and allow native reconciliation.
+
+| State | nbfree | nffree | ndir | nifree | Sony marker | Candidate mask matches |
+|---|---:|---:|---:|---:|---:|---|
+| Z0 | 7615768 | 33 | 8 | 3833844 | 12 | 144/144, 144/144 |
+| Z7 | 6501131 | 0 | 22 | 3833812 | 1114676 | 144/144, 144/144 |
+| Z8 | 6501130 | 8 | 22 | 3833812 | 1114681 | 144/144, 144/144 |
+| Z9 | 7615768 | 24 | 17 | 3833835 | 2229341 | 144/144, 144/144 |
+
+All three new captures report zero structural verification findings, zero claimed-free fragments, zero unknown/unowned bytes and complete candidate ownership audit. The primary marker equals inode 3's low 32 bits throughout. Z9 has no remaining package payloads or indirect tables. The move leaves nine additional directories relative to Z0, consuming nine 8 KiB fragments (73728 bytes) and nine inodes, including empty title-specific base/patch directories. Full free-block count returns to baseline. The marker increases by 1114660 during Z8 -> Z9 rather than resetting; it is not a current allocation count. These are observed native outcomes, not requirements to synthesize deletion history.
+
+The captures omit actual package payload bytes and do not establish whole-package byte equality or internal-console database state. The reserved decrypted prefix is not independent evidence of the raw plaintext capacity record. Correct reported capacity, successful migration and launch are operator observations. No new writer fix is indicated by the residual differences above. Next validation: additional PS4 titles on the same post-move Z9 volume, without reformatting.
+
 ## 8. Intermittent Magicka duplicate-title defect
 
 Operator reports a duplicate-title prompt on reattachment after an apparent successful move to the console. The SF8 and SF17 endpoints retain the original BGFT task; the second prompt is reported during attachment leading to SF18, not during SF17's transfer. SF18 included resolution selecting deletion of the external copy, not the console copy, and a four-title round trip. Exact ordering inside that checkpoint is not recoverable from the final snapshot alone.
