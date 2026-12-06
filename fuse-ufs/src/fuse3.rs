@@ -436,13 +436,21 @@ impl Filesystem for Fs {
 				if !self.ufs.ps5_exact_placement_supported() {
 					return Err(err!(EOPNOTSUPP));
 				}
-				return Ok(if size == 0 { R::Len(1) } else { R::Data(vec![1]) });
+				return Ok(if size == 0 {
+					R::Len(1)
+				} else {
+					R::Data(vec![1])
+				});
 			}
 			if name.as_encoded_bytes() == b"user.psstorage.create-ps4-package-v1" {
 				if !self.ufs.ps4_package_creation_supported() {
 					return Err(err!(EOPNOTSUPP));
 				}
-				return Ok(if size == 0 { R::Len(1) } else { R::Data(vec![1]) });
+				return Ok(if size == 0 {
+					R::Len(1)
+				} else {
+					R::Data(vec![1])
+				});
 			}
 			if name.as_encoded_bytes() == b"user.psstorage.identity-v1" {
 				let data = self.ufs.ps5_inode_identity(inr)?;
@@ -562,7 +570,8 @@ impl Filesystem for Fs {
 				if !self.ufs.ps5_inode_available(number)? {
 					return Err(err!(EEXIST));
 				}
-				self.create_identity = Some((ino, child.to_vec(), CreationHint::Exact(number, generation)));
+				self.create_identity =
+					Some((ino, child.to_vec(), CreationHint::Exact(number, generation)));
 				return Ok(());
 			}
 			if name.as_encoded_bytes() == b"user.psstorage.exact-placement-v1" {
@@ -579,14 +588,22 @@ impl Filesystem for Fs {
 					return Err(err!(EOPNOTSUPP));
 				}
 				if value.is_empty() {
-					if self.create_identity.as_ref().is_some_and(|(p, _, _)| *p != ino) {
+					if self
+						.create_identity
+						.as_ref()
+						.is_some_and(|(p, _, _)| *p != ino)
+					{
 						return Err(err!(EBUSY));
 					}
 					self.create_identity = None;
 					return Ok(());
 				}
-				if self.create_identity.is_some() || value.len() > 255 ||
-					value == b"." || value == b".." || value.contains(&0) || value.contains(&b'/')
+				if self.create_identity.is_some() ||
+					value.len() > 255 ||
+					value == b"." ||
+					value == b".." ||
+					value.contains(&0) ||
+					value.contains(&b'/')
 				{
 					return Err(err!(EINVAL));
 				}
@@ -859,9 +876,19 @@ impl Filesystem for Fs {
 					self.ufs.mknod_ps4_package(dinr, name, perm, owner)?
 				}
 				Some(CreationHint::Exact(number, generation)) => {
-					self.ufs.mknod_identity(dinr, name, kind, perm, owner, Some((number, generation)))?
+					self.ufs.mknod_identity(
+						dinr,
+						name,
+						kind,
+						perm,
+						owner,
+						Some((number, generation)),
+					)?
 				}
-				None => self.ufs.mknod_identity(dinr, name, kind, perm, owner, None)?,
+				None => {
+					self.ufs
+						.mknod_identity(dinr, name, kind, perm, owner, None)?
+				}
 			};
 			self.ufs.inode_pin(attr.inr, 1);
 			Ok((attr.gen, attr))
@@ -908,9 +935,19 @@ impl Filesystem for Fs {
 					self.ufs.mknod_ps4_package(dinr, name, perm, owner)?
 				}
 				Some(CreationHint::Exact(number, generation)) => {
-					self.ufs.mknod_identity(dinr, name, kind, perm, owner, Some((number, generation)))?
+					self.ufs.mknod_identity(
+						dinr,
+						name,
+						kind,
+						perm,
+						owner,
+						Some((number, generation)),
+					)?
 				}
-				None => self.ufs.mknod_identity(dinr, name, kind, perm, owner, None)?,
+				None => {
+					self.ufs
+						.mknod_identity(dinr, name, kind, perm, owner, None)?
+				}
 			};
 			self.ufs.inode_pin(attr.inr, 2);
 			Ok((attr.gen, attr))

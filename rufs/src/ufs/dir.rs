@@ -915,7 +915,14 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EINVAL));
 		}
 		self.mutation("mknod", |fs| {
-			fs.mknod_inner(dinr, name, kind, perm, owner, FileCreation::Normal(identity))
+			fs.mknod_inner(
+				dinr,
+				name,
+				kind,
+				perm,
+				owner,
+				FileCreation::Normal(identity),
+			)
 		})
 	}
 
@@ -937,7 +944,14 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EOPNOTSUPP));
 		}
 		self.mutation("mknod-ps4-package", |fs| {
-			fs.mknod_inner(dinr, name, InodeType::RegularFile, perm, owner, FileCreation::Ps4Package)
+			fs.mknod_inner(
+				dinr,
+				name,
+				InodeType::RegularFile,
+				perm,
+				owner,
+				FileCreation::Ps4Package,
+			)
 		})
 	}
 

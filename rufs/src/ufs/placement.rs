@@ -1,9 +1,10 @@
 //! Experimental dense PS4 package placement replay on a disposable native base.
 //! No allocation fallback; reserve through normal accounting and publish only
 //! initialized data and pointer tables. A failed mutation poisons the session.
+use std::collections::BTreeMap;
+
 use super::{balloc::AllocationClass, *};
 use crate::{err, InodeNum};
-use std::collections::BTreeMap;
 
 const MAX_BLOCKS: u64 = 1_048_576;
 
@@ -16,9 +17,9 @@ fn u32_at(raw: &[u8], off: usize) -> u32 {
 }
 
 struct Placement {
-	size: u64,
-	runs: Vec<(u64, u64)>,
-	data: Vec<u64>,
+	size:   u64,
+	runs:   Vec<(u64, u64)>,
+	data:   Vec<u64>,
 	tables: BTreeMap<(usize, usize), u64>,
 }
 
@@ -34,9 +35,13 @@ impl Placement {
 		let nr = u32_at(raw, 40) as usize;
 		let nt = u32_at(raw, 44) as usize;
 		let total = size / bs;
-		if !size.is_multiple_of(bs) || total < UFS_NDADDR as u64 ||
-			total > MAX_BLOCKS || total > (UFS_NDADDR + n + n * n) as u64 ||
-			nr == 0 || nr > 4096 || nt > 4096 ||
+		if !size.is_multiple_of(bs) ||
+			total < UFS_NDADDR as u64 ||
+			total > MAX_BLOCKS ||
+			total > (UFS_NDADDR + n + n * n) as u64 ||
+			nr == 0 ||
+			nr > 4096 ||
+			nt > 4096 ||
 			raw.len() != 48 + 16 * nr + 24 * nt
 		{
 			return Err(err!(EINVAL));
@@ -46,8 +51,11 @@ impl Placement {
 		for row in raw[48..48 + 16 * nr].as_chunks::<16>().0 {
 			let first = u64_at(row, 0);
 			let count = u64_at(row, 8);
-			if first == 0 || !first.is_multiple_of(frag) || count == 0 ||
-				count > total - data.len() as u64 || count > (fpg - first % fpg) / frag ||
+			if first == 0 ||
+				!first.is_multiple_of(frag) ||
+				count == 0 ||
+				count > total - data.len() as u64 ||
+				count > (fpg - first % fpg) / frag ||
 				first.checked_add(count * frag).is_none()
 			{
 				return Err(err!(EINVAL));
@@ -63,8 +71,8 @@ impl Placement {
 			let level = usize::try_from(u64_at(row, 0)).map_err(|_| err!(EINVAL))?;
 			let start = usize::try_from(u64_at(row, 8)).map_err(|_| err!(EINVAL))?;
 			let ptr = u64_at(row, 16);
-			if ptr == 0 || !ptr.is_multiple_of(frag) ||
-				tables.insert((level, start), ptr).is_some() {
+			if ptr == 0 || !ptr.is_multiple_of(frag) || tables.insert((level, start), ptr).is_some()
+			{
 				return Err(err!(EINVAL));
 			}
 		}
@@ -81,7 +89,12 @@ impl Placement {
 		if expected.len() != tables.len() || expected.iter().any(|k| !tables.contains_key(k)) {
 			return Err(err!(EINVAL));
 		}
-		Ok(Self { size, runs, data, tables })
+		Ok(Self {
+			size,
+			runs,
+			data,
+			tables,
+		})
 	}
 
 	fn all_blocks(&self) -> IoResult<Vec<u64>> {
@@ -116,13 +129,16 @@ impl<R: Backend> Ufs<R> {
 				let cg: CylGroup = self.file.decode_at(cgo)?;
 				ndblk = u64::from(cg.ndblk);
 				let len = ndblk.div_ceil(8);
-				if cg.magic != CG_MAGIC || u64::from(cg.cgx) != idx ||
-					ndblk > fpg || u64::from(cg.freeoff) + len > bs
+				if cg.magic != CG_MAGIC ||
+					u64::from(cg.cgx) != idx ||
+					ndblk > fpg ||
+					u64::from(cg.freeoff) + len > bs
 				{
 					return Err(err!(EIO));
 				}
 				bitmap.resize(len as usize, 0);
-				self.file.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
+				self.file
+					.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
 				group = Some(idx);
 			}
 			if local + frag > ndblk {
@@ -142,7 +158,7 @@ impl<R: Backend> Ufs<R> {
 		let fpg = self.superblock.fpg as u64;
 		let frag = self.superblock.frag as u64;
 		let class = AllocationClass::SonyRun {
-			cg: ptr / fpg,
+			cg:    ptr / fpg,
 			first: (ptr % fpg) / frag,
 			count: count as u64,
 		};
@@ -167,10 +183,19 @@ impl<R: Backend> Ufs<R> {
 		let InodeData::Blocks(mut blocks) = ino.data.clone() else {
 			return Err(err!(EINVAL));
 		};
-		if number != inr.get() || generation != ino.gen || ino.kind() != InodeType::RegularFile ||
-			ino.flags & 0x6000_0000 != 0x6000_0000 || ino.size != 0 || ino.blocks != 0 ||
-			ino.nlink != 1 || ino.extsize != 0 ||
-			blocks.direct.iter().chain(&blocks.indirect).any(|&ptr| ptr != 0)
+		if number != inr.get() ||
+			generation != ino.gen ||
+			ino.kind() != InodeType::RegularFile ||
+			ino.flags & 0x6000_0000 != 0x6000_0000 ||
+			ino.size != 0 ||
+			ino.blocks != 0 ||
+			ino.nlink != 1 ||
+			ino.extsize != 0 ||
+			blocks
+				.direct
+				.iter()
+				.chain(&blocks.indirect)
+				.any(|&ptr| ptr != 0)
 		{
 			return Err(err!(EINVAL));
 		}
@@ -200,7 +225,8 @@ impl<R: Backend> Ufs<R> {
 					let count = (length - done).min(32) as usize;
 					let ptr = start + done * frag;
 					self.placement_claim(ptr, count)?;
-					self.file.write_extent_at(ptr * fs, &zero[..count * bs as usize])?;
+					self.file
+						.write_extent_at(ptr * fs, &zero[..count * bs as usize])?;
 					done += count as u64;
 				}
 			}
@@ -269,7 +295,11 @@ mod tests {
 
 	#[test]
 	fn dense_layout_and_double_indirect_topology() {
-		let raw = wire(25 * 64, &[(80, 20), (400, 5)], &[(1, 12, 480), (2, 20, 488), (1, 20, 496)]);
+		let raw = wire(
+			25 * 64,
+			&[(80, 20), (400, 5)],
+			&[(1, 12, 480), (2, 20, 488), (1, 20, 496)],
+		);
 		let plan = Placement::parse(&raw, 64, 8, 512, 8).unwrap();
 		assert_eq!(plan.data[20], 400);
 		assert_eq!(plan.all_blocks().unwrap().len(), 28);

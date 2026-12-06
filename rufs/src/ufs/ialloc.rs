@@ -48,14 +48,12 @@ impl<R: Backend> Ufs<R> {
 		let class = self.package_class(ino, false);
 		if self.sony_package(inr, ino) {
 			let previous = self.payload_previous(inr, ino, lbn)?;
-			if let Some(candidate) =
-				self.sony_package_candidate(
-					previous,
-					1,
-					self.sony_ps5_package(inr, ino),
-					inr.get64() / self.superblock.ipg as u64,
-				)?
-			{
+			if let Some(candidate) = self.sony_package_candidate(
+				previous,
+				1,
+				self.sony_ps5_package(inr, ino),
+				inr.get64() / self.superblock.ipg as u64,
+			)? {
 				match self.blk_alloc_class(size, candidate) {
 					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
 					result => return result,
@@ -81,14 +79,12 @@ impl<R: Backend> Ufs<R> {
 	) -> IoResult<(NonZeroU64, usize)> {
 		let class = self.package_class(ino, false);
 		if self.sony_package(inr, ino) {
-			if let Some(candidate) =
-				self.sony_package_candidate(
-					previous,
-					count,
-					self.sony_ps5_package(inr, ino),
-					inr.get64() / self.superblock.ipg as u64,
-				)?
-			{
+			if let Some(candidate) = self.sony_package_candidate(
+				previous,
+				count,
+				self.sony_ps5_package(inr, ino),
+				inr.get64() / self.superblock.ipg as u64,
+			)? {
 				match self.blk_alloc_run_class(count, candidate) {
 					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
 					result => return result,
@@ -317,7 +313,8 @@ impl<R: Backend> Ufs<R> {
 				continue;
 			}
 			let mut bitmap = vec![0u8; (ndblk / 8) as usize];
-			self.file.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
+			self.file
+				.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
 			let (regions, tables) = ps4_home_score(&bitmap);
 			if regions != 0 && tables != 0 {
 				choices.push((group == 0, std::cmp::Reverse(regions), group));
@@ -431,7 +428,8 @@ impl<R: Backend> Ufs<R> {
 				let directory = ino.kind() == InodeType::Directory;
 				let (ndir, total_ndir) = self.directory_count_delta(&cg, i32::from(directory))?;
 				self.inode_init_through(cgi, &mut cg, &bitmap, local)?;
-				if requested.is_none() && self.allocator == Allocator::Sony &&
+				if requested.is_none() &&
+					self.allocator == Allocator::Sony &&
 					self.package_class(ino, false) == AllocationClass::Ps4Payload
 				{
 					log::debug!("Sony PS4 portable inode {inr} selected home CG{cgi}");
@@ -759,7 +757,11 @@ impl<R: Backend> Ufs<R> {
 			} else {
 				// Copy only the live bytes; never read adjacent fragments.
 				let mut data = vec![0; new_alloc as usize];
-				super::dir::initialize_directory_padding(self.profile, ino.kind(), &mut data[used as usize..]);
+				super::dir::initialize_directory_padding(
+					self.profile,
+					ino.kind(),
+					&mut data[used as usize..],
+				);
 				self.file
 					.read_at(old_bno * fs, &mut data[..used as usize])?;
 				let (new_block, _) = self.alloc_inode_data(inr, ino, lbn, new_alloc)?;
