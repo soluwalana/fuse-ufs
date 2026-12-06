@@ -155,6 +155,8 @@ pub enum Allocator {
 pub struct Ufs<R: Backend> {
 	profile:            Profile,
 	allocator:          Allocator,
+	// Session-only PS5 payload hints, bound to inode generation.
+	sony_ps5_packages:  std::collections::BTreeMap<InodeNum, u32>,
 	// Validated full-block extent owned by Sony's hidden inode 3.
 	ps5_table_fragment: Option<u64>,
 	// Dirty cylinder groups and changed-block event counts since checkpoint.
@@ -383,7 +385,8 @@ impl<R: Backend> Ufs<R> {
 		}
 		let mut s = Self {
 			profile,
-			allocator: Allocator::Default,
+			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
 			ps5_pending: Default::default(),
 			file,
@@ -1127,6 +1130,7 @@ mod t {
 			let mut ufs = Ufs {
 				profile:            Profile::Ufs2,
 				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
 				ps5_pending:        Default::default(),
 				session:            Default::default(),
@@ -1177,6 +1181,7 @@ mod t {
 			let mut ufs = Ufs {
 				profile:            Profile::Ufs2,
 				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
 				ps5_pending:        Default::default(),
 				session:            Default::default(),
@@ -1257,6 +1262,7 @@ mod t {
 			let mut ufs = Ufs {
 				profile:            Profile::Ufs2,
 				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
 				ps5_pending:        Default::default(),
 				session:            Default::default(),
@@ -1318,6 +1324,7 @@ mod t {
 			let mut ufs = Ufs {
 				profile:            Profile::Ufs2,
 				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
 				ps5_pending:        Default::default(),
 				session:            Default::default(),

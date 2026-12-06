@@ -88,7 +88,7 @@ fn main() -> Result<()> {
 		cli::Allocator::Sony => Allocator::Sony,
 	})?;
 	if cli.allocator == cli::Allocator::Sony {
-		log::warn!("experimental Sony region allocator enabled (PS4 packages)");
+		log::warn!("experimental Sony region allocator enabled (PS4/PS5 packages)");
 	}
 	let synchronous = cli
 		.options

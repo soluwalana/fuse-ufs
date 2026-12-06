@@ -254,6 +254,28 @@ impl<R: Backend> Ufs<R> {
 	/// Synthetic archive metadata, not a native extended attribute. No
 	/// allocation pointers, generation, link count, or extent size are copied.
 	/// LE v1 layout: flags/kernflags/ckhash/blksize u32, birth/ctime i64 + nsec u32.
+	pub fn sony_ps5_package_hint(&mut self, inr: InodeNum) -> IoResult<u8> {
+		if self.profile != Profile::Ps5 || self.allocator != Allocator::Sony {
+			return Err(err!(EOPNOTSUPP));
+		}
+		let ino = self.read_inode(inr)?;
+		Ok(if self.sony_ps5_packages.get(&inr) == Some(&ino.gen) { 5 } else { 0 })
+	}
+
+	/// A session-only allocation hint; never persisted as an inode flag or xattr.
+	pub fn sony_set_ps5_package_hint(&mut self, inr: InodeNum) -> IoResult<()> {
+		self.assert_rw()?;
+		if self.profile != Profile::Ps5 || self.allocator != Allocator::Sony {
+			return Err(err!(EOPNOTSUPP));
+		}
+		let ino = self.read_inode(inr)?;
+		if ino.kind() != InodeType::RegularFile || ino.flags & 0x6000_0000 == 0x6000_0000 {
+			return Err(err!(EINVAL));
+		}
+		self.sony_ps5_packages.insert(inr, ino.gen);
+		Ok(())
+	}
+
 	pub fn ps5_inode_metadata(&mut self, inr: InodeNum) -> IoResult<Vec<u8>> {
 		if self.profile != Profile::Ps5 || self.checksummed(super::checkhash::CK_INODE) {
 			return Err(err!(EOPNOTSUPP));
@@ -527,6 +549,7 @@ mod tests {
 			Ufs {
 				profile:            Profile::Ps5,
 				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: Some(880),
 				ps5_pending:        Default::default(),
 				session:            Default::default(),

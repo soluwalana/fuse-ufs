@@ -411,6 +411,10 @@ impl Filesystem for Fs {
 				let data = vec![self.ufs.ps5_dirent_type(inr, child)?];
 				return Ok(if size == 0 { R::Len(1) } else { R::Data(data) });
 			}
+			if name.as_encoded_bytes() == b"user.psstorage.package-v1" {
+				let value = self.ufs.sony_ps5_package_hint(inr)?;
+				return Ok(if size == 0 { R::Len(1) } else { R::Data(vec![value]) });
+			}
 			if name.as_encoded_bytes() == b"user.psstorage.inode-v1" {
 				let data = self.ufs.ps5_inode_metadata(inr)?;
 				return Ok(if size == 0 {
@@ -472,6 +476,15 @@ impl Filesystem for Fs {
 				return self
 					.ufs
 					.ps5_set_dirent_type(transino(ino)?, child, value[0]);
+			}
+			if name.as_encoded_bytes() == b"user.psstorage.package-v1" {
+				if req.uid() != 0 {
+					return Err(err!(EACCES));
+				}
+				if flags != 0 || value != [5] {
+					return Err(err!(EINVAL));
+				}
+				return self.ufs.sony_set_ps5_package_hint(transino(ino)?);
 			}
 			if name.as_encoded_bytes() == b"user.psstorage.inode-v1" {
 				if req.uid() != 0 {
