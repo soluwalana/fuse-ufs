@@ -53,6 +53,21 @@ impl Filesystem for Fs {
 				.add_capabilities(fuser::consts::FUSE_POSIX_ACL | fuser::consts::FUSE_DONT_MASK)
 				.map_err(|_| libc::EOPNOTSUPP)?;
 		}
+		// ABI 7.28 enables FUSE_MAX_PAGES negotiation on supporting kernels.
+		// Request up to 1 MiB (256 ordinary Linux pages), rather than being
+		// limited to the legacy 32-page request. Older kernels may clamp it.
+		#[cfg(target_os = "linux")]
+		{
+			const REQUEST: u32 = 1024 * 1024;
+			let requested = match config.set_max_write(REQUEST) {
+				Ok(_) => REQUEST,
+				Err(limit) => {
+					config.set_max_write(limit).map_err(|_| libc::EINVAL)?;
+					limit
+				}
+			};
+			log::info!("FUSE requested max_write={requested}; kernel may clamp");
+		}
 		// Revalidate cached pages against fresh size and mtime on writable
 		// mounts. Older kernels may not support this optional capability.
 		if self.ufs.write_enabled() {

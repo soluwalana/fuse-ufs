@@ -11,6 +11,10 @@ use std::{
 	time::Instant,
 };
 
+// Batch physically adjacent backing pages within a single ordering phase.
+// Never coalesce across prepare/publish or across a durability fence.
+const COALESCED_WRITE_BYTES: usize = 4 * 1024 * 1024;
+
 pub trait Backend: Read + Write + Seek {}
 
 impl<T: Read + Write + Seek> Backend for T {}
@@ -75,10 +79,10 @@ fn write_epoch_file(file: &File, epoch: &WriteEpoch) -> IoResult<()> {
 	use std::os::unix::fs::FileExt;
 
 	fn write_pages(file: &File, pages: &BTreeMap<u64, Vec<u8>>) -> IoResult<()> {
-		let mut run = Vec::with_capacity(1024 * 1024);
+		let mut run = Vec::with_capacity(COALESCED_WRITE_BYTES);
 		let mut start = 0;
 		for (&pos, page) in pages {
-			if !run.is_empty() && (pos != start + run.len() as u64 || run.len() >= 1024 * 1024) {
+			if !run.is_empty() && (pos != start + run.len() as u64 || run.len() >= COALESCED_WRITE_BYTES) {
 				file.write_all_at(&run, start).map_err(backend_err)?;
 				run.clear();
 			}
@@ -388,10 +392,10 @@ impl<T: Backend> BlockReader<T> {
 	// Sorted, bounded contiguous runs reduce seeks and writes. These are
 	// full backing pages, so no read-modify-write is needed.
 	fn write_staged_pages(&mut self, pages: BTreeMap<u64, Vec<u8>>) -> IoResult<()> {
-		let mut run = Vec::new();
+		let mut run = Vec::with_capacity(COALESCED_WRITE_BYTES);
 		let mut start = 0;
 		for (pos, page) in pages {
-			if !run.is_empty() && (pos != start + run.len() as u64 || run.len() >= 1024 * 1024) {
+			if !run.is_empty() && (pos != start + run.len() as u64 || run.len() >= COALESCED_WRITE_BYTES) {
 				self.write_aligned_at(start, &run)?;
 				run.clear();
 			}
@@ -1257,6 +1261,58 @@ mod t {
 		br.fence = Some(|_| Err(io::Error::other("injected fence failure")));
 		assert!(br.ordering_barrier().is_err());
 		assert!(br.needs_sync().unwrap());
+	}
+
+	#[test]
+	fn contiguous_phase_writes_are_batched_without_crossing_gaps() {
+		struct Counting {
+			data: io::Cursor<Vec<u8>>,
+			writes: Vec<(u64, usize)>,
+		}
+		impl Read for Counting {
+			fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+				self.data.read(buf)
+			}
+		}
+		impl Write for Counting {
+			fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+				self.writes.push((self.data.position(), buf.len()));
+				self.data.write(buf)
+			}
+
+			fn flush(&mut self) -> IoResult<()> {
+				Ok(())
+			}
+		}
+		impl Seek for Counting {
+			fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> {
+				self.data.seek(pos)
+			}
+		}
+		let bs = 8192;
+		let mut br = BlockReader::new(
+			Counting {
+				data: io::Cursor::new(vec![0; 6 * 1024 * 1024]),
+				writes: Vec::new(),
+			},
+			bs,
+			true,
+		);
+		let mut pages = BTreeMap::new();
+		for pos in (0..COALESCED_WRITE_BYTES + bs).step_by(bs) {
+			pages.insert(pos as u64, vec![7; bs]);
+		}
+		pages.insert((COALESCED_WRITE_BYTES + 2 * bs) as u64, vec![9; bs]);
+		br.write_staged_pages(pages).unwrap();
+		assert_eq!(
+			br.inner.writes,
+			vec![
+				(0, COALESCED_WRITE_BYTES),
+				(COALESCED_WRITE_BYTES as u64, bs),
+				((COALESCED_WRITE_BYTES + 2 * bs) as u64, bs),
+			]
+		);
+		assert_eq!(br.inner.data.get_ref()[COALESCED_WRITE_BYTES + bs], 0);
 	}
 
 	#[test]

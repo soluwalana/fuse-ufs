@@ -216,7 +216,11 @@ impl<R: Backend> Ufs<R> {
 		// Standard metadata and pointers first, then the derived table,
 		// then its matching primary marker (with the ordinary SB checksum).
 		// An interrupted checkpoint is detectable by fs_clean or a mismatch.
-		self.ordering_barrier()?;
+		// The standard ordered epoch normally finished with a successful
+		// publication fence. Non-staged mutations still need this barrier.
+		if self.file.inner().needs_sync()? {
+			self.ordering_barrier()?;
+		}
 		self.file.write_extent_at(offset, &table)?;
 		self.ordering_barrier()?;
 		self.superblock = new_sb;
