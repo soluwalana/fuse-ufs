@@ -271,8 +271,8 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	/// Set before allocation to select PS4 placement, and after the final
-	/// POSIX metadata writes to preserve native timestamps. A populated
-	/// inode may not switch allocation classes without being rewritten.
+	/// POSIX metadata writes to preserve native timestamps. Existing extents
+	/// are not relocated when this metadata is changed on a populated inode.
 	pub fn ps5_set_inode_metadata(&mut self, inr: InodeNum, raw: &[u8]) -> IoResult<()> {
 		if self.profile != Profile::Ps5 || self.checksummed(super::checkhash::CK_INODE) {
 			return Err(err!(EOPNOTSUPP));
@@ -286,13 +286,7 @@ impl<R: Backend> Ufs<R> {
 			if !matches!(ino.kind(), InodeType::RegularFile | InodeType::Directory) {
 				return Err(err!(EOPNOTSUPP));
 			}
-			let flags = word(raw, 0);
-			if ino.kind() == InodeType::RegularFile && ino.blocks != 0 &&
-				(ino.flags & 0x6000_0000 == 0x6000_0000) != (flags & 0x6000_0000 == 0x6000_0000)
-			{
-				return Err(err!(EINVAL));
-			}
-			ino.flags = flags;
+			ino.flags = word(raw, 0);
 			ino.kernflags = word(raw, 4);
 			ino.ckhash = word(raw, 8);
 			ino.blksize = word(raw, 12);
