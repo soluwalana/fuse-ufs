@@ -36,6 +36,9 @@ impl<R: Backend> Ufs<R> {
 
 	fn alloc_inode_table(&mut self, ino: &Inode, persist: bool) -> IoResult<NonZeroU64> {
 		let class = self.package_class(ino, true);
+		if class == AllocationClass::Any && persist {
+			return self.blk_alloc_full();
+		}
 		match self.blk_alloc_full_class(persist, class) {
 			Err(e) if class != AllocationClass::Any && e.raw_os_error() == Some(libc::ENOSPC) => {
 				log::debug!("PS4 indirect placement preference exhausted; using ordinary allocation");
