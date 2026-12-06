@@ -1,6 +1,6 @@
 # Sony PS5 USB extended storage: on-disk research reference
 
-**Research checkpoint:** 2026-12-04, after SF0–SF20 and retrospective coverage-v4 captures across three geometries.
+**Research checkpoint:** 2026-12-06, incorporating the Z1 raw/decrypted reserved-prefix investigation; earlier sections retain the 2026-12-04 SF0–SF20 and retrospective coverage-v4 evidence.
 
 This document records reverse-engineered *on-disk observations*, not an official Sony specification. The goal is native-compatible filesystem inspection and reliable backup/restore of legitimately acquired games and their metadata. Game payloads remain opaque. This is not a package authentication or licensing specification.
 
@@ -14,6 +14,7 @@ See [PS5 profile](ps5-profile.md) for implementation status, [SG experimental pr
 | Historical | Recorded in the preceding S/SA/SB/SC/SE research or handoff; not all calculations were independently rerun for this document |
 | Candidate | A plausible interpretation that fits some observations, not a supported writer specification |
 | Native observation | Console behavior recorded by the operator; internal console state was not acquired |
+| Verified (Z1 prefix) | Operator-supplied raw/decrypted sector classification, hexadecimal dumps and direct ciphertext comparison; capacity arithmetic independently recomputed from the reported Z1 counts |
 
 Evidence inventory:
 
@@ -40,7 +41,7 @@ Every SF checkpoint has zero recorded standard verifier findings, zero candidate
 
 ## 2. Filesystem geometry and address conventions
 
-All offsets in this document refer to the offline decoded UFS2 volume, unless explicitly relative to a structure. Numbers are little-endian for the Sony samples. Physical encrypted images must be acquired and analyzed through the existing read-only storage workflow.
+All offsets in this document refer to the offline decoded UFS2 volume, unless explicitly relative to a structure or identified as **raw backing-device offsets**. The reserved 64 KiB prefix has mixed encryption domains at the same physical offsets (section 7.1). Numbers are little-endian for the Sony UFS2 samples except where explicitly marked otherwise. Physical encrypted images must be acquired and analyzed through the existing read-only storage workflow.
 
 | Parameter | Observed value |
 |---|---:|
@@ -664,11 +665,78 @@ SF1 v4 reconstructed 82 selected files, totaling 12,648,999 logical bytes, and i
 
 Note the hash direction: the SHA-256 of app.crc is stored as hexadecimal in app.json, NOT a hash of JSON stored in app.crc. The internal app.crc record layout, PBM bit semantics, package digest calculation, PDB field schema beyond the identified IDs and transaction update ordering are unresolved. Matching checksums does not establish package authenticity, launchability or licensing.
 
-### 7.1 Reserved prefix 0x6020
+### 7.1 Reserved prefix: mixed encryption domains and plaintext capacity accounting (Z1)
 
-A changing 32-byte field lies at decoded volume offsets 0x6020 through 0x603f inclusive, before the primary superblock. SF1 and restored SF16 match, as do SF15/SF17 and SF8/SF18. SF19 and SF20 differ despite an identical inode 3 payload and marker. Conversely, SF15 and SF17 have different allocation-table payloads while this field is identical.
+**Supersedes the earlier opaque-field/digest hypothesis at 0x6020.** The volume-decrypted view is not authoritative for every sector in the prefix: the derived-volume AES-XTS mapping transforms plaintext sectors and master-key ciphertext into misleading high-entropy bytes. This explained the apparent digest-like output, the historical equality/inequality observations and the failed hash comparisons. Do not write those transformed bytes back through UFS, expose them as replayable inode xattrs, or infer a cryptographic digest from their entropy.
 
-This supports a relationship to application or namespace state rather than a simple inode 3 checksum. Algorithm, inputs, ownership and whether the bytes are a digest, identifier or other structure are unknown. Preserve them as opaque data.
+The operator classified all 128 sectors of the first 64 KiB of the native Z1 Witcher image, a 500 GB PS5-formatted extended storage volume. Offsets in this subsection are absolute raw disk byte offsets; the mapped view uses the same numerical offsets. The sector size is 512 bytes.
+
+| Offset(s) | Length / count | Raw storage representation | Contents |
+|---|---:|---|---|
+| 0x0000 | 512 B | Master-key AES-XTS, tweak 0 | Primary encryption header, magic ExtHDD::MetaData |
+| 0x5000 | 512 B | Derived-volume AES-XTS, absolute sector 40 | Primary PS4 External Storage Metadata header |
+| 0x6000 | 512 B | **Plaintext** | PS4 External Storage Metadata R capacity record |
+| 0x8000 | 512 B | Master-key AES-XTS, **tweak 0** | Exact raw ciphertext duplicate of 0x0000 |
+| 0xd000 | 512 B | Derived-volume AES-XTS, absolute sector 104 | Duplicate of the decoded 0x5000 header |
+| All other sectors in [0x0000, 0x10000) | 123 sectors / 62,976 B | Derived-volume AES-XTS, absolute sector index | All 512 decrypted bytes zero; includes 0xe000 |
+| 0x10000 | Outside prefix | Derived-volume AES-XTS | Primary UFS2 superblock |
+
+The five non-padding sectors total 2,560 B. Together with 62,976 B of encrypted zero padding this accounts for the entire 65,536 B prefix in Z1. There is no secondary capacity record at 0xe000 in this sample. This is a complete **sector classification**, not a full semantic decoding of every header field or a claim that all firmware versions/geometries use the same prefix.
+
+#### 7.1.1 Redundant headers
+
+The raw 0x8000 sector equals the raw 0x0000 sector byte for byte (operator verified using cmp with two file operands and different skip offsets). Decryption with the master key and tweak 0 yields exactly the same 512-byte plaintext header at both offsets, including 415 zero bytes. Master-key tweaks 1, 8 and 64 did not match. This is a copied ciphertext header, not an independently encrypted sector at its physical offset. Do not publish decrypted encryption headers or keys as evidence.
+
+The headers at 0x5000 and 0xd000 are identical after normal derived-volume decryption using their respective absolute sector indices. Each has 482 zero bytes and exactly these nonzero fields:
+
+| Relative offset | Encoding | Observed content |
+|---|---|---|
+| 0x00–0x1c | ASCII, 29 bytes | PS4 External Storage Metadata |
+| 0x1d–0x1f | Bytes | Zero |
+| 0x20–0x23 | Bytes / candidate BE u32 | 00 00 00 07 (big-endian 7; possible format revision, not verified) |
+| 0x24–0x1ff | Bytes | Zero |
+
+Preserve these headers unchanged. The numeric interpretation of 7 is a candidate, not a supported modification.
+
+#### 7.1.2 Plaintext capacity record
+
+The raw 0x6000 sector has 468 zero bytes. Its meaningful structure occupies the first 64 bytes; the remaining 448 bytes are zero in Z1.
+
+| Absolute offset | Relative offset | Encoding | Z1 value / meaning |
+|---|---|---|---|
+| 0x6000 | 0x00 | ASCII + NUL, 32 B | PS4 External Storage Metadata R |
+| 0x6020 | 0x20 | LE u32 | 0; unknown status/reserved word |
+| 0x6024 | 0x24 | LE u32 | 3; unknown version/flags/type word |
+| 0x6028 | 0x28 | LE u64 | 386,129,502,208 B available to ordinary allocations |
+| 0x6030 | 0x30 | LE u64 | 499,107,381,248 B total filesystem data capacity |
+| 0x6038 | 0x38 | LE u64 | 426,058,088,448 B total free capacity including reserve |
+| 0x6040–0x61ff | 0x40–0x1ff | Bytes | Zero padding in Z1 |
+
+Raw bytes from the operator's native Z1 dump:
+
+    00006020  00 00 00 00 03 00 00 00 00 a0 1c e7 59 00 00 00
+    00006030  00 40 1e 35 74 00 00 00 00 80 0a 33 63 00 00 00
+
+The three u64 values exactly match the reported Z1 UFS2 superblock accounting. In fragment units, use integer arithmetic:
+
+    free_fragments      = fs_cstotal.cs_nbfree * fs_frag + fs_cstotal.cs_nffree
+    reserved_fragments  = floor(fs_dsize * fs_minfree / 100)
+    available_fragments = max(0, free_fragments - reserved_fragments)
+    available_bytes     = available_fragments * fs_fsize
+    total_bytes         = fs_dsize * fs_fsize
+    free_bytes          = free_fragments * fs_fsize
+
+Z1 worked example: fs_frag = 8, fs_fsize = 8192, fs_minfree = 8, fs_dsize = 60,926,194 fragments, nbfree = 6,501,126 blocks, nffree = 36 fragments. Thus free_fragments = 52,009,044, reserved_fragments = 4,874,095 and available_fragments = 47,134,949. All three resulting byte counts match the raw record exactly. The 386.130 decimal GB available value also rounds to the operator's 386.1 GB console observation. The zero clamp is the implementation's conservative nonnegative convention; behavior when below the reserve has not been independently observed.
+
+The Z3 restored filesystem's reported nbfree = 6,501,131 and nffree = 0 yield 52,009,048 free fragments, four more than Z1 (32 KiB). This illustrates why the destination record should be derived from its own accounting rather than copied verbatim from the source title archive. Historical comparisons of transformed 0x6020 bytes (including SF1/SF16, SF15/SF17, SF8/SF18 and SF19/SF20) remain valid as equality comparisons within the same encryption identity, but do not establish the raw numeric contents of those states. Older captures with only the decoded prefix need raw-sector evidence or local key-assisted reconstruction before claiming exact plaintext values.
+
+#### 7.1.3 Writer ownership and durability
+
+The plaintext record belongs to the raw backing-device management layer, not the UFS driver. The experimental implementation is in ps-extended-storage (feature/title-backup-restore, commit b230ffe29bf763712dc85afa5cc3c104145eb001): after clean FUSE shutdown, read the final decoded superblock while the mapping is still available; prepare a validated capacity update and retain it in the managed recovery record; close the mapping and detach any loop device; update the raw 512-byte sector at 0x6000, preserving all bytes except the three u64 values at 0x6028–0x603f; fsync and verify readback. Do not write through dm-crypt. Preserve both unknown u32 words, the signature, and padding. Unrecognized formats must not be normalized speculatively. The earlier decrypted-sector synthetic xattr/replay approach has been withdrawn.
+
+This is an implemented experimental path with committed regression coverage, **not yet runtime-validated on the console** at this checkpoint. It is not established that stale capacity metadata is necessary or sufficient to explain unplayable PS4 restores. Further testing should compare the raw record and destination superblock at the clean-unmount boundary, before the first console attachment.
+
+Future evidence acquisition should capture both the raw and volume-decrypted 64 KiB prefix (or a sector classification and explicitly selected non-sensitive records), clearly label encryption domains and hash the respective bytes separately. Store any encryption-header evidence privately; no keys or decrypted master-key headers in published reports. The Z1 proof is complete for sector classification; repeat on other formats/geometries before broadening the writer's recognized layout. The three unresolved numeric words (header 7, record 0 and 3) remain read-only observations.
 
 ### 7.2 Media event stamps
 
@@ -694,7 +762,7 @@ Operator reports a duplicate-title prompt on reattachment after an apparent succ
 
 SF8 and SF17 task directory and d0/d1 inode records have identical hashes. V4 SF1 confirms those task IDs refer to Magicka. V3 lacks later task payload bytes, so identical inode hashes cannot prove that the later PDB bytes remained identical. SF8 uses deferred release; SF17 uses eager release; SF19/SF20 succeeds without a duplicate prompt while 595 excluded regions persist. Thus stale eligibility is neither necessary nor sufficient in this observed set to explain the defect.
 
-SF19 -> SF20: inode 3 SHA identical; marker identical; complete-block bitmap transitions zero; app directory removed; prefix field and stamps change. This is evidence of namespace/application cleanup independently of an inode 3 update, not evidence that every attach performs identical cleanup.
+SF19 -> SF20: inode 3 SHA identical; marker identical; complete-block bitmap transitions zero; app directory removed; transformed prefix capacity-record bytes and stamps change. As established by the Z1 investigation (section 7.1), the prefix is not an opaque application digest. These observations do not identify the exact raw capacity words in SF19/SF20 or imply that every attach performs identical cleanup.
 
 Most promising hypothesis: stale transfer bookkeeping or internal/external application database reconciliation. LBP cross-title reference is a testable lead, not proven causality. The internal PS5 database was not acquired. Never resolve an experimental prompt by deleting the only verified copy of a title.
 
@@ -779,7 +847,7 @@ SG12–SG17 now follow SG11 directly (the former repeated batch-pressure proposa
 | SG16 | LBP to console |
 | SG17 | Reconnect and observe |
 
-Record exact prompts, actions, console firmware, title/patch version, base provenance, per-direction timing, free-space report and session boundaries. Compare PDB field-level changes, task IDs, embedded manifest bytes, prefix, stamps and inode 3 independently. Reuse SF for allocation-pressure analysis; no repeat batch workload is required. Any future targeted pressure study should be independent of SG and control eligibility, capacity and placement. Optional SG18–SG23 provide attach/restart and small-title tail controls.
+Record exact prompts, actions, console firmware, title/patch version, base provenance, per-direction timing, free-space report and session boundaries. Compare PDB field-level changes, task IDs, embedded manifest bytes, raw capacity accounting, decoded prefix, stamps and inode 3 independently. Reuse SF for allocation-pressure analysis; no repeat batch workload is required. Any future targeted pressure study should be independent of SG and control eligibility, capacity and placement. Optional SG18–SG23 provide attach/restart and small-title tail controls.
 
 Tail-specific measurements and falsification criteria are in the SG protocol; retain the complete tail at every checkpoint, even when the table marker and record array are unchanged.
 
@@ -788,7 +856,7 @@ Research questions still open:
 - Exact meaning of header word 0, unknown high bits, histogram slot zero, tail and CG0/final-CG exceptions.
 - Trigger and ordering of eager/deferred bookkeeping, partial eligibility, marker deltas and fallback policy.
 - Whether the internal PS5 filesystem shares the same reservation mechanisms.
-- Prefix field generation and media stamp semantics.
+- Cross-geometry validation of plaintext capacity-record synchronization; semantics of the header word 7 and capacity words 0/3; media stamp semantics.
 - PDB remaining field IDs, unequal-length semantics, PBM/app.crc internal layouts, task lifecycle and console database reconciliation.
 - Crash-consistent update ordering and native PS5 acceptance of driver-written changes.
 
