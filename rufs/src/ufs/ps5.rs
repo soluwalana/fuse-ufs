@@ -168,7 +168,7 @@ impl<R: Backend> Ufs<R> {
 		result
 	}
 
-	fn ps5_flush_accounting_inner(&mut self) -> IoResult<()> {
+	fn ps5_build_accounting(&mut self) -> IoResult<(u64, Vec<u8>, Superblock)> {
 		self.assert_rw()?;
 		let fragment = self.ps5_table_fragment.ok_or_else(|| err!(EIO))?;
 		let offset = fragment
@@ -226,6 +226,30 @@ impl<R: Backend> Ufs<R> {
 		sb_bytes[0x290..0x294].copy_from_slice(&next.to_le_bytes());
 		let new_sb: Superblock = Decoder::new(Cursor::new(&sb_bytes[..]), config).decode()?;
 
+		log::debug!(
+			"Sony eager checkpoint prepared: {} CGs, {events} events, marker {marker}->{next}",
+			groups.len()
+		);
+		Ok((offset, table, new_sb))
+	}
+
+	/// Build the final table and primary marker against the staged logical
+	/// filesystem, then seal them as distinct ordered worker phases.
+	pub(super) fn ps5_stage_accounting(&mut self) -> IoResult<()> {
+		if self.ps5_pending.is_empty() {
+			return Ok(());
+		}
+		let (offset, table, new_sb) = self.ps5_build_accounting()?;
+		self.file.inner_mut().stage_sony_table();
+		self.file.write_extent_at(offset, &table)?;
+		self.file.inner_mut().stage_sony_marker();
+		self.superblock = new_sb;
+		self.persist_superblock()
+	}
+
+	fn ps5_flush_accounting_inner(&mut self) -> IoResult<()> {
+		let (offset, table, new_sb) = self.ps5_build_accounting()?;
+		let next = word(&table, 8);
 		// Standard metadata and pointers first, then the derived table,
 		// then its matching primary marker (with the ordinary SB checksum).
 		// An interrupted checkpoint is detectable by fs_clean or a mismatch.
@@ -244,10 +268,6 @@ impl<R: Backend> Ufs<R> {
 		if readback != table || self.ps5_extension_marker()? != Some(u64::from(next)) {
 			return Err(err!(EIO));
 		}
-		log::debug!(
-			"Sony eager checkpoint: {} CGs, {events} events, marker {marker}->{next}",
-			groups.len()
-		);
 		Ok(())
 	}
 
