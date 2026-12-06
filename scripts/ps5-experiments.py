@@ -21,7 +21,9 @@ import tempfile
 import ps5_dedup
 
 HERE = Path(__file__).resolve().parent
-LABEL = ps5_dedup.LABEL  # One label grammar for discovery, capture, pack and unpack.
+valid_label = ps5_dedup.valid_label
+# Historical grammar is for comparison conventions only, not validation.
+LEGACY = re.compile(r'S(?:[A-H]?\d+|[A-D]1\.[0-4]|E-baseline)\Z')
 SUFFIX = '.summary.json.gz'
 
 
@@ -38,6 +40,8 @@ def label_key(label):
     if label == 'SE-baseline':
         return ('SE', 0, -1)
     match = re.fullmatch(r'(S[A-H]?)(\d+)(?:\.(\d+))?', label)
+    if match is None:
+        return (label, 0, 0)
     if match[3] is not None:
         return (match[1], int(match[2]), int(match[3]))
     return (match[1], 0, int(match[2]))
@@ -48,7 +52,12 @@ def series_label(series, group, number):
 
 
 def image_path(args, label):
-    return args.image_dir / ('ps5.img' if label == 'SE-baseline' else label.lower() + '-ps5.img')
+    if label == 'SE-baseline':
+        return args.image_dir / 'ps5.img'
+    exact = args.image_dir / (label + '-ps5.img')
+    if exact.is_file():
+        return exact
+    return args.image_dir / (label.lower() + '-ps5.img') if LEGACY.fullmatch(label) else exact
 
 
 def summary_path(args, label):
@@ -88,12 +97,14 @@ def discover(args, images):
     labels = set()
     for path in args.study_dir.glob('*' + SUFFIX):
         label = path.name[:-len(SUFFIX)]
-        if path.is_file() and LABEL.fullmatch(label):
+        if path.is_file() and valid_label(label):
             labels.add(label)
     if images:
-        for path in args.image_dir.glob('s*-ps5.img'):
-            label = path.name[:-len('-ps5.img')].upper()
-            if path.is_file() and LABEL.fullmatch(label):
+        for path in args.image_dir.glob('*-ps5.img'):
+            label = path.name[:-len('-ps5.img')]
+            if LEGACY.fullmatch(label.upper()):
+                label = label.upper()
+            if path.is_file() and valid_label(label):
                 labels.add(label)
         if image_path(args, 'SE-baseline').is_file():
             labels.add('SE-baseline')
@@ -101,6 +112,8 @@ def discover(args, images):
 
 
 def references(label, common_baseline=None):
+    if not LEGACY.fullmatch(label):
+        return [('--baseline', common_baseline)] if common_baseline and common_baseline != label else []
     series, group, number = label_key(label)
     if label == 'SE-baseline':
         return []
@@ -144,14 +157,17 @@ def device_info(source):
 
 def capture(args, states):
     pending = []
-    if args.device:
-        require(len(states) == 1, 'direct device capture requires exactly one explicit label')
+    explicit_source = args.device is not None or args.image is not None
+    if explicit_source:
+        require(len(states) == 1, 'explicit source capture requires exactly one label')
     for label in states:
         if completed(args, label):
-            require(not args.device, f'{label}: capture already exists; choose a new label')
+            require(not explicit_source, f'{label}: capture already exists; choose a new label')
             print(f'{label}: existing capture preserved', flush=True)
         else:
-            if not args.device:
+            if args.image is not None:
+                require(args.image.is_file(), f'not a regular image file: {args.image}')
+            elif not args.device:
                 require(image_path(args, label).is_file(), f'missing image: {image_path(args, label)}')
             pending.append(label)
     if not pending:
@@ -165,7 +181,7 @@ def capture(args, states):
     command(['sudo', 'mkdir', '-p', args.mountpoint])
     for label in pending:
         start = time.monotonic()
-        source = image_path(args, label)
+        source = args.image.resolve(strict=True) if args.image is not None else image_path(args, label)
         if args.device:
             source, info = device_info(args.device)
             print(f"{label}: physical device {source} — {info.get('model')}, {info['size']:,} bytes", flush=True)
@@ -264,9 +280,11 @@ def package(args, states):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action', choices=('capture', 'package', 'run', 'list'))
-    p.add_argument('states', nargs='*', help='explicit labels, e.g. SA0 SA1 SA2 SE-baseline; default discovers S0–S9, SA–SH and SE-baseline (all valid labels)')
-    p.add_argument('--device', type=Path, help='physical PS5 disk; capture one explicit state without a full image')
-    p.add_argument('--common-baseline', help='existing exact restored 256 GB baseline label, e.g. S0 or SA0')
+    p.add_argument('states', nargs='*', help="free-form state labels, e.g. P101 or 'restore test'; default discovers existing images/summaries")
+    sources = p.add_mutually_exclusive_group()
+    sources.add_argument('--device', type=Path, help='physical PS5 disk; capture one explicit state without a full image')
+    sources.add_argument('--image', type=Path, help='explicit raw PS5 disk image; capture one state without the label-based filename convention')
+    p.add_argument('--common-baseline', help='existing baseline label; historical series retain their comparison conventions')
     p.add_argument('--image-dir', type=Path, default=Path('/mnt/devdrive'))
     p.add_argument('--study-dir', type=Path, default=Path('/mnt/devdrive/sony-study'))
     p.add_argument('--mountpoint', type=Path, help='explicit mount directory required for new captures; use a unique path per concurrent capture (no default)')
@@ -282,13 +300,14 @@ def main():
     p.add_argument('--no-diff', action='store_true', help='capture independent summaries, without embedded diffs')
     args = p.parse_args()
     require(args.unknown_byte_limit >= -1, 'unknown byte limit must be -1 or nonnegative')
-    require(not args.device or (args.action == 'capture' and len(args.states) == 1), '--device requires capture and one explicit state')
-    require(not args.common_baseline or LABEL.fullmatch(args.common_baseline), 'invalid shared baseline label')
+    require(not (args.device or args.image) or (args.action == 'capture' and len(args.states) == 1), '--device/--image requires capture and one explicit state')
+    require(not args.common_baseline or valid_label(args.common_baseline), 'invalid shared baseline label')
     args.study_dir.mkdir(parents=True, exist_ok=True)
     states = args.states or discover(args, images=args.action != 'package')
-    require(states and all(LABEL.fullmatch(s) for s in states) and len(set(states)) == len(states),
-            'no states found, invalid labels, or duplicate states')
-    states = sorted(states, key=label_key)
+    require(states, 'no states found')
+    require(all(valid_label(s) for s in states), 'labels must be safe printable filename components')
+    require(len(set(states)) == len(states), 'duplicate states')
+    # Preserve explicit caller order; discovery is already sorted.
     if args.action == 'list':
         for label in states:
             print(f'{label}: image={image_path(args, label).is_file()} summary={summary_path(args, label).is_file()}')

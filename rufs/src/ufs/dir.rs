@@ -12,6 +12,11 @@ struct Header {
 	name:    [u8; UFS_MAXNAMELEN + 1],
 }
 
+enum FileCreation {
+	Normal(Option<(u32, u32)>),
+	Ps4Package,
+}
+
 impl Header {
 	fn new(inr: InodeNum, kind: InodeType, dname: &[u8]) -> Self {
 		assert!(dname.len() <= UFS_MAXNAMELEN);
@@ -302,6 +307,21 @@ fn unlink_block(
 	Ok(None)
 }
 
+// Sony initializes unused directory slots in allocated fragments as empty
+// directory records, not all-zero bytes. Never extend the inode's logical
+// size or touch another inode's fragments to create these records.
+pub(super) fn initialize_directory_padding(profile: Profile, kind: InodeType, padding: &mut [u8]) {
+	if profile == Profile::Ps5 &&
+		kind == InodeType::Directory &&
+		padding.len().is_multiple_of(DIRBLKSIZE)
+	{
+		for chunk in padding.as_chunks_mut::<DIRBLKSIZE>().0 {
+			chunk.fill(0);
+			chunk[4..6].copy_from_slice(&(DIRBLKSIZE as u16).to_le_bytes());
+		}
+	}
+}
+
 fn newdir(dinr: InodeNum, inr: InodeNum, config: Config) -> IoResult<[u8; DIRBLKSIZE]> {
 	let mut block = [0u8; DIRBLKSIZE];
 	let mut file = Decoder::new(Cursor::new(&mut block as &mut [u8]), config);
@@ -316,6 +336,89 @@ fn newdir(dinr: InodeNum, inr: InodeNum, config: Config) -> IoResult<[u8; DIRBLK
 }
 
 impl<R: Backend> Ufs<R> {
+	/// Read a native directory entry's type byte, without normalizing Sony's
+	/// observed 0x88 package marker into the POSIX regular-file type.
+	pub fn ps5_dirent_type(&mut self, parent: InodeNum, name: &[u8]) -> IoResult<u8> {
+		if self.profile != Profile::Ps5 {
+			return Err(err!(EOPNOTSUPP));
+		}
+		self.ps5_dirent_type_inner(parent, name, None)
+	}
+
+	/// Update only the observed regular/package type marker, not the inode,
+	/// link count, record length, name, or any unrelated directory entry.
+	pub fn ps5_set_dirent_type(
+		&mut self,
+		parent: InodeNum,
+		name: &[u8],
+		value: u8,
+	) -> IoResult<()> {
+		if self.profile != Profile::Ps5 || !matches!(value, 0x08 | 0x88) {
+			return Err(err!(EINVAL));
+		}
+		self.mutation("sony-dirent-type", |fs| {
+			fs.ps5_dirent_type_inner(parent, name, Some(value))
+				.map(|_| ())
+		})
+	}
+
+	fn ps5_dirent_type_inner(
+		&mut self,
+		parent: InodeNum,
+		name: &[u8],
+		value: Option<u8>,
+	) -> IoResult<u8> {
+		check_name_is_legal(name, false)?;
+		if value.is_some() {
+			self.assert_rw()?;
+		}
+		let ino = self.read_inode(parent)?;
+		ino.assert_dir()?;
+		self.dir_check_size(parent, &ino)?;
+		let mut block = [0; DIRBLKSIZE];
+		for pos in (0..ino.size).step_by(DIRBLKSIZE) {
+			if self.dir_read_chunk(parent, &ino, pos, &mut block)? != DIRBLKSIZE {
+				return Err(err!(EIO));
+			}
+			let mut file = Decoder::new(Cursor::new(&block[..]), self.file.config());
+			while let Some(hdr) = {
+				let off = file.pos()?;
+				Header::parse(&mut file, DIRBLKSIZE as u64)?.map(|hdr| (off, hdr))
+			} {
+				let (off, hdr) = hdr;
+				if hdr.inr.get() == 0 || hdr.name() != name {
+					continue;
+				}
+				if let Some(value) = value {
+					let child = self.read_inode(hdr.inr)?;
+					if child.kind() != InodeType::RegularFile ||
+						!matches!(hdr.dtype, 0x08 | 0x88) ||
+						(value == 0x88 && child.flags & 0x6000_0000 != 0x6000_0000)
+					{
+						return Err(err!(EINVAL));
+					}
+					if value != hdr.dtype {
+						block[off as usize + 6] = value;
+						self.inode_write(parent, pos, &block)?;
+					}
+				}
+				return Ok(hdr.dtype);
+			}
+		}
+		Err(err!(ENOENT))
+	}
+
+	fn native_link_type(&mut self, inr: InodeNum, kind: InodeType) -> IoResult<u8> {
+		if self.profile == Profile::Ps5 &&
+			kind == InodeType::RegularFile &&
+			self.read_inode(inr)?.flags & 0x6000_0000 == 0x6000_0000
+		{
+			Ok(0x88)
+		} else {
+			Ok(dtype_of(kind))
+		}
+	}
+
 	/// Find a file named `name` in the directory referenced by `pinr`.
 	///
 	/// `name` is compared as `as_encoded_bytes()`. On non-Unix targets that is
@@ -473,6 +576,7 @@ impl<R: Backend> Ufs<R> {
 		// Directory entries must not reference an uncommitted inode.
 		self.ordering_barrier()?;
 		let mut entry = Header::new(inr, kind, name.as_encoded_bytes());
+		entry.dtype = self.native_link_type(inr, kind)?;
 
 		let mut block = [0u8; DIRBLKSIZE];
 		let mut pos = 0;
@@ -532,7 +636,7 @@ impl<R: Backend> Ufs<R> {
 						return Err(err!(EIO));
 					}
 					hdr.inr = new;
-					hdr.dtype = dtype_of(kind);
+					hdr.dtype = self.native_link_type(new, kind)?;
 					file.seek(off)?;
 					hdr.write(&mut file)?;
 					self.inode_write(dinr, pos, &block)?;
@@ -794,8 +898,46 @@ impl<R: Backend> Ufs<R> {
 		uid: u32,
 		gid: u32,
 	) -> IoResult<InodeAttr> {
+		self.mknod_identity(dinr, name, kind, perm, (uid, gid), None)
+	}
+
+	/// Experimental exact inode creation. No relocation of an existing inode.
+	pub fn mknod_identity(
+		&mut self,
+		dinr: InodeNum,
+		name: &OsStr,
+		kind: InodeType,
+		perm: u16,
+		owner: (u32, u32),
+		identity: Option<(u32, u32)>,
+	) -> IoResult<InodeAttr> {
+		if identity.is_some() && kind != InodeType::RegularFile {
+			return Err(err!(EINVAL));
+		}
 		self.mutation("mknod", |fs| {
-			fs.mknod_inner(dinr, name, kind, perm, uid, gid)
+			fs.mknod_inner(dinr, name, kind, perm, owner, FileCreation::Normal(identity))
+		})
+	}
+
+	/// The portable package-create hint is supported only on Sony writable mounts.
+	pub fn ps4_package_creation_supported(&self) -> bool {
+		self.profile == Profile::Ps5 && self.allocator == Allocator::Sony && self.write_enabled()
+	}
+
+	/// Create a new PS4 package with a destination-selected inode identity.
+	/// Set the native allocation class before inode and dirent creation.
+	pub fn mknod_ps4_package(
+		&mut self,
+		dinr: InodeNum,
+		name: &OsStr,
+		perm: u16,
+		owner: (u32, u32),
+	) -> IoResult<InodeAttr> {
+		if self.profile != Profile::Ps5 || self.allocator != Allocator::Sony {
+			return Err(err!(EOPNOTSUPP));
+		}
+		self.mutation("mknod-ps4-package", |fs| {
+			fs.mknod_inner(dinr, name, InodeType::RegularFile, perm, owner, FileCreation::Ps4Package)
 		})
 	}
 
@@ -805,13 +947,21 @@ impl<R: Backend> Ufs<R> {
 		name: &OsStr,
 		kind: InodeType,
 		perm: u16,
-		uid: u32,
-		gid: u32,
+		owner: (u32, u32),
+		creation: FileCreation,
 	) -> IoResult<InodeAttr> {
 		self.assert_rw()?;
 		self.dir_require_absent(dinr, name)?;
+		let (uid, gid) = owner;
 		let mut ino = Inode::new(kind, perm, uid, gid, self.superblock.bsize as u32);
-		let inr = self.inode_alloc(&mut ino)?;
+		let identity = match creation {
+			FileCreation::Normal(identity) => identity,
+			FileCreation::Ps4Package => {
+				ino.flags = 0x6000_0000;
+				None
+			}
+		};
+		let inr = self.inode_alloc_identity(&mut ino, identity)?;
 		if let Err(e) = self.inherit_creation_acl(dinr, inr) {
 			return self.rollback_new_inode(inr, 1, e);
 		}
@@ -829,7 +979,21 @@ impl<R: Backend> Ufs<R> {
 		uid: u32,
 		gid: u32,
 	) -> IoResult<InodeAttr> {
-		self.mutation("mkdir", |fs| fs.mkdir_inner(dinr, name, perm, uid, gid))
+		self.mkdir_identity(dinr, name, perm, uid, gid, None)
+	}
+
+	pub fn mkdir_identity(
+		&mut self,
+		dinr: InodeNum,
+		name: &OsStr,
+		perm: u16,
+		uid: u32,
+		gid: u32,
+		identity: Option<(u32, u32)>,
+	) -> IoResult<InodeAttr> {
+		self.mutation("mkdir", |fs| {
+			fs.mkdir_inner(dinr, name, perm, uid, gid, identity)
+		})
 	}
 
 	fn mkdir_inner(
@@ -839,6 +1003,7 @@ impl<R: Backend> Ufs<R> {
 		perm: u16,
 		uid: u32,
 		gid: u32,
+		identity: Option<(u32, u32)>,
 	) -> IoResult<InodeAttr> {
 		self.assert_rw()?;
 		self.dir_require_absent(dinr, name)?;
@@ -852,7 +1017,7 @@ impl<R: Backend> Ufs<R> {
 			gid,
 			self.superblock.bsize as u32,
 		);
-		let inr = self.inode_alloc(&mut ino)?;
+		let inr = self.inode_alloc_identity(&mut ino, identity)?;
 		let block = newdir(dinr, inr, self.file.config())?;
 		if let Err(e) = self.inode_write(inr, 0, &block) {
 			return self.rollback_new_inode(inr, 1, e);
@@ -885,6 +1050,25 @@ mod t {
 
 	fn reclen_at(block: &[u8], pos: usize) -> u16 {
 		u16::from_le_bytes([block[pos + 4], block[pos + 5]])
+	}
+
+	#[test]
+	fn sony_directory_padding_initializes_only_unused_slots() {
+		let mut fragment = [0u8; 8192];
+		fragment[..DIRBLKSIZE].fill(0x5a);
+		initialize_directory_padding(
+			Profile::Ps5,
+			InodeType::Directory,
+			&mut fragment[DIRBLKSIZE..],
+		);
+		assert_eq!(fragment[..DIRBLKSIZE], [0x5a; DIRBLKSIZE]);
+		for chunk in fragment[DIRBLKSIZE..].as_chunks::<DIRBLKSIZE>().0 {
+			assert_eq!(&chunk[..8], &[0, 0, 0, 0, 0, 2, 0, 0]);
+			assert!(chunk[8..].iter().all(|&b| b == 0));
+		}
+		let mut regular = [0u8; DIRBLKSIZE];
+		initialize_directory_padding(Profile::Ps5, InodeType::RegularFile, &mut regular);
+		assert_eq!(regular, [0; DIRBLKSIZE]);
 	}
 
 	#[test]

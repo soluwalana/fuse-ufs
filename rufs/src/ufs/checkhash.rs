@@ -72,6 +72,22 @@ impl<R: Backend> Ufs<R> {
 		self.superblock.flags & FS_METACKHASH != 0 && self.superblock.metackhash & mask != 0
 	}
 
+	pub(super) fn verify_superblock_buffer(bytes: &[u8], sb: &Superblock) -> IoResult<()> {
+		if sb.flags & FS_METACKHASH != 0 && sb.metackhash & CK_SUPERBLOCK != 0 {
+			let len = usize::try_from(sb.sbsize).map_err(|_| err!(EIO))?;
+			if !(1376..=SBLOCKSIZE).contains(&len) {
+				return Err(err!(EIO));
+			}
+			verify(
+				bytes.get(..len).ok_or_else(|| err!(EIO))?,
+				SB_HASH_OFFSET,
+				sb.ckhash,
+			)?;
+		}
+		Ok(())
+	}
+
+	#[cfg(test)]
 	pub(super) fn verify_superblock_hash(&mut self, addr: u64, sb: &Superblock) -> IoResult<()> {
 		if sb.flags & FS_METACKHASH != 0 && sb.metackhash & CK_SUPERBLOCK != 0 {
 			let len = usize::try_from(sb.sbsize).map_err(|_| err!(EIO))?;
@@ -80,7 +96,7 @@ impl<R: Backend> Ufs<R> {
 			}
 			let mut bytes = vec![0; len];
 			self.file.read_at(addr, &mut bytes)?;
-			verify(&bytes, SB_HASH_OFFSET, sb.ckhash)?;
+			Self::verify_superblock_buffer(&bytes, sb)?;
 		}
 		Ok(())
 	}
@@ -93,11 +109,23 @@ impl<R: Backend> Ufs<R> {
 		Ok(len)
 	}
 
+	pub(super) fn verify_cg_buffer(&self, bytes: &[u8], cg: &CylGroup) -> IoResult<()> {
+		if self.checksummed(CK_CYLGRP) {
+			verify(
+				bytes.get(..self.cg_hash_len()?).ok_or_else(|| err!(EIO))?,
+				CG_HASH_OFFSET,
+				cg.ckhash,
+			)?;
+		}
+		Ok(())
+	}
+
+	#[cfg(test)]
 	pub(super) fn verify_cg_hash(&mut self, idx: u64, cg: &CylGroup) -> IoResult<()> {
 		if self.checksummed(CK_CYLGRP) {
 			let mut bytes = vec![0; self.cg_hash_len()?];
 			self.file.read_at(self.cg_addr(idx), &mut bytes)?;
-			verify(&bytes, CG_HASH_OFFSET, cg.ckhash)?;
+			self.verify_cg_buffer(&bytes, cg)?;
 		}
 		Ok(())
 	}

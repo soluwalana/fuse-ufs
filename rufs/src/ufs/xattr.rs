@@ -681,13 +681,18 @@ mod t {
 				d.encode_at(sb.ino_to_fso(inr), &ino).unwrap();
 			}
 			let mut ufs = Ufs {
-				profile:    Profile::Ufs2,
+				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
-				ps5_pending: Default::default(),
-				session:    Default::default(),
-				pins:       Default::default(),
-				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-				superblock: sb,
+				ps5_pending:        Default::default(),
+				session:            Default::default(),
+				pins:               Default::default(),
+				file:               Decoder::new(
+					BlockReader::new(Cursor::new(img), fs, true),
+					config,
+				),
+				superblock:         sb,
 			};
 			let access = OsStr::new("system.posix_acl_access");
 			let default = OsStr::new("system.posix_acl_default");
@@ -797,16 +802,18 @@ mod t {
 				.unwrap();
 		}
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(
 				BlockReader::new(Cursor::new(img), fs, true),
 				Config::little(),
 			),
-			superblock: sb,
+			superblock:         sb,
 		};
 		let inr = InodeNum::ROOT;
 		let name = OsStr::new("user.foo");

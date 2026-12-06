@@ -1,11 +1,205 @@
-use super::*;
+use super::{balloc::AllocationClass, *};
+
+impl<R: Backend> Ufs<R> {
+	fn package_class(&self, ino: &Inode, indirect: bool) -> AllocationClass {
+		if self.profile == Profile::Ps5 &&
+			ino.kind() == InodeType::RegularFile &&
+			ino.flags & 0x6000_0000 == 0x6000_0000
+		{
+			if indirect {
+				AllocationClass::Ps4Indirect
+			} else {
+				AllocationClass::Ps4Payload
+			}
+		} else {
+			AllocationClass::Any
+		}
+	}
+
+	fn sony_ps5_package(&self, inr: InodeNum, ino: &Inode) -> bool {
+		self.allocator == Allocator::Sony &&
+			self.profile == Profile::Ps5 &&
+			ino.kind() == InodeType::RegularFile &&
+			self.sony_ps5_packages.get(&inr) == Some(&ino.gen)
+	}
+
+	fn sony_package(&self, inr: InodeNum, ino: &Inode) -> bool {
+		self.allocator == Allocator::Sony &&
+			(self.package_class(ino, false) == AllocationClass::Ps4Payload ||
+				self.sony_ps5_package(inr, ino))
+	}
+
+	fn payload_previous(&mut self, inr: InodeNum, ino: &Inode, lbn: u64) -> IoResult<Option<u64>> {
+		if !self.sony_package(inr, ino) || lbn == 0 {
+			return Ok(None);
+		}
+		Ok(self
+			.inode_resolve_block(inr, ino, lbn - 1)?
+			.map(NonZeroU64::get))
+	}
+
+	fn alloc_inode_data(
+		&mut self,
+		inr: InodeNum,
+		ino: &Inode,
+		lbn: u64,
+		size: u64,
+	) -> IoResult<(NonZeroU64, u64)> {
+		let class = self.package_class(ino, false);
+		if self.sony_package(inr, ino) {
+			let previous = self.payload_previous(inr, ino, lbn)?;
+			if let Some(candidate) =
+				self.sony_package_candidate(
+					previous,
+					1,
+					self.sony_ps5_package(inr, ino),
+					inr.get64() / self.superblock.ipg as u64,
+				)?
+			{
+				match self.blk_alloc_class(size, candidate) {
+					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
+					result => return result,
+				}
+			}
+			log::debug!("Sony aligned payload preference exhausted; using baseline policy");
+		}
+		match self.blk_alloc_class(size, class) {
+			Err(e) if class != AllocationClass::Any && e.raw_os_error() == Some(libc::ENOSPC) => {
+				log::debug!("PS4 data placement preference exhausted; using ordinary allocation");
+				self.blk_alloc(size)
+			}
+			result => result,
+		}
+	}
+
+	fn alloc_inode_run(
+		&mut self,
+		inr: InodeNum,
+		ino: &Inode,
+		previous: Option<u64>,
+		count: usize,
+	) -> IoResult<(NonZeroU64, usize)> {
+		let class = self.package_class(ino, false);
+		if self.sony_package(inr, ino) {
+			if let Some(candidate) =
+				self.sony_package_candidate(
+					previous,
+					count,
+					self.sony_ps5_package(inr, ino),
+					inr.get64() / self.superblock.ipg as u64,
+				)?
+			{
+				match self.blk_alloc_run_class(count, candidate) {
+					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
+					result => return result,
+				}
+			}
+			log::debug!("Sony aligned payload run preference exhausted; using baseline policy");
+		}
+		match self.blk_alloc_run_class(count, class) {
+			Err(e) if class != AllocationClass::Any && e.raw_os_error() == Some(libc::ENOSPC) => {
+				log::debug!("PS4 data placement preference exhausted; using ordinary allocation");
+				self.blk_alloc_run(count)
+			}
+			result => result,
+		}
+	}
+
+	fn alloc_inode_table(
+		&mut self,
+		inr: InodeNum,
+		ino: &Inode,
+		persist: bool,
+	) -> IoResult<NonZeroU64> {
+		let class = self.package_class(ino, true);
+		if self.sony_package(inr, ino) {
+			let preferred = match &ino.data {
+				InodeData::Blocks(blocks) => {
+					blocks
+						.indirect
+						.iter()
+						.find(|&&p| p > 0)
+						.map(|&p| p as u64 / self.superblock.fpg as u64)
+				}
+				_ => None,
+			};
+			// Native PS4 package roots begin in the inode's home CG. Once
+			// allocated, retain the existing indirect-root locality policy.
+			let preferred = preferred.or_else(|| {
+				(class == AllocationClass::Ps4Indirect)
+					.then(|| inr.get64() / self.superblock.ipg as u64)
+			});
+			if let Some(group) = preferred {
+				match self.blk_alloc_full_class(persist, AllocationClass::SonyTableGroup(group)) {
+					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
+					result => return result,
+				}
+			}
+			match self.blk_alloc_full_class(persist, AllocationClass::SonyTableAny) {
+				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
+				result => return result,
+			}
+			if let Some(group) = preferred {
+				match self.blk_alloc_full_class(persist, AllocationClass::SonyTableFallback(group))
+				{
+					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
+					result => return result,
+				}
+			}
+			log::debug!("Sony indirect locality preference exhausted; using baseline policy");
+		}
+		if class == AllocationClass::Any && persist {
+			return self.blk_alloc_full();
+		}
+		match self.blk_alloc_full_class(persist, class) {
+			Err(e) if class != AllocationClass::Any && e.raw_os_error() == Some(libc::ENOSPC) => {
+				log::debug!(
+					"PS4 indirect placement preference exhausted; using ordinary allocation"
+				);
+				self.blk_alloc_full_inner(persist)
+			}
+			result => result,
+		}
+	}
+}
+
 use crate::{err, InodeNum};
 
 const STAT_BLKSIZE: u64 = 512;
 const INODE_GEN_OFFSET: usize = 80;
 
+// Complete 64 KiB blocks only; region zero is reserved for metadata.
+fn ps4_home_score(bitmap: &[u8]) -> (usize, usize) {
+	const REGION: usize = 2048;
+	let split = bitmap.len().min(REGION);
+	let tables = bitmap[..split].iter().filter(|&&b| b == 0xff).count();
+	let regions = bitmap[split..]
+		.as_chunks::<REGION>()
+		.0
+		.iter()
+		.filter(|region| region.iter().all(|&b| b == 0xff))
+		.count();
+	(regions, tables)
+}
+
+#[cfg(test)]
+#[test]
+fn portable_ps4_home_score_requires_full_aligned_regions() {
+	let mut bitmap = vec![0xff; 3 * 2048 + 16];
+	bitmap[2048] = 0;
+	assert_eq!(ps4_home_score(&bitmap), (1, 2048));
+	bitmap[..2048].fill(0);
+	assert_eq!(ps4_home_score(&bitmap), (1, 0));
+	assert_eq!(ps4_home_score(&bitmap[..100]), (0, 0));
+}
+
 impl<R: Backend> Ufs<R> {
-	fn inode_setup(&mut self, inr: InodeNum, ino: &mut Inode) -> IoResult<()> {
+	fn inode_setup(
+		&mut self,
+		inr: InodeNum,
+		ino: &mut Inode,
+		generation: Option<u32>,
+	) -> IoResult<()> {
 		log::trace!("inode_setup({inr});");
 		let inp = self.superblock.ino_to_fso(inr);
 		let old_nlink: u16 = self.file.decode_at(inp + 2)?;
@@ -21,7 +215,7 @@ impl<R: Backend> Ufs<R> {
 		assert_eq!(ino.nlink, 0);
 
 		// Generation zero is reserved; wrap safely without repeating the old value.
-		ino.gen = old_gen.wrapping_add(1).max(1);
+		ino.gen = generation.unwrap_or_else(|| old_gen.wrapping_add(1).max(1));
 		ino.nlink = 1;
 		self.write_inode(inr, ino)?;
 		self.file.seek(0)?;
@@ -90,8 +284,71 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
+	// Portable PS4 package home selection. Prefer a nonzero CG with
+	// wholly free aligned payload regions and space for indirect tables.
+	// Read the actual fragment bitmap, not the deferred Sony masks.
+	// A first-fit inode in CG0 is not native-like package placement.
+	fn ps4_inode_group_order(&mut self) -> IoResult<Vec<u64>> {
+		const REGION: usize = 2048;
+		let ncg = u64::from(self.superblock.ncg);
+		let fpg = self.superblock.fpg as u64;
+		let bs = self.superblock.bsize as u64;
+		if self.superblock.frag != 8 || bs != 65536 || fpg != 26 * REGION as u64 * 8 {
+			return Err(err!(EINVAL));
+		}
+		let mut choices = Vec::new();
+		let mut fallback = Vec::new();
+		for group in (1..ncg).chain(0..1.min(ncg)) {
+			let cgo = self.cg_addr(group);
+			let cg: CylGroup = self.file.decode_at(cgo)?;
+			let ndblk = u64::from(cg.ndblk);
+			if cg.magic != CG_MAGIC ||
+				u64::from(cg.cgx) != group ||
+				ndblk > fpg ||
+				u64::from(cg.freeoff) + ndblk.div_ceil(8) > bs
+			{
+				return Err(err!(EIO));
+			}
+			if cg.cs.nifree <= 0 {
+				continue;
+			}
+			fallback.push(group);
+			if cg.cs.nbfree <= 0 {
+				continue;
+			}
+			let mut bitmap = vec![0u8; (ndblk / 8) as usize];
+			self.file.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
+			let (regions, tables) = ps4_home_score(&bitmap);
+			if regions != 0 && tables != 0 {
+				choices.push((group == 0, std::cmp::Reverse(regions), group));
+			}
+		}
+		choices.sort_unstable();
+		let mut order: Vec<_> = choices.into_iter().map(|(_, _, group)| group).collect();
+		for group in fallback {
+			if !order.contains(&group) {
+				order.push(group);
+			}
+		}
+		Ok(order)
+	}
+
 	pub(super) fn inode_alloc(&mut self, ino: &mut Inode) -> IoResult<InodeNum> {
+		self.inode_alloc_identity(ino, None)
+	}
+
+	// Exact allocation is deliberately opt-in, never a fallback hint.
+	pub(super) fn inode_alloc_identity(
+		&mut self,
+		ino: &mut Inode,
+		requested: Option<(u32, u32)>,
+	) -> IoResult<InodeNum> {
 		self.assert_rw()?;
+		if let Some((number, generation)) = requested {
+			if self.profile != Profile::Ps5 || number <= 3 || generation == 0 {
+				return Err(err!(EINVAL));
+			}
+		}
 		let ipg = u64::from(self.superblock.ipg);
 		let inopb = u64::from(self.superblock.inopb);
 		let bs = self.superblock.bsize as u64;
@@ -103,7 +360,20 @@ impl<R: Backend> Ufs<R> {
 		{
 			return Err(err!(EIO));
 		}
-		for cgi in 0..u64::from(self.superblock.ncg) {
+		let groups = if let Some((number, _)) = requested {
+			let cgi = u64::from(number) / ipg;
+			if cgi >= u64::from(self.superblock.ncg) {
+				return Err(err!(EINVAL));
+			}
+			vec![cgi]
+		} else if self.allocator == Allocator::Sony &&
+			self.package_class(ino, false) == AllocationClass::Ps4Payload
+		{
+			self.ps4_inode_group_order()?
+		} else {
+			(0..u64::from(self.superblock.ncg)).collect()
+		};
+		for cgi in groups {
 			let cga = self.cg_addr(cgi);
 			let mut cg: CylGroup = self.file.decode_at(cga)?;
 			let header_end = self.file.pos()? - cga;
@@ -121,6 +391,9 @@ impl<R: Backend> Ufs<R> {
 				return Err(err!(EIO));
 			}
 			if cg.cs.nifree <= 0 {
+				if requested.is_some() {
+					return Err(err!(ENOSPC));
+				}
 				continue;
 			}
 
@@ -128,10 +401,22 @@ impl<R: Backend> Ufs<R> {
 			let mut bitmap = vec![0u8; (ipg / 8) as usize];
 			self.file.read_at(off, &mut bitmap)?;
 			for (i, &byte) in bitmap.iter().enumerate() {
-				if byte == 0xff {
-					continue;
-				}
-				let j = byte.trailing_ones();
+				let j = if let Some((number, _)) = requested {
+					let local = u64::from(number) % ipg;
+					if i as u64 != local / 8 {
+						continue;
+					}
+					let bit = (local % 8) as u32;
+					if byte & (1u8 << bit) != 0 {
+						return Err(err!(EEXIST));
+					}
+					bit
+				} else {
+					if byte == 0xff {
+						continue;
+					}
+					byte.trailing_ones()
+				};
 				let local = i as u64 * 8 + u64::from(j);
 				let number = u32::try_from(cgi * ipg + local).map_err(|_| err!(EIO))?;
 				if number < InodeNum::ROOT.get() {
@@ -146,8 +431,13 @@ impl<R: Backend> Ufs<R> {
 				let directory = ino.kind() == InodeType::Directory;
 				let (ndir, total_ndir) = self.directory_count_delta(&cg, i32::from(directory))?;
 				self.inode_init_through(cgi, &mut cg, &bitmap, local)?;
+				if requested.is_none() && self.allocator == Allocator::Sony &&
+					self.package_class(ino, false) == AllocationClass::Ps4Payload
+				{
+					log::debug!("Sony PS4 portable inode {inr} selected home CG{cgi}");
+				}
 				log::trace!("inode_alloc(): {inr}");
-				self.inode_setup(inr, ino)?;
+				self.inode_setup(inr, ino, requested.map(|(_, generation)| generation))?;
 				self.ordering_barrier()?;
 				self.file.encode_at(off + i as u64, &(byte | (1 << j)))?;
 				cg.cs.nifree -= 1;
@@ -463,14 +753,16 @@ impl<R: Backend> Ufs<R> {
 			let extra = (new_alloc - old_alloc) / STAT_BLKSIZE;
 			let new_blocks = ino.blocks.checked_add(extra).ok_or_else(|| err!(EIO))?;
 			if new_alloc == old_alloc || self.blk_expand_fragments(old_bno, old_alloc, new_alloc)? {
-				self.file
-					.write_at(old_bno * fs + used, &vec![0; (new_alloc - used) as usize])?;
+				let mut padding = vec![0; (new_alloc - used) as usize];
+				super::dir::initialize_directory_padding(self.profile, ino.kind(), &mut padding);
+				self.file.write_at(old_bno * fs + used, &padding)?;
 			} else {
 				// Copy only the live bytes; never read adjacent fragments.
 				let mut data = vec![0; new_alloc as usize];
+				super::dir::initialize_directory_padding(self.profile, ino.kind(), &mut data[used as usize..]);
 				self.file
 					.read_at(old_bno * fs, &mut data[..used as usize])?;
-				let (new_block, _) = self.blk_alloc(new_alloc)?;
+				let (new_block, _) = self.alloc_inode_data(inr, ino, lbn, new_alloc)?;
 				self.file.write_at(new_block.get() * fs, &data)?;
 				let InodeData::Blocks(blocks) = &mut ino.data else {
 					return Err(err!(EIO));
@@ -578,10 +870,9 @@ impl<R: Backend> Ufs<R> {
 				bs
 			};
 			if new_alloc > used {
-				self.file.write_at(
-					bno.get() * fs + used,
-					&vec![0u8; (new_alloc - used) as usize],
-				)?;
+				let mut padding = vec![0; (new_alloc - used) as usize];
+				super::dir::initialize_directory_padding(self.profile, ino.kind(), &mut padding);
+				self.file.write_at(bno.get() * fs + used, &padding)?;
 			}
 			if new_alloc < old_alloc {
 				self.plan_free_block(
@@ -713,7 +1004,7 @@ impl<R: Backend> Ufs<R> {
 		// The reservation vector contains only detached extents. Ordinary
 		// ENOSPC is reversible; an unexpected allocator error may have
 		// changed metadata, so stop writes rather than guess at ownership.
-		let (block, block_size) = match self.blk_alloc(size) {
+		let (block, block_size) = match self.alloc_inode_data(inr, ino, blkidx, size) {
 			Ok(extent) => extent,
 			Err(e) => {
 				if e.raw_os_error() != Some(libc::ENOSPC) {
@@ -724,7 +1015,7 @@ impl<R: Backend> Ufs<R> {
 		};
 		let mut allocated = vec![(block.get(), block_size)];
 		for _ in 0..missing {
-			match self.blk_alloc_full() {
+			match self.alloc_inode_table(inr, ino, true) {
 				Ok(ptr) => allocated.push((ptr.get(), bs)),
 				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
 					for &(bno, len) in allocated.iter().rev() {
@@ -845,8 +1136,9 @@ impl<R: Backend> Ufs<R> {
 		let mut pointers = Vec::with_capacity(holes * 8);
 		let result = (|| -> IoResult<usize> {
 			let mut done = 0;
+			let mut previous = self.payload_previous(inr, ino, blkidx)?;
 			while done < holes {
-				let (block, run) = match self.blk_alloc_run(holes - done) {
+				let (block, run) = match self.alloc_inode_run(inr, ino, previous, holes - done) {
 					Ok((block, run)) => (block.get(), run),
 					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
 					Err(e) => return Err(e),
@@ -862,6 +1154,7 @@ impl<R: Backend> Ufs<R> {
 					};
 					pointers.extend_from_slice(&raw);
 				}
+				previous = Some(block + (run as u64 - 1) * (bs as u64 / fs));
 				done += run;
 			}
 			if pointers.is_empty() {
@@ -953,13 +1246,14 @@ impl<R: Backend> Ufs<R> {
 			.checked_add((count + missing) as u64 * bs as u64 / STAT_BLKSIZE)
 			.ok_or_else(|| err!(EIO))?;
 		let little = matches!(self.file.config(), Config::Little(_));
+		let mut previous = self.payload_previous(inr, &ino, offset / bs as u64)?;
 		self.file.inner_mut().stage_prepare()?;
 
 		// Reserve the missing path before allocating data. Nothing in this
 		// vector is reachable yet; on ENOSPC return only these reservations.
 		let mut detached = Vec::with_capacity(missing);
 		for _ in 0..missing {
-			match self.blk_alloc_full_inner(false) {
+			match self.alloc_inode_table(inr, &ino, false) {
 				Ok(ptr) => detached.push(ptr.get()),
 				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
 					self.rollback_detached_tables(&detached, bs as u64)?;
@@ -972,7 +1266,7 @@ impl<R: Backend> Ufs<R> {
 		let mut pointers = Vec::with_capacity(count * 8);
 		let mut done = 0;
 		while done < count {
-			let (block, run) = match self.blk_alloc_run(count - done) {
+			let (block, run) = match self.alloc_inode_run(inr, &ino, previous, count - done) {
 				Ok((block, run)) => (block.get(), run),
 				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
 				Err(e) => return Err(e),
@@ -988,6 +1282,7 @@ impl<R: Backend> Ufs<R> {
 				};
 				pointers.extend_from_slice(&raw);
 			}
+			previous = Some(block + (run as u64 - 1) * (bs as u64 / fs));
 			done += run;
 		}
 		if pointers.is_empty() {
@@ -1091,16 +1386,18 @@ fn pointer_block_bulk_io_preserves_layout() {
 		let bno = 64u64;
 		let start = bno as usize * fs;
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(
 				BlockReader::new(Cursor::new(vec![0xa5; start + bs + fs]), fs, true),
 				config,
 			),
-			superblock: sb,
+			superblock:         sb,
 		};
 		let pointers: Vec<u64> = (0..bs / 8)
 			.map(|i| 0x0102030405060708u64 + i as u64)
@@ -1157,16 +1454,18 @@ fn indirect_allocation_accounting_persists() {
 			.unwrap();
 	}
 	let mut ufs = Ufs {
-		profile:    Profile::Ufs2,
+		profile:            Profile::Ufs2,
+		allocator:          Allocator::Default,
+		sony_ps5_packages:  Default::default(),
 		ps5_table_fragment: None,
-		ps5_pending: Default::default(),
-		session:    Default::default(),
-		pins:       Default::default(),
-		file:       Decoder::new(
+		ps5_pending:        Default::default(),
+		session:            Default::default(),
+		pins:               Default::default(),
+		file:               Decoder::new(
 			BlockReader::new(Cursor::new(img), fs, true),
 			Config::little(),
 		),
-		superblock: sb,
+		superblock:         sb,
 	};
 
 	let (single, double, triple, _) = ufs.inode_data_zones();
@@ -1241,16 +1540,18 @@ fn fragment_growth_relocation_and_reclamation() {
 	// Stale on-disk contents must never become visible when files grow.
 	img[(64 * fs) as usize..(96 * fs) as usize].fill(0xa5);
 	let mut ufs = Ufs {
-		profile:    Profile::Ufs2,
+		profile:            Profile::Ufs2,
+		allocator:          Allocator::Default,
+		sony_ps5_packages:  Default::default(),
 		ps5_table_fragment: None,
-		ps5_pending: Default::default(),
-		session:    Default::default(),
-		pins:       Default::default(),
-		file:       Decoder::new(
+		ps5_pending:        Default::default(),
+		session:            Default::default(),
+		pins:               Default::default(),
+		file:               Decoder::new(
 			BlockReader::new(Cursor::new(img), fs as usize, true),
 			Config::little(),
 		),
-		superblock: sb,
+		superblock:         sb,
 	};
 
 	let check = |ufs: &mut Ufs<Cursor<Vec<u8>>>, inr, blocks, bno| {
@@ -1360,16 +1661,18 @@ fn unlink_reclaims_data_and_external_attributes() {
 			d.encode_at(bitmap_off + bno / 8, &0xffu8).unwrap();
 		}
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(
 				BlockReader::new(Cursor::new(img), fs as usize, true),
 				config,
 			),
-			superblock: sb,
+			superblock:         sb,
 		};
 
 		ufs.inode_write(inr, 0, b"first").unwrap();
@@ -1452,13 +1755,15 @@ fn truncate_sparse_indirect_boundaries() {
 				.unwrap();
 		}
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-			superblock: sb,
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock:         sb,
 		};
 
 		let (single, double, triple, _) = ufs.inode_data_zones();
@@ -1560,13 +1865,15 @@ fn sparse_growth_and_hole_writes_preserve_zeroes() {
 		// Fill free data with nonzero bytes to catch accidental disclosure.
 		img[64 * fs..].fill(0xa5);
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-			superblock: sb,
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock:         sb,
 		};
 
 		let (single, double, triple, limit) = ufs.inode_data_zones();
@@ -1688,16 +1995,18 @@ mod lazy_inode_tests {
 		d.write_at(bitmap, &[0xff; 16]).unwrap();
 		(
 			Ufs {
-				profile:    Profile::Ufs2,
+				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
-				ps5_pending: Default::default(),
-				session:    Default::default(),
-				pins:       Default::default(),
-				file:       Decoder::new(
+				ps5_pending:        Default::default(),
+				session:            Default::default(),
+				pins:               Default::default(),
+				file:               Decoder::new(
 					BlockReader::new(Cursor::new(img), fs as usize, true),
 					config,
 				),
-				superblock: sb,
+				superblock:         sb,
 			},
 			cgo,
 			table,
@@ -1783,6 +2092,31 @@ mod lazy_inode_tests {
 			assert!(data.iter().all(|&b| b == 0xa5));
 		}
 	}
+	#[test]
+	fn exact_sony_inode_allocation_rejects_conflicts_and_preserves_generation() {
+		let (mut ufs, _, _, _) = fixture(Config::little());
+		ufs.profile = Profile::Ps5;
+		let bs = ufs.superblock.bsize as u32;
+		let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs);
+		let inr = ufs
+			.inode_alloc_identity(&mut ino, Some((129, 123456)))
+			.unwrap();
+		assert_eq!(inr.get(), 129);
+		assert_eq!(ufs.read_inode(inr).unwrap().gen, 123456);
+		assert!(!ufs.ps5_inode_available(129).unwrap());
+		let mut other = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs);
+		assert_eq!(
+			ufs.inode_alloc_identity(&mut other, Some((129, 99)))
+				.unwrap_err()
+				.raw_os_error(),
+			Some(libc::EEXIST)
+		);
+		assert!(ufs.inode_alloc_identity(&mut other, Some((3, 99))).is_err());
+		assert!(ufs
+			.inode_alloc_identity(&mut other, Some((130, 0)))
+			.is_err());
+	}
+
 	#[test]
 	fn inode_reuse_preserves_generation_and_clears_record() {
 		for config in [Config::little(), Config::big()] {
@@ -1916,16 +2250,18 @@ fn cylinder_group_summary_follows_allocator() {
 		d.write_at(summary, &vec![0xa5; fs as usize]).unwrap();
 		d.encode_at(summary, &cg.cs).unwrap();
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(
 				BlockReader::new(Cursor::new(img), fs as usize, true),
 				config,
 			),
-			superblock: sb,
+			superblock:         sb,
 		};
 		let check = |ufs: &mut Ufs<Cursor<Vec<u8>>>, blocks, frags, inodes| {
 			let cg: CylGroup = ufs.file.decode_at(cga).unwrap();
@@ -2031,13 +2367,18 @@ fn detached_indirect_allocation_rolls_back_on_enospc() {
 			d.encode_at(cgo, &cg).unwrap();
 			d.write_at(bitmap_off, &original).unwrap();
 			let mut ufs = Ufs {
-				profile:    Profile::Ufs2,
+				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
-				ps5_pending: Default::default(),
-				session:    Default::default(),
-				pins:       Default::default(),
-				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-				superblock: sb,
+				ps5_pending:        Default::default(),
+				session:            Default::default(),
+				pins:               Default::default(),
+				file:               Decoder::new(
+					BlockReader::new(Cursor::new(img), fs, true),
+					config,
+				),
+				superblock:         sb,
 			};
 			if available < 4 {
 				assert_eq!(
@@ -2122,13 +2463,15 @@ fn enospc_preserves_eof_and_reports_completed_prefix() {
 		d.encode_at(cgo, &cg).unwrap();
 		d.encode_at(cgo + 1032, &0xffu8).unwrap();
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-			superblock: sb,
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock:         sb,
 		};
 		let single = UFS_NDADDR as u64 * bs;
 		assert_eq!(
@@ -2174,13 +2517,15 @@ fn indirect_entry_update_preserves_table_neighbors() {
 		d.write_at(bno * fs as u64, &vec![0xa5; sb.bsize as usize])
 			.unwrap();
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-			superblock: sb,
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock:         sb,
 		};
 		let before = ufs.file.inner().write_epoch();
 		let slot = n / 2;

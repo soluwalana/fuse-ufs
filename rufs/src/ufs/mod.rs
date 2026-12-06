@@ -42,6 +42,42 @@ macro_rules! iobail {
 	};
 }
 
+// Bounds-check all offsets originating in on-disk metadata.
+fn audit_slice(bytes: &[u8], offset: u64, len: u64) -> IoResult<&[u8]> {
+	let start = usize::try_from(offset).map_err(|_| err!(EIO))?;
+	let len = usize::try_from(len).map_err(|_| err!(EIO))?;
+	let end = start.checked_add(len).ok_or_else(|| err!(EIO))?;
+	bytes.get(start..end).ok_or_else(|| err!(EIO))
+}
+
+// Count initialized inode bits in bytes instead of visiting each inode.
+// Ignore padding beyond ipg exactly as the original per-inode audit did.
+fn audit_inode_bitmap(bitmap: &[u8], ipg: u64, initialized: u64, first: bool) -> IoResult<i64> {
+	if initialized > ipg || bitmap.len() as u64 != ipg.div_ceil(8) {
+		return Err(err!(EIO));
+	}
+	if first && ipg >= 2 && bitmap[0] & 3 != 3 {
+		return Err(err!(EIO));
+	}
+	if first && ipg == 1 && bitmap[0] & 1 == 0 {
+		return Err(err!(EIO));
+	}
+	let mut used = 0i64;
+	for (i, &byte) in bitmap.iter().enumerate() {
+		let start = i as u64 * 8;
+		let valid = ipg.saturating_sub(start).min(8);
+		let allowed = initialized.saturating_sub(start).min(8);
+		let valid_mask = ((1u16 << valid) - 1) as u8;
+		let allowed_mask = ((1u16 << allowed) - 1) as u8;
+		let bits = byte & valid_mask;
+		if bits & !allowed_mask != 0 {
+			return Err(err!(EIO));
+		}
+		used += i64::from(bits.count_ones());
+	}
+	Ok(used)
+}
+
 /// Summary of filesystem statistics.
 #[derive(Debug, Clone)]
 #[doc(alias = "Statfs")]
@@ -107,17 +143,28 @@ pub enum Profile {
 	Ps5,
 }
 
+/// Allocation policy is independent of the on-disk dialect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Allocator {
+	#[default]
+	Default,
+	Sony,
+}
+
 /// Berkley Unix (Fast) Filesystem v2
 pub struct Ufs<R: Backend> {
-	profile:    Profile,
+	profile:            Profile,
+	allocator:          Allocator,
+	// Session-only PS5 payload hints, bound to inode generation.
+	sony_ps5_packages:  std::collections::BTreeMap<InodeNum, u32>,
 	// Validated full-block extent owned by Sony's hidden inode 3.
 	ps5_table_fragment: Option<u64>,
 	// Dirty cylinder groups and changed-block event counts since checkpoint.
-	ps5_pending: std::collections::BTreeMap<u32, u64>,
-	session:    std::cell::Cell<WriteSession>,
-	pins:       std::collections::BTreeMap<InodeNum, u64>,
-	file:       Decoder<BlockReader<R>>,
-	superblock: Superblock,
+	ps5_pending:        std::collections::BTreeMap<u32, u64>,
+	session:            std::cell::Cell<WriteSession>,
+	pins:               std::collections::BTreeMap<InodeNum, u64>,
+	file:               Decoder<BlockReader<R>>,
+	superblock:         Superblock,
 }
 
 impl Ufs<File> {
@@ -171,11 +218,23 @@ impl Ufs<File> {
 			return Err(err!(EIO));
 		}
 		self.commit_pending_for(reason)?;
-		let result = if data_only {
-			self.file.inner().sync_data()
-		} else {
-			self.file.inner().sync_all()
-		};
+		// Sony checkpoints have already fenced all filesystem bytes, including
+		// inode/CG metadata and both marker copies. For this fixed-size backing,
+		// a subsequent FUSE fsync needs no second fence if no writes intervened.
+		// Keep ordinary UFS and explicit unmount synchronization unchanged.
+		let result = (|| {
+			if self.profile == Profile::Ps5 &&
+				reason != "unmount" &&
+				!self.file.inner().needs_sync()?
+			{
+				return Ok(());
+			}
+			if data_only {
+				self.file.inner().sync_data()
+			} else {
+				self.file.inner().sync_all()
+			}
+		})();
 		if result.is_err() && self.write_enabled() {
 			self.fail_write_session();
 		}
@@ -248,8 +307,9 @@ impl Ufs<File> {
 			if !self.ps5_pending.is_empty() {
 				return Err(err!(EIO));
 			}
-			self.inspect_ps5_extension()?;
-			log::warn!("standard accounting and Sony marker audited; eager policy remains experimental");
+			log::warn!(
+				"standard accounting and Sony marker audited; eager policy remains experimental"
+			);
 		}
 		self.update_sb(|sb| sb.clean = 1)?;
 		self.sync_all()
@@ -325,6 +385,8 @@ impl<R: Backend> Ufs<R> {
 		}
 		let mut s = Self {
 			profile,
+			allocator: Allocator::Default,
+			sony_ps5_packages: Default::default(),
 			ps5_table_fragment: None,
 			ps5_pending: Default::default(),
 			file,
@@ -339,13 +401,19 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EOPNOTSUPP));
 		}
 		s.check()?;
-		if profile == Profile::Ps5 {
-			s.inspect_ps5_extension()?;
-			if s.write_enabled() {
-				log::warn!("EXPERIMENTAL Sony writes: eager accounting for touched groups; use disposable clones only");
-			}
+		if profile == Profile::Ps5 && s.write_enabled() {
+			log::warn!("EXPERIMENTAL Sony writes: eager accounting for touched groups; use disposable clones only");
 		}
 		Ok(s)
+	}
+
+	/// Select before beginning a writable session. No on-disk format changes.
+	pub fn set_allocator(&mut self, allocator: Allocator) -> IoResult<()> {
+		if allocator == Allocator::Sony && (self.profile != Profile::Ps5 || !self.write_enabled()) {
+			return Err(err!(EINVAL));
+		}
+		self.allocator = allocator;
+		Ok(())
 	}
 
 	pub fn write_enabled(&self) -> bool {
@@ -420,10 +488,25 @@ impl<R: Backend> Ufs<R> {
 	/// Threshold commits alone may run concurrently with preparation.
 	/// All other commit reasons remain synchronous drain points.
 	fn submit_threshold(&mut self) -> IoResult<()> {
-		// Sony checkpoints must include both marker copies. Do not let the
-		// asynchronous worker publish a standard-only epoch as completed.
 		if self.profile == Profile::Ps5 {
-			return self.commit_pending_for("sony-threshold");
+			if !self.file.inner().can_submit_async() {
+				return self.commit_pending_for("sony-threshold");
+			}
+			// Freeze the derived accounting from the same logical overlay as
+			// the standard metadata. The worker owns all four ordered phases.
+			let result = (|| {
+				self.file.inner_mut().wait_inflight("sony-threshold")?;
+				self.ps5_stage_accounting()?;
+				if !self.file.inner_mut().submit_staged()? {
+					return Err(err!(EIO));
+				}
+				self.ps5_pending.clear();
+				Ok(())
+			})();
+			if result.is_err() {
+				self.fail_write_session();
+			}
+			return result;
 		}
 		match self.file.inner_mut().submit_staged() {
 			Ok(true) => Ok(()),
@@ -459,7 +542,12 @@ impl<R: Backend> Ufs<R> {
 
 	// A failed fence makes subsequent pointer publication unsafe.
 	fn ordering_barrier(&self) -> IoResult<()> {
-		let result = self.file.inner().ordering_barrier();
+		let result = (|| {
+			if self.file.inner().needs_sync()? {
+				self.file.inner().ordering_barrier()?;
+			}
+			Ok(())
+		})();
 		if result.is_err() {
 			self.fail_write_session();
 		}
@@ -565,8 +653,13 @@ impl<R: Backend> Ufs<R> {
 
 		// Validate before using any checksummed metadata. Decode the primary
 		// directly to avoid borrowing the in-memory struct across a mutable read.
-		let primary: Superblock = self.file.decode_at(SBLOCK_UFS2 as u64)?;
-		self.verify_superblock_hash(SBLOCK_UFS2 as u64, &primary)?;
+		let audit_start = std::time::Instant::now();
+		let config = self.file.config();
+		let mut primary_bytes = [0u8; SBLOCKSIZE];
+		self.file
+			.read_extent_at(SBLOCK_UFS2 as u64, &mut primary_bytes)?;
+		let primary: Superblock = Decoder::new(Cursor::new(&primary_bytes[..]), config).decode()?;
+		Self::verify_superblock_buffer(&primary_bytes, &primary)?;
 		let sb = &self.superblock;
 		if self.write_enabled() &&
 			sb.flags & checkhash::FS_METACKHASH != 0 &&
@@ -577,7 +670,10 @@ impl<R: Backend> Ufs<R> {
 
 		// Only the allocator uses the cylinder groups.
 		if !self.write_enabled() {
-			log::info!("OK (cylinder groups not checked)");
+			if self.profile == Profile::Ps5 {
+				self.inspect_ps5_extension()?;
+			}
+			log::info!("OK (standard writable cylinder-group checks skipped)");
 			return Ok(());
 		}
 
@@ -585,18 +681,53 @@ impl<R: Backend> Ufs<R> {
 		let sblkno = sb.sblkno as u64;
 		let fs = sb.fsize as u64;
 
-		// check that all superblocks are ok.
-		for i in 0..sb.ncg {
-			let addr = (i as u64 * fpg + sblkno) * fs;
-			let csb: Superblock = self.file.decode_at(addr)?;
-			if csb.magic != FS_UFS2_MAGIC {
-				log::error!("CG{i} has invalid superblock magic: {:x}", csb.magic);
-				return Err(err!(EIO));
-			}
-			// Alternate superblocks are recovery copies, not live accounting
-			// mirrors. Compare invariant geometry only; free counts and times
-			// may legitimately be older (FreeBSD ffs_sbupdate / sbwrite).
-			if csb.bsize != sb.bsize ||
+		// Keep allocation metadata together in one bounded read per CG
+		// when alternate superblock and CG are adjacent. Unusual layouts
+		// fall back to two reads instead of reading an arbitrarily large gap.
+		let cg_bytes = sb.bsize as usize;
+		let gap = (sb.cblkno as u64 - sblkno) * fs;
+		let combined = gap <= 128 * 1024;
+		let span = if combined {
+			(gap as usize + cg_bytes).max(SBLOCKSIZE)
+		} else {
+			cg_bytes
+		};
+		let mut group_bytes = vec![0u8; span];
+		let mut alt_bytes = [0u8; SBLOCKSIZE];
+		let summary = self.cg_summary_base()?;
+		let mut summary_bytes = Vec::new();
+		let mut summary_first = 0u32;
+		let mut totals = [0i64; 4];
+		let mut sony = if self.profile == Profile::Ps5 {
+			Some(self.ps5_begin_audit()?)
+		} else {
+			None
+		};
+		let mut reads = 1u64;
+		let mut bytes_read = SBLOCKSIZE as u64;
+		for i in 0..self.superblock.ncg {
+			let idx = u64::from(i);
+			let addr = (idx * fpg + sblkno) * fs;
+			let (alt, group) = if combined {
+				self.file.read_extent_at(addr, &mut group_bytes)?;
+				reads += 1;
+				bytes_read += span as u64;
+				(
+					&group_bytes[..SBLOCKSIZE],
+					&group_bytes[gap as usize..gap as usize + cg_bytes],
+				)
+			} else {
+				self.file.read_extent_at(addr, &mut alt_bytes)?;
+				self.file
+					.read_extent_at(self.cg_addr(idx), &mut group_bytes)?;
+				reads += 2;
+				bytes_read += (SBLOCKSIZE + cg_bytes) as u64;
+				(&alt_bytes[..], &group_bytes[..])
+			};
+			let csb: Superblock = Decoder::new(Cursor::new(alt), config).decode()?;
+			let sb = &self.superblock;
+			if csb.magic != FS_UFS2_MAGIC ||
+				csb.bsize != sb.bsize ||
 				csb.fsize != sb.fsize ||
 				csb.frag != sb.frag ||
 				csb.fpg != sb.fpg ||
@@ -606,38 +737,41 @@ impl<R: Backend> Ufs<R> {
 				csb.iblkno != sb.iblkno ||
 				csb.dblkno != sb.dblkno
 			{
-				log::error!("CG{i}: alternate superblock geometry differs from primary");
+				log::error!("CG{i}: invalid alternate superblock magic or geometry");
 				return Err(err!(EIO));
 			}
-		}
-		for i in 0..self.superblock.ncg {
-			let addr = (u64::from(i) * fpg + sblkno) * fs;
-			let csb: Superblock = self.file.decode_at(addr)?;
-			self.verify_superblock_hash(addr, &csb)?;
-		}
-
-		// The on-disk summary table is separate from the superblock and
-		// cylinder group headers. Validate its location before any mutation.
-		let summary = self.cg_summary_base()?;
-		let mut totals = [0i64; 4];
-		// check that all cylgroups are ok.
-		for i in 0..self.superblock.ncg {
-			let addr = self.cg_addr(i as u64);
-			let cg: CylGroup = self.file.decode_at(addr)?;
+			Self::verify_superblock_buffer(alt, &csb)?;
+			let cg: CylGroup = Decoder::new(Cursor::new(group), config).decode()?;
 			if cg.magic != CG_MAGIC {
 				log::error!("CG{i} has invalid cg magic: {:x}", cg.magic);
 				return Err(err!(EIO));
 			}
-			self.verify_cg_hash(u64::from(i), &cg)?;
-			self.cg_check_fragments(u64::from(i), &cg)?;
-			self.cg_check_clusters(u64::from(i), &cg)?;
+			self.verify_cg_buffer(group, &cg)?;
+			self.cg_check_fragments_buffer(idx, &cg, group)?;
+			self.cg_check_clusters_buffer(idx, &cg, group)?;
 			if let Some(base) = summary {
-				let counts = self.cg_check_inode_summary(u64::from(i), &cg, base)?;
+				if summary_bytes.is_empty() ||
+					i - summary_first >= (summary_bytes.len() / 16) as u32
+				{
+					summary_first = i;
+					let count = (self.superblock.ncg - i).min(4096);
+					summary_bytes.resize(count as usize * 16, 0);
+					self.file
+						.read_extent_at(base + idx * 16, &mut summary_bytes)?;
+					reads += 1;
+					bytes_read += summary_bytes.len() as u64;
+				}
+				let record = audit_slice(&summary_bytes, u64::from(i - summary_first) * 16, 16)?;
+				let disk: Csum = Decoder::new(Cursor::new(record), config).decode()?;
+				let counts = self.cg_check_inode_summary(idx, &cg, group, &disk)?;
 				for (total, count) in totals.iter_mut().zip(counts) {
 					*total = total
 						.checked_add(i64::from(count))
 						.ok_or_else(|| err!(EIO))?;
 				}
+			}
+			if let Some(audit) = &mut sony {
+				self.ps5_audit_group(audit, i, &cg, group)?;
 			}
 		}
 		if summary.is_some() {
@@ -649,6 +783,11 @@ impl<R: Backend> Ufs<R> {
 				return Err(err!(EIO));
 			}
 		}
+		if let Some(audit) = sony {
+			self.ps5_finish_audit(audit);
+		}
+		log::info!("allocation_audit groups={} buffered_reads={reads} buffered_bytes={bytes_read} elapsed_ms={}",
+			self.superblock.ncg, audit_start.elapsed().as_millis());
 		log::info!("OK");
 		Ok(())
 	}
@@ -657,14 +796,14 @@ impl<R: Backend> Ufs<R> {
 	// and global totals. This inexpensive audit deliberately does not
 	// reconstruct ownership or repair a damaged filesystem.
 	fn cg_check_inode_summary(
-		&mut self,
+		&self,
 		idx: u64,
 		cg: &CylGroup,
-		summary: u64,
+		bytes: &[u8],
+		disk: &Csum,
 	) -> IoResult<[i32; 4]> {
 		let ipg = u64::from(self.superblock.ipg);
 		let inopb = u64::from(self.superblock.inopb);
-		let cgo = self.cg_addr(idx);
 		let len = ipg.div_ceil(8);
 		let initialized = u64::from(cg.initediblk);
 		if u64::from(cg.cgx) != idx ||
@@ -678,20 +817,10 @@ impl<R: Backend> Ufs<R> {
 		{
 			return Err(err!(EIO));
 		}
-		let mut bitmap = vec![0; len as usize];
-		self.file
-			.read_at(cgo + u64::from(cg.iusedoff), &mut bitmap)?;
-		let mut used = 0i64;
-		for n in 0..ipg {
-			let allocated = bitmap[(n / 8) as usize] & (1 << (n % 8)) != 0;
-			if allocated && n >= initialized || idx == 0 && n < 2 && !allocated {
-				return Err(err!(EIO));
-			}
-			used += i64::from(allocated);
-		}
+		let bitmap = audit_slice(bytes, u64::from(cg.iusedoff), len)?;
+		let used = audit_inode_bitmap(bitmap, ipg, initialized, idx == 0)?;
 		let cs = &cg.cs;
 		let counts = [cs.ndir, cs.nbfree, cs.nifree, cs.nffree];
-		let disk: Csum = self.file.decode_at(summary + idx * 16)?;
 		if counts.iter().any(|&n| n < 0) ||
 			i64::from(cs.nifree) != ipg as i64 - used ||
 			i64::from(cs.ndir) > used ||
@@ -954,6 +1083,47 @@ mod testfs {
 mod t {
 	use super::{testfs::*, *};
 
+	#[test]
+	fn buffered_inode_bitmap_matches_bitwise_reference() {
+		for ipg in 0..=8u64 {
+			for initialized in 0..=ipg {
+				for first in [false, true] {
+					for byte in 0..=u8::MAX {
+						let bitmap = [byte];
+						let bitmap = &bitmap[..ipg.div_ceil(8) as usize];
+						let mut expected = Ok(0i64);
+						for n in 0..ipg {
+							let allocated = byte & (1 << n) != 0;
+							if allocated && n >= initialized || first && n < 2 && !allocated {
+								expected = Err(libc::EIO);
+								break;
+							}
+							if let Ok(count) = &mut expected {
+								*count += i64::from(allocated);
+							}
+						}
+						assert_eq!(
+							audit_inode_bitmap(bitmap, ipg, initialized, first)
+								.map_err(|e| e.raw_os_error().unwrap()),
+							expected
+						);
+					}
+				}
+			}
+		}
+		assert_eq!(audit_inode_bitmap(&[0xff, 0x0f], 16, 12, true).unwrap(), 12);
+		assert!(audit_inode_bitmap(&[0xff, 0x1f], 16, 12, true).is_err());
+	}
+
+	#[test]
+	fn audit_slice_rejects_invalid_ranges() {
+		let bytes = [1, 2, 3, 4];
+		assert_eq!(audit_slice(&bytes, 1, 2).unwrap(), &[2, 3]);
+		assert!(audit_slice(&bytes, 3, 2).is_err());
+		assert!(audit_slice(&bytes, u64::MAX, 2).is_err());
+		assert!(audit_slice(&bytes, 1, u64::MAX).is_err());
+	}
+
 	/// The errno of opening a file system with the superblock `sb`.
 	fn open_errno(sb: &Superblock) -> Option<i32> {
 		open(image(sb)).err().and_then(|e| e.raw_os_error())
@@ -978,13 +1148,18 @@ mod t {
 			d.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0xa5; 8])
 				.unwrap();
 			let mut ufs = Ufs {
-				profile:    Profile::Ufs2,
+				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
-				ps5_pending: Default::default(),
-				session:    Default::default(),
-				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-				superblock: sb,
-				pins:       Default::default(),
+				ps5_pending:        Default::default(),
+				session:            Default::default(),
+				file:               Decoder::new(
+					BlockReader::new(Cursor::new(img), fs, true),
+					config,
+				),
+				superblock:         sb,
+				pins:               Default::default(),
 			};
 			ufs.update_sb(|sb| {
 				sb.cstotal.nbfree = 123;
@@ -1024,13 +1199,18 @@ mod t {
 			d.write_at(SBLOCK_UFS2 as u64 + MAGIC_OFFSET + 4, &[0x55; 4])
 				.unwrap();
 			let mut ufs = Ufs {
-				profile:    Profile::Ufs2,
+				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
-				ps5_pending: Default::default(),
-				session:    Default::default(),
-				pins:       Default::default(),
-				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-				superblock: sb,
+				ps5_pending:        Default::default(),
+				session:            Default::default(),
+				pins:               Default::default(),
+				file:               Decoder::new(
+					BlockReader::new(Cursor::new(img), fs, true),
+					config,
+				),
+				superblock:         sb,
 			};
 			ufs.update_sb(|sb| sb.cstotal.nbfree = 4).unwrap();
 			let disk: Superblock = ufs.file.decode_at(SBLOCK_UFS2 as u64).unwrap();
@@ -1100,13 +1280,15 @@ mod t {
 			file.write_all(&img).unwrap();
 			file.rewind().unwrap();
 			let mut ufs = Ufs {
-				profile:    Profile::Ufs2,
+				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
-				ps5_pending: Default::default(),
-				session:    Default::default(),
-				pins:       Default::default(),
-				file:       Decoder::new(BlockReader::new(file, fs, true), config),
-				superblock: sb,
+				ps5_pending:        Default::default(),
+				session:            Default::default(),
+				pins:               Default::default(),
+				file:               Decoder::new(BlockReader::new(file, fs, true), config),
+				superblock:         sb,
 			};
 			ufs.begin_write_session().unwrap();
 			assert!(!ufs.info().clean);
@@ -1160,16 +1342,18 @@ mod t {
 			d.encode_at(cgo + 512, &7u8).unwrap();
 			d.encode_at(summary, &cg.cs).unwrap();
 			let mut ufs = Ufs {
-				profile:    Profile::Ufs2,
+				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
-				ps5_pending: Default::default(),
-				session:    Default::default(),
-				pins:       Default::default(),
-				file:       Decoder::new(
+				ps5_pending:        Default::default(),
+				session:            Default::default(),
+				pins:               Default::default(),
+				file:               Decoder::new(
 					BlockReader::new(Cursor::new(img), fs as usize, true),
 					config,
 				),
-				superblock: sb,
+				superblock:         sb,
 			};
 			ufs.check().unwrap();
 			ufs.file.encode_at(summary + 8, &252i32).unwrap();
@@ -1231,7 +1415,12 @@ mod t {
 		assert!(ufs.check_data_extent(64, 8).is_ok());
 		ufs.profile = Profile::Ps5;
 		ufs.ps5_table_fragment = Some(64);
-		assert_eq!(ufs.ps5_check_ordinary_inode(table).unwrap_err().raw_os_error(), Some(libc::EPERM));
+		assert_eq!(
+			ufs.ps5_check_ordinary_inode(table)
+				.unwrap_err()
+				.raw_os_error(),
+			Some(libc::EPERM)
+		);
 		assert!(ufs.read_inode(table).is_err());
 		assert!(ufs.inode_write(table, 0, b"x").is_err());
 		for (start, count) in [(64, 8), (64, 1), (71, 1)] {

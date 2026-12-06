@@ -16,7 +16,28 @@ use crate::{consts::*, Fs};
 const MAX_CACHE: Duration = Duration::MAX;
 const RW_CACHE: Duration = Duration::from_secs(1);
 
+pub(super) enum CreationHint {
+	Exact(u32, u32),
+	Ps4Package,
+}
+
 impl Fs {
+	fn take_create_hint(
+		&mut self,
+		parent: u64,
+		name: &OsStr,
+		uid: u32,
+	) -> IoResult<Option<CreationHint>> {
+		let Some((p, n, _)) = self.create_identity.as_ref() else {
+			return Ok(None);
+		};
+		if *p != parent || n.as_slice() != name.as_encoded_bytes() || uid != 0 {
+			return Err(err!(EBUSY));
+		}
+		let (_, _, hint) = self.create_identity.take().expect("creation request");
+		Ok(Some(hint))
+	}
+
 	fn attr_ttl(&self) -> Duration {
 		if self.ufs.write_enabled() {
 			RW_CACHE
@@ -52,6 +73,21 @@ impl Filesystem for Fs {
 			config
 				.add_capabilities(fuser::consts::FUSE_POSIX_ACL | fuser::consts::FUSE_DONT_MASK)
 				.map_err(|_| libc::EOPNOTSUPP)?;
+		}
+		// ABI 7.28 enables FUSE_MAX_PAGES negotiation on supporting kernels.
+		// Request up to 1 MiB (256 ordinary Linux pages), rather than being
+		// limited to the legacy 32-page request. Older kernels may clamp it.
+		#[cfg(target_os = "linux")]
+		{
+			const REQUEST: u32 = 1024 * 1024;
+			let requested = match config.set_max_write(REQUEST) {
+				Ok(_) => REQUEST,
+				Err(limit) => {
+					config.set_max_write(limit).map_err(|_| libc::EINVAL)?;
+					limit
+				}
+			};
+			log::info!("FUSE requested max_write={requested}; kernel may clamp");
 		}
 		// Revalidate cached pages against fresh size and mtime on writable
 		// mounts. Older kernels may not support this optional capability.
@@ -389,6 +425,72 @@ impl Filesystem for Fs {
 
 		let f = || {
 			let inr = transino(inr)?;
+			if let Some(child) = name
+				.as_encoded_bytes()
+				.strip_prefix(b"user.psstorage.dirent-v1.")
+			{
+				let data = vec![self.ufs.ps5_dirent_type(inr, child)?];
+				return Ok(if size == 0 { R::Len(1) } else { R::Data(data) });
+			}
+			if name.as_encoded_bytes() == b"user.psstorage.create-ps4-package-v1" {
+				if !self.ufs.ps4_package_creation_supported() {
+					return Err(err!(EOPNOTSUPP));
+				}
+				return Ok(if size == 0 { R::Len(1) } else { R::Data(vec![1]) });
+			}
+			if name.as_encoded_bytes() == b"user.psstorage.identity-v1" {
+				let data = self.ufs.ps5_inode_identity(inr)?;
+				return Ok(if size == 0 {
+					R::Len(data.len() as u32)
+				} else if size as usize >= data.len() {
+					R::Data(data)
+				} else {
+					R::TooShort
+				});
+			}
+			if let Some(raw) = name
+				.as_encoded_bytes()
+				.strip_prefix(b"user.psstorage.inode-free-v1.")
+			{
+				if inr != InodeNum::ROOT {
+					return Err(err!(EINVAL));
+				}
+				let number = std::str::from_utf8(raw)
+					.map_err(|_| err!(EINVAL))?
+					.parse::<u32>()
+					.map_err(|_| err!(EINVAL))?;
+				let free = self.ufs.ps5_inode_available(number)?;
+				return Ok(if size == 0 {
+					R::Len(1)
+				} else {
+					R::Data(vec![u8::from(free)])
+				});
+			}
+			if name.as_encoded_bytes() == b"user.psstorage.package-v1" {
+				let value = self.ufs.sony_ps5_package_hint(inr)?;
+				return Ok(if size == 0 {
+					R::Len(1)
+				} else {
+					R::Data(vec![value])
+				});
+			}
+			if matches!(
+				name.as_encoded_bytes(),
+				b"user.psstorage.inode-v1" | b"user.psstorage.inode-v2"
+			) {
+				let data = if name.as_encoded_bytes() == b"user.psstorage.inode-v2" {
+					self.ufs.ps5_inode_metadata_v2(inr)?
+				} else {
+					self.ufs.ps5_inode_metadata(inr)?
+				};
+				return Ok(if size == 0 {
+					R::Len(data.len() as u32)
+				} else if size as usize >= data.len() {
+					R::Data(data)
+				} else {
+					R::TooShort
+				});
+			}
 			if size == 0 {
 				let len = self.ufs.xattr_len(inr, name)?;
 				Ok(R::Len(len))
@@ -426,6 +528,108 @@ impl Filesystem for Fs {
 			}
 			if position != 0 {
 				return Err(err!(EINVAL));
+			}
+			if name.as_encoded_bytes() == b"user.psstorage.create-identity-v1" {
+				if req.uid() != 0 || flags != 0 {
+					return Err(err!(EACCES));
+				}
+				if value.is_empty() {
+					if self
+						.create_identity
+						.as_ref()
+						.is_some_and(|(p, _, _)| *p != ino)
+					{
+						return Err(err!(EBUSY));
+					}
+					self.create_identity = None;
+					return Ok(());
+				}
+				if self.create_identity.is_some() || value.len() <= 32 || value.len() > 287 {
+					return Err(err!(EINVAL));
+				}
+				let child = &value[32..];
+				if child == b"." || child == b".." || child.contains(&0) || child.contains(&b'/') {
+					return Err(err!(EINVAL));
+				}
+				let (number, generation) = self.ufs.ps5_parse_identity(&value[..32])?;
+				let _ = self.ufs.inode_attr(transino(ino)?)?;
+				if !self.ufs.ps5_inode_available(number)? {
+					return Err(err!(EEXIST));
+				}
+				self.create_identity = Some((ino, child.to_vec(), CreationHint::Exact(number, generation)));
+				return Ok(());
+			}
+			if name.as_encoded_bytes() == b"user.psstorage.create-ps4-package-v1" {
+				if req.uid() != 0 || flags != 0 {
+					return Err(err!(EACCES));
+				}
+				if !self.ufs.ps4_package_creation_supported() {
+					return Err(err!(EOPNOTSUPP));
+				}
+				if value.is_empty() {
+					if self.create_identity.as_ref().is_some_and(|(p, _, _)| *p != ino) {
+						return Err(err!(EBUSY));
+					}
+					self.create_identity = None;
+					return Ok(());
+				}
+				if self.create_identity.is_some() || value.len() > 255 ||
+					value == b"." || value == b".." || value.contains(&0) || value.contains(&b'/')
+				{
+					return Err(err!(EINVAL));
+				}
+				let _ = self.ufs.inode_attr(transino(ino)?)?;
+				self.create_identity = Some((ino, value.to_vec(), CreationHint::Ps4Package));
+				return Ok(());
+			}
+			if name.as_encoded_bytes() == b"user.psstorage.identity-v1" ||
+				name.as_encoded_bytes()
+					.starts_with(b"user.psstorage.inode-free-v1.")
+			{
+				return Err(err!(EOPNOTSUPP));
+			}
+			if let Some(child) = name
+				.as_encoded_bytes()
+				.strip_prefix(b"user.psstorage.dirent-v1.")
+			{
+				if req.uid() != 0 {
+					return Err(err!(EACCES));
+				}
+				if flags != 0 || value.len() != 1 {
+					return Err(err!(EINVAL));
+				}
+				return self
+					.ufs
+					.ps5_set_dirent_type(transino(ino)?, child, value[0]);
+			}
+			if name.as_encoded_bytes() == b"user.psstorage.package-v1" {
+				if req.uid() != 0 {
+					return Err(err!(EACCES));
+				}
+				if flags != 0 || value != [5] {
+					return Err(err!(EINVAL));
+				}
+				return self.ufs.sony_set_ps5_package_hint(transino(ino)?);
+			}
+			if matches!(
+				name.as_encoded_bytes(),
+				b"user.psstorage.inode-v1" | b"user.psstorage.inode-v2"
+			) {
+				if req.uid() != 0 {
+					return Err(err!(EACCES));
+				}
+				if flags != 0 {
+					return Err(err!(EINVAL));
+				}
+				let expected = if name.as_encoded_bytes() == b"user.psstorage.inode-v2" {
+					48
+				} else {
+					40
+				};
+				if value.len() != expected {
+					return Err(err!(EINVAL));
+				}
+				return self.ufs.ps5_set_inode_metadata(transino(ino)?, value);
 			}
 			let acl = cfg!(target_os = "linux") &&
 				matches!(
@@ -633,9 +837,20 @@ impl Filesystem for Fs {
 			let perm = (mode & !S_IFMT) as u16;
 
 			let perm = self.ufs.creation_permissions(dinr, perm, umask as u16)?;
-			let attr = self
-				.ufs
-				.mknod(dinr, name, kind, perm, req.uid(), req.gid())?;
+			let hint = self.take_create_hint(parent, name, req.uid())?;
+			let owner = (req.uid(), req.gid());
+			let attr = match hint {
+				Some(CreationHint::Ps4Package) => {
+					if kind != InodeType::RegularFile {
+						return Err(err!(EINVAL));
+					}
+					self.ufs.mknod_ps4_package(dinr, name, perm, owner)?
+				}
+				Some(CreationHint::Exact(number, generation)) => {
+					self.ufs.mknod_identity(dinr, name, kind, perm, owner, Some((number, generation)))?
+				}
+				None => self.ufs.mknod_identity(dinr, name, kind, perm, owner, None)?,
+			};
 			self.ufs.inode_pin(attr.inr, 1);
 			Ok((attr.gen, attr))
 		};
@@ -671,9 +886,20 @@ impl Filesystem for Fs {
 			let perm = (mode & !S_IFMT) as u16;
 
 			let perm = self.ufs.creation_permissions(dinr, perm, umask as u16)?;
-			let attr = self
-				.ufs
-				.mknod(dinr, name, kind, perm, req.uid(), req.gid())?;
+			let hint = self.take_create_hint(parent, name, req.uid())?;
+			let owner = (req.uid(), req.gid());
+			let attr = match hint {
+				Some(CreationHint::Ps4Package) => {
+					if kind != InodeType::RegularFile {
+						return Err(err!(EINVAL));
+					}
+					self.ufs.mknod_ps4_package(dinr, name, perm, owner)?
+				}
+				Some(CreationHint::Exact(number, generation)) => {
+					self.ufs.mknod_identity(dinr, name, kind, perm, owner, Some((number, generation)))?
+				}
+				None => self.ufs.mknod_identity(dinr, name, kind, perm, owner, None)?,
+			};
 			self.ufs.inode_pin(attr.inr, 2);
 			Ok((attr.gen, attr))
 		};
@@ -694,6 +920,9 @@ impl Filesystem for Fs {
 	) {
 		let f = || {
 			let dinr = transino(parent)?;
+			if self.create_identity.is_some() {
+				return Err(err!(EBUSY));
+			}
 			let attr =
 				self.ufs
 					.symlink(dinr, link_name, target.as_os_str(), req.uid(), req.gid())?;
@@ -721,7 +950,14 @@ impl Filesystem for Fs {
 			let perm =
 				self.ufs
 					.creation_permissions(dinr, (mode & !S_IFMT) as u16, umask as u16)?;
-			let attr = self.ufs.mkdir(dinr, name, perm, req.uid(), req.gid())?;
+			let identity = match self.take_create_hint(parent, name, req.uid())? {
+				Some(CreationHint::Exact(number, generation)) => Some((number, generation)),
+				Some(CreationHint::Ps4Package) => return Err(err!(EINVAL)),
+				None => None,
+			};
+			let attr = self
+				.ufs
+				.mkdir_identity(dinr, name, perm, req.uid(), req.gid(), identity)?;
 			self.ufs.inode_pin(attr.inr, 1);
 			Ok((attr.gen, attr))
 		};

@@ -59,9 +59,15 @@ fn eager_record(record: &mut [u8], bitmap: &[u8], ndblk: u32) -> IoResult<()> {
 	{
 		return Err(err!(EIO));
 	}
-	let first = if full == 0 { 0 } else {
+	let first = if full == 0 {
+		0
+	} else {
 		let short = full % REGION_BLOCKS;
-		if short == 0 { REGION_BLOCKS } else { short }
+		if short == 0 {
+			REGION_BLOCKS
+		} else {
+			short
+		}
 	};
 	let mut nb = 0u32;
 	let mut nf = 0u32;
@@ -114,6 +120,17 @@ fn advance_marker(marker: u32, events: u64) -> u32 {
 	((u64::from(marker) - 1 + events % cycle) % cycle + 1) as u32
 }
 
+pub(super) struct Ps5Audit {
+	table:           Vec<u8>,
+	table_bno:       u64,
+	free_matches:    usize,
+	partial_matches: usize,
+	unknown_upper:   usize,
+	excluded_free:   u64,
+	excluded_blocks: u64,
+	impossible_free: u64,
+}
+
 impl<R: Backend> Ufs<R> {
 	/// Exactly one event per changed physical bitmap block (including
 	/// fragments and allocator rollback); bulk allocation supplies a count.
@@ -123,7 +140,8 @@ impl<R: Backend> Ufs<R> {
 			return Ok(());
 		}
 		if self.ps5_table_fragment.is_none() ||
-			group >= u64::from(self.superblock.ncg) || events == 0
+			group >= u64::from(self.superblock.ncg) ||
+			events == 0
 		{
 			self.fail_write_session();
 			return Err(err!(EIO));
@@ -150,10 +168,11 @@ impl<R: Backend> Ufs<R> {
 		result
 	}
 
-	fn ps5_flush_accounting_inner(&mut self) -> IoResult<()> {
+	fn ps5_build_accounting(&mut self) -> IoResult<(u64, Vec<u8>, Superblock)> {
 		self.assert_rw()?;
 		let fragment = self.ps5_table_fragment.ok_or_else(|| err!(EIO))?;
-		let offset = fragment.checked_mul(self.superblock.fsize as u64)
+		let offset = fragment
+			.checked_mul(self.superblock.fsize as u64)
 			.ok_or_else(|| err!(EIO))?;
 		let marker = self.ps5_extension_marker()?.ok_or_else(|| err!(EIO))?;
 		let mut table = vec![0u8; 65536];
@@ -168,14 +187,17 @@ impl<R: Backend> Ufs<R> {
 			let nfrags = u64::from(cg.ndblk);
 			let fpg = self.superblock.fpg as u64;
 			let len = nfrags.div_ceil(8);
-			if cg.magic != CG_MAGIC || cg.cgx != idx || nfrags > fpg ||
+			if cg.magic != CG_MAGIC ||
+				cg.cgx != idx ||
+				nfrags > fpg ||
 				nfrags > (self.superblock.size as u64).saturating_sub(u64::from(idx) * fpg) ||
 				u64::from(cg.freeoff) + len > self.superblock.bsize as u64
 			{
 				return Err(err!(EIO));
 			}
 			let mut bitmap = vec![0; len as usize];
-			self.file.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
+			self.file
+				.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
 			if u64::from(idx) == fragment / fpg &&
 				bitmap.get(((fragment % fpg) / 8) as usize).copied() != Some(0)
 			{
@@ -194,18 +216,48 @@ impl<R: Backend> Ufs<R> {
 		let mut sb_bytes = [0u8; 1376];
 		Decoder::new(Cursor::new(&mut sb_bytes[..]), config).encode(&self.superblock)?;
 		if word(&sb_bytes, 0x290) != marker as u32 ||
-			word(&sb_bytes, 0x294) != 0 || word(&sb_bytes, 0x298) != 2 ||
-			word(&sb_bytes, 0x29c) != 0 || word(&sb_bytes, 0x2a0) != 3
+			word(&sb_bytes, 0x294) != 0 ||
+			word(&sb_bytes, 0x298) != 2 ||
+			word(&sb_bytes, 0x29c) != 0 ||
+			word(&sb_bytes, 0x2a0) != 3
 		{
 			return Err(err!(EIO));
 		}
 		sb_bytes[0x290..0x294].copy_from_slice(&next.to_le_bytes());
 		let new_sb: Superblock = Decoder::new(Cursor::new(&sb_bytes[..]), config).decode()?;
 
+		log::debug!(
+			"Sony eager checkpoint prepared: {} CGs, {events} events, marker {marker}->{next}",
+			groups.len()
+		);
+		Ok((offset, table, new_sb))
+	}
+
+	/// Build the final table and primary marker against the staged logical
+	/// filesystem, then seal them as distinct ordered worker phases.
+	pub(super) fn ps5_stage_accounting(&mut self) -> IoResult<()> {
+		if self.ps5_pending.is_empty() {
+			return Ok(());
+		}
+		let (offset, table, new_sb) = self.ps5_build_accounting()?;
+		self.file.inner_mut().stage_sony_table();
+		self.file.write_extent_at(offset, &table)?;
+		self.file.inner_mut().stage_sony_marker();
+		self.superblock = new_sb;
+		self.persist_superblock()
+	}
+
+	fn ps5_flush_accounting_inner(&mut self) -> IoResult<()> {
+		let (offset, table, new_sb) = self.ps5_build_accounting()?;
+		let next = word(&table, 8);
 		// Standard metadata and pointers first, then the derived table,
 		// then its matching primary marker (with the ordinary SB checksum).
 		// An interrupted checkpoint is detectable by fs_clean or a mismatch.
-		self.ordering_barrier()?;
+		// The standard ordered epoch normally finished with a successful
+		// publication fence. Non-staged mutations still need this barrier.
+		if self.file.inner().needs_sync()? {
+			self.ordering_barrier()?;
+		}
 		self.file.write_extent_at(offset, &table)?;
 		self.ordering_barrier()?;
 		self.superblock = new_sb;
@@ -216,10 +268,165 @@ impl<R: Backend> Ufs<R> {
 		if readback != table || self.ps5_extension_marker()? != Some(u64::from(next)) {
 			return Err(err!(EIO));
 		}
-		log::debug!("Sony eager checkpoint: {} CGs, {events} events, marker {marker}->{next}", groups.len());
 		Ok(())
 	}
 
+	/// Synthetic archive metadata, not a native extended attribute. No
+	/// allocation pointers, generation, link count, or extent size are copied.
+	/// LE v1 layout: flags/kernflags/ckhash/blksize u32, birth/ctime i64 + nsec u32.
+	pub fn sony_ps5_package_hint(&mut self, inr: InodeNum) -> IoResult<u8> {
+		if self.profile != Profile::Ps5 || self.allocator != Allocator::Sony {
+			return Err(err!(EOPNOTSUPP));
+		}
+		let ino = self.read_inode(inr)?;
+		Ok(if self.sony_ps5_packages.get(&inr) == Some(&ino.gen) {
+			5
+		} else {
+			0
+		})
+	}
+
+	/// A session-only allocation hint; never persisted as an inode flag or xattr.
+	pub fn sony_set_ps5_package_hint(&mut self, inr: InodeNum) -> IoResult<()> {
+		self.assert_rw()?;
+		if self.profile != Profile::Ps5 || self.allocator != Allocator::Sony {
+			return Err(err!(EOPNOTSUPP));
+		}
+		let ino = self.read_inode(inr)?;
+		if ino.kind() != InodeType::RegularFile || ino.flags & 0x6000_0000 == 0x6000_0000 {
+			return Err(err!(EINVAL));
+		}
+		self.sony_ps5_packages.insert(inr, ino.gen);
+		Ok(())
+	}
+
+	// Identity v1: fs_id[2], ipg, fpg, fsize, iblkno, inode, generation.
+	// All eight words are little-endian; geometry guards physical inode offsets.
+	fn ps5_identity_prefix(&self) -> IoResult<Vec<u8>> {
+		if self.profile != Profile::Ps5 || self.checksummed(super::checkhash::CK_INODE) {
+			return Err(err!(EOPNOTSUPP));
+		}
+		let sb = &self.superblock;
+		let mut bytes = Vec::with_capacity(32);
+		for value in [
+			sb.id[0] as u32,
+			sb.id[1] as u32,
+			sb.ipg,
+			sb.fpg as u32,
+			sb.fsize as u32,
+			sb.iblkno as u32,
+		] {
+			bytes.extend(value.to_le_bytes());
+		}
+		Ok(bytes)
+	}
+
+	pub fn ps5_inode_identity(&mut self, inr: InodeNum) -> IoResult<Vec<u8>> {
+		let mut bytes = self.ps5_identity_prefix()?;
+		let ino = self.read_inode(inr)?;
+		bytes.extend(inr.get().to_le_bytes());
+		bytes.extend(ino.gen.to_le_bytes());
+		Ok(bytes)
+	}
+
+	pub fn ps5_parse_identity(&self, raw: &[u8]) -> IoResult<(u32, u32)> {
+		if raw.len() != 32 || raw[..24] != self.ps5_identity_prefix()?[..] {
+			return Err(err!(EINVAL));
+		}
+		let number = word(raw, 24);
+		let generation = word(raw, 28);
+		if number <= 3 ||
+			generation == 0 ||
+			u64::from(number) >= u64::from(self.superblock.ipg) * u64::from(self.superblock.ncg)
+		{
+			return Err(err!(EINVAL));
+		}
+		Ok((number, generation))
+	}
+
+	/// Check the authoritative inode bitmap, not merely visible directory paths.
+	pub fn ps5_inode_available(&mut self, number: u32) -> IoResult<bool> {
+		self.ps5_identity_prefix()?;
+		let ipg = u64::from(self.superblock.ipg);
+		if number <= 3 || ipg == 0 || u64::from(number) >= ipg * u64::from(self.superblock.ncg) {
+			return Err(err!(EINVAL));
+		}
+		let cgi = u64::from(number) / ipg;
+		let local = u64::from(number) % ipg;
+		let cga = self.cg_addr(cgi);
+		let cg: CylGroup = self.file.decode_at(cga)?;
+		let header_end = self.file.pos()? - cga;
+		if cg.magic != CG_MAGIC ||
+			u64::from(cg.cgx) != cgi ||
+			u64::from(cg.niblk) != ipg ||
+			u64::from(cg.iusedoff) < header_end ||
+			u64::from(cg.iusedoff) + ipg.div_ceil(8) > u64::from(cg.freeoff) ||
+			u64::from(cg.freeoff) > self.superblock.bsize as u64
+		{
+			return Err(err!(EIO));
+		}
+		let byte: u8 = self
+			.file
+			.decode_at(cga + u64::from(cg.iusedoff) + local / 8)?;
+		Ok(byte & (1u8 << (local % 8)) == 0 && cg.cs.nifree > 0)
+	}
+
+	pub fn ps5_inode_metadata(&mut self, inr: InodeNum) -> IoResult<Vec<u8>> {
+		if self.profile != Profile::Ps5 || self.checksummed(super::checkhash::CK_INODE) {
+			return Err(err!(EOPNOTSUPP));
+		}
+		let ino = self.read_inode(inr)?;
+		let mut bytes = Vec::with_capacity(40);
+		for value in [ino.flags, ino.kernflags, ino.ckhash, ino.blksize] {
+			bytes.extend(value.to_le_bytes());
+		}
+		bytes.extend(ino.birthtime.to_le_bytes());
+		bytes.extend(ino.birthnsec.to_le_bytes());
+		bytes.extend(ino.ctime.to_le_bytes());
+		bytes.extend(ino.ctimensec.to_le_bytes());
+		Ok(bytes)
+	}
+
+	/// Version two appends the native 64-bit modification revision to v1.
+	pub fn ps5_inode_metadata_v2(&mut self, inr: InodeNum) -> IoResult<Vec<u8>> {
+		let mut bytes = self.ps5_inode_metadata(inr)?;
+		bytes.extend(self.read_inode(inr)?.modrev.to_le_bytes());
+		Ok(bytes)
+	}
+
+	/// Set before allocation to select PS4 placement, and after the final
+	/// POSIX metadata writes to preserve native timestamps. Existing extents
+	/// are not relocated when this metadata is changed on a populated inode.
+	pub fn ps5_set_inode_metadata(&mut self, inr: InodeNum, raw: &[u8]) -> IoResult<()> {
+		if self.profile != Profile::Ps5 || self.checksummed(super::checkhash::CK_INODE) {
+			return Err(err!(EOPNOTSUPP));
+		}
+		if !matches!(raw.len(), 40 | 48) ||
+			word(raw, 24) >= 1_000_000_000 ||
+			word(raw, 36) >= 1_000_000_000
+		{
+			return Err(err!(EINVAL));
+		}
+		self.mutation("sony-inode-metadata", |fs| {
+			fs.assert_rw()?;
+			let mut ino = fs.read_inode(inr)?;
+			if !matches!(ino.kind(), InodeType::RegularFile | InodeType::Directory) {
+				return Err(err!(EOPNOTSUPP));
+			}
+			ino.flags = word(raw, 0);
+			ino.kernflags = word(raw, 4);
+			ino.ckhash = word(raw, 8);
+			ino.blksize = word(raw, 12);
+			ino.birthtime = i64::from_le_bytes(raw[16..24].try_into().unwrap());
+			ino.birthnsec = word(raw, 24);
+			ino.ctime = i64::from_le_bytes(raw[28..36].try_into().unwrap());
+			ino.ctimensec = word(raw, 36);
+			if raw.len() == 48 {
+				ino.modrev = u64::from_le_bytes(raw[40..48].try_into().unwrap());
+			}
+			fs.write_inode(inr, &ino)
+		})
+	}
 
 	pub(super) fn ps5_check_ordinary_inode(&self, inr: InodeNum) -> IoResult<()> {
 		if self.profile == Profile::Ps5 && inr.get() == TABLE_INODE {
@@ -256,6 +463,20 @@ impl<R: Backend> Ufs<R> {
 	/// Inspect the observed Sony allocation table without changing disk data.
 	/// A successful inspection is not a certification of writable compatibility.
 	pub fn inspect_ps5_extension(&mut self) -> IoResult<()> {
+		let mut audit = self.ps5_begin_audit()?;
+		let mut bytes = vec![0; self.superblock.bsize as usize];
+		for idx in 0..self.superblock.ncg {
+			self.file
+				.read_extent_at(self.cg_addr(u64::from(idx)), &mut bytes)?;
+			let cg: CylGroup =
+				Decoder::new(Cursor::new(&bytes[..]), self.file.config()).decode()?;
+			self.ps5_audit_group(&mut audit, idx, &cg, &bytes)?;
+		}
+		self.ps5_finish_audit(audit);
+		Ok(())
+	}
+
+	pub(super) fn ps5_begin_audit(&mut self) -> IoResult<Ps5Audit> {
 		let marker = self.ps5_extension_marker()?.ok_or_else(|| {
 			log::error!("unrecognized PS5 UFS2 extension signature or geometry");
 			err!(EOPNOTSUPP)
@@ -283,72 +504,97 @@ impl<R: Backend> Ufs<R> {
 		}
 		self.check_standard_data_extent(table_bno, 8)?;
 		let mut table = vec![0; ino.size as usize];
-		self.file.read_at(table_bno * self.superblock.fsize as u64, &mut table)?;
+		self.file
+			.read_at(table_bno * self.superblock.fsize as u64, &mut table)?;
 		let records = table_records(&table, self.superblock.ncg, marker)?;
 		let trailing = HEADER_SIZE + records.len();
 		log::warn!("PS5 allocation table: inode 3, fragment {table_bno}, {} records; header word0={}, marker={marker}, padding={} bytes (nonzero={})",
 			self.superblock.ncg, word(&table, 0), table.len() - trailing,
 			table[trailing..].iter().filter(|&&b| b != 0).count());
-		let mut free_matches = 0usize;
-		let mut partial_matches = 0usize;
-		let mut unknown_upper = 0usize;
-		let mut excluded_free = 0u64;
-		let mut excluded_blocks = 0u64;
-		let mut impossible_free = 0u64;
+		Ok(Ps5Audit {
+			table,
+			table_bno,
+			free_matches: 0,
+			partial_matches: 0,
+			unknown_upper: 0,
+			excluded_free: 0,
+			excluded_blocks: 0,
+			impossible_free: 0,
+		})
+	}
+
+	pub(super) fn ps5_audit_group(
+		&self,
+		audit: &mut Ps5Audit,
+		idx: u32,
+		cg: &CylGroup,
+		bytes: &[u8],
+	) -> IoResult<()> {
+		let start = HEADER_SIZE + idx as usize * RECORD_SIZE;
+		let record = audit
+			.table
+			.get(start..start + RECORD_SIZE)
+			.ok_or_else(|| err!(EIO))?;
 		let fpg = self.superblock.fpg as u64;
-		let table_group = table_bno / fpg;
-		let local_table = (table_bno % fpg) / 8;
-		for (idx, record) in records.chunks(RECORD_SIZE).enumerate() {
-			let cgo = self.cg_addr(idx as u64);
-			let cg: CylGroup = self.file.decode_at(cgo)?;
-			let ndblk = u64::from(cg.ndblk);
-			if cg.magic != CG_MAGIC ||
-				cg.cgx as usize != idx ||
-				ndblk > fpg ||
-				ndblk > (self.superblock.size as u64).saturating_sub(idx as u64 * fpg) ||
-				u64::from(cg.freeoff) + ndblk.div_ceil(8) > self.superblock.bsize as u64
-			{
+		let table_group = audit.table_bno / fpg;
+		let local_table = (audit.table_bno % fpg) / 8;
+		let ndblk = u64::from(cg.ndblk);
+		if cg.magic != CG_MAGIC ||
+			cg.cgx != idx ||
+			ndblk > fpg ||
+			ndblk > (self.superblock.size as u64).saturating_sub(u64::from(idx) * fpg) ||
+			u64::from(cg.freeoff) + ndblk.div_ceil(8) > self.superblock.bsize as u64
+		{
+			return Err(err!(EIO));
+		}
+		let bitmap = audit_slice(bytes, u64::from(cg.freeoff), ndblk / 8)?;
+		if idx == 0 {
+			if cg.iusedoff >= cg.freeoff {
 				return Err(err!(EIO));
 			}
-			let mut bitmap = vec![0; (ndblk / 8) as usize];
-			self.file
-				.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
-			if idx == 0 {
-				let mut inode_byte = [0];
-				if cg.iusedoff >= cg.freeoff {
-					return Err(err!(EIO));
-				}
-				self.file
-					.read_at(cgo + u64::from(cg.iusedoff), &mut inode_byte)?;
-				if inode_byte[0] & (1 << TABLE_INODE) == 0 {
-					return Err(err!(EIO));
-				}
-			}
-			if idx as u64 == table_group && bitmap.get(local_table as usize).copied() != Some(0) {
-				log::error!("PS5 allocation table block is not fully allocated");
+			let inode_byte = audit_slice(bytes, u64::from(cg.iusedoff), 1)?;
+			if inode_byte[0] & (1 << TABLE_INODE) == 0 {
 				return Err(err!(EIO));
-			}
-			let (free, partial) = region_maps(&bitmap);
-			let disk_free = word(record, 0x2c);
-			let disk_partial = word(record, 0x30);
-			let excluded = free & !disk_free & REGION_MASK;
-			excluded_free += u64::from(excluded.count_ones());
-			for (region, blocks) in bitmap.chunks(REGION_BLOCKS).enumerate() {
-				if excluded & (1 << region) != 0 {
-					excluded_blocks += blocks.len() as u64;
-				}
-			}
-			impossible_free += u64::from((disk_free & REGION_MASK & !free).count_ones());
-			free_matches += usize::from(free == disk_free & REGION_MASK);
-			partial_matches += usize::from(partial == disk_partial & REGION_MASK);
-			unknown_upper += usize::from(
-				disk_free & !REGION_MASK != 0x8000_0000 ||
-					disk_partial & !REGION_MASK != 0x8000_0000,
-			);
-			if free != disk_free & REGION_MASK || partial != disk_partial & REGION_MASK {
-				log::warn!("PS5 CG{idx}: region maps differ: stored {disk_free:#010x}/{disk_partial:#010x}, reconstructed {free:#010x}/{partial:#010x}");
 			}
 		}
+		if u64::from(idx) == table_group && bitmap.get(local_table as usize).copied() != Some(0) {
+			log::error!("PS5 allocation table block is not fully allocated");
+			return Err(err!(EIO));
+		}
+		let (free, partial) = region_maps(bitmap);
+		let disk_free = word(record, 0x2c);
+		let disk_partial = word(record, 0x30);
+		let excluded = free & !disk_free & REGION_MASK;
+		audit.excluded_free += u64::from(excluded.count_ones());
+		for (region, blocks) in bitmap.chunks(REGION_BLOCKS).enumerate() {
+			if excluded & (1 << region) != 0 {
+				audit.excluded_blocks += blocks.len() as u64;
+			}
+		}
+		audit.impossible_free += u64::from((disk_free & REGION_MASK & !free).count_ones());
+		audit.free_matches += usize::from(free == disk_free & REGION_MASK);
+		audit.partial_matches += usize::from(partial == disk_partial & REGION_MASK);
+		audit.unknown_upper += usize::from(
+			disk_free & !REGION_MASK != 0x8000_0000 || disk_partial & !REGION_MASK != 0x8000_0000,
+		);
+		if free != disk_free & REGION_MASK || partial != disk_partial & REGION_MASK {
+			log::warn!("PS5 CG{idx}: region maps differ: stored {disk_free:#010x}/{disk_partial:#010x}, reconstructed {free:#010x}/{partial:#010x}");
+		}
+		Ok(())
+	}
+
+	pub(super) fn ps5_finish_audit(&mut self, audit: Ps5Audit) {
+		let Ps5Audit {
+			table_bno,
+			free_matches,
+			partial_matches,
+			unknown_upper,
+			excluded_free,
+			excluded_blocks,
+			impossible_free,
+			..
+		} = audit;
+
 		log::warn!("PS5 allocation audit: free map {free_matches}/{}, partial map {partial_matches}/{}, unexpected upper bits in {unknown_upper} groups; unknown fields preserved; inspection only",
 			self.superblock.ncg, self.superblock.ncg);
 		log::warn!("PS5 allocation eligibility: {excluded_free} bitmap-free regions excluded ({excluded_blocks} full blocks), {impossible_free} advertised-free regions not bitmap-free; mask is advisory");
@@ -357,7 +603,6 @@ impl<R: Backend> Ufs<R> {
 		if self.profile == Profile::Ps5 {
 			self.ps5_table_fragment = Some(table_bno);
 		}
-		Ok(())
 	}
 }
 
@@ -377,13 +622,19 @@ mod tests {
 		sb.cstotal.nbfree = 1;
 		let config = Config::little();
 		let mut bytes = [0u8; 1376];
-		Decoder::new(Cursor::new(&mut bytes[..]), config).encode(&sb).unwrap();
+		Decoder::new(Cursor::new(&mut bytes[..]), config)
+			.encode(&sb)
+			.unwrap();
 		bytes[0x290..0x294].copy_from_slice(&100u32.to_le_bytes());
 		bytes[0x298..0x29c].copy_from_slice(&2u32.to_le_bytes());
 		bytes[0x2a0..0x2a4].copy_from_slice(&3u32.to_le_bytes());
 		bytes[0x2a4..0x2a8].copy_from_slice(&0x140000u32.to_le_bytes());
-		let sb: Superblock = Decoder::new(Cursor::new(&bytes[..]), config).decode().unwrap();
-		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+		let sb: Superblock = Decoder::new(Cursor::new(&bytes[..]), config)
+			.decode()
+			.unwrap();
+		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
+			.decode()
+			.unwrap();
 		cg.magic = CG_MAGIC;
 		cg.ndblk = 2048;
 		cg.freeoff = 1024;
@@ -395,21 +646,87 @@ mod tests {
 		let mut d = Decoder::new(Cursor::new(&mut image[..]), config);
 		d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
 		d.encode_at(cgo, &cg).unwrap();
-		d.encode_at(cgo + u64::from(cg.freeoff) + 128, &0xffu8).unwrap();
+		d.encode_at(cgo + u64::from(cg.freeoff) + 128, &0xffu8)
+			.unwrap();
 		let mut raw = vec![0x5a; 65536];
 		raw[4..8].copy_from_slice(&(RECORD_SIZE as u32).to_le_bytes());
 		raw[8..12].copy_from_slice(&100u32.to_le_bytes());
 		raw[HEADER_SIZE + 4..HEADER_SIZE + 8].copy_from_slice(&0x80000001u32.to_le_bytes());
 		d.write_at(table, &raw).unwrap();
-		(Ufs {
-			profile: Profile::Ps5,
-			ps5_table_fragment: Some(880),
-			ps5_pending: Default::default(),
-			session: Default::default(),
-			pins: Default::default(),
-			file: Decoder::new(BlockReader::new(Cursor::new(image), 8192, true), config),
-			superblock: sb,
-		}, table)
+		(
+			Ufs {
+				profile:            Profile::Ps5,
+				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
+				ps5_table_fragment: Some(880),
+				ps5_pending:        Default::default(),
+				session:            Default::default(),
+				pins:               Default::default(),
+				file:               Decoder::new(
+					BlockReader::new(Cursor::new(image), 8192, true),
+					config,
+				),
+				superblock:         sb,
+			},
+			table,
+		)
+	}
+
+	#[test]
+	fn sony_payload_candidates_prefer_aligned_regions_and_continue_until_a_hole() {
+		use super::super::balloc::AllocationClass;
+		let (mut fs, _) = checkpoint_fixture();
+		fs.superblock.ncg = 1;
+		fs.superblock.frag = 8;
+		fs.set_allocator(Allocator::Sony).unwrap();
+		let cgo = fs.cg_addr(0);
+		let mut cg: CylGroup = fs.file.decode_at(cgo).unwrap();
+		cg.ndblk = (4 * REGION_BLOCKS * 8) as u32;
+		cg.cs.nbfree = (4 * REGION_BLOCKS - 1) as i32;
+		fs.file.encode_at(cgo, &cg).unwrap();
+		let map = cgo + u64::from(cg.freeoff);
+		let mut bitmap = vec![0xff; 4 * REGION_BLOCKS];
+		bitmap[REGION_BLOCKS + 10] = 0;
+		fs.file.write_at(map, &bitmap).unwrap();
+
+		// Region zero is excluded, and region one is not entirely free.
+		let region2 = (2 * REGION_BLOCKS) as u64;
+		assert_eq!(
+			fs.sony_payload_candidate(None, 32, 0).unwrap(),
+			Some(AllocationClass::SonyRun {
+				cg:    0,
+				first: region2,
+				count: 32,
+			})
+		);
+		// Continue independently of the ordinary rotor, stopping at the
+		// first unavailable block rather than skipping a hole in this run.
+		bitmap[region2 as usize + 6] = 0;
+		bitmap[region2 as usize + 20] = 0;
+		fs.file.write_at(map, &bitmap).unwrap();
+		assert_eq!(
+			fs.sony_payload_candidate(Some((region2 + 6) * 8), 32, 0)
+				.unwrap(),
+			Some(AllocationClass::SonyRun {
+				cg:    0,
+				first: region2 + 7,
+				count: 13,
+			})
+		);
+		let region3 = (3 * REGION_BLOCKS) as u64;
+		assert_eq!(
+			fs.sony_payload_candidate(Some((region3 - 1) * 8), 32, 0)
+				.unwrap(),
+			Some(AllocationClass::SonyRun {
+				cg:    0,
+				first: region3,
+				count: 32,
+			})
+		);
+		// Exhaust aligned candidates without claiming partial regions.
+		bitmap[region3 as usize] = 0;
+		fs.file.write_at(map, &bitmap).unwrap();
+		assert_eq!(fs.sony_payload_candidate(None, 32, 0).unwrap(), None);
 	}
 
 	#[test]
@@ -428,9 +745,18 @@ mod tests {
 		assert_eq!(fs.ps5_extension_marker().unwrap(), Some(101));
 		assert_eq!(word(&allocated, HEADER_SIZE + 4), 0x80000000);
 		assert_eq!(&allocated[..8], &original[..8]);
-		assert_eq!(&allocated[HEADER_SIZE..HEADER_SIZE + 4], &original[HEADER_SIZE..HEADER_SIZE + 4]);
-		assert_eq!(&allocated[HEADER_SIZE + 12..HEADER_SIZE + 16], &original[HEADER_SIZE + 12..HEADER_SIZE + 16]);
-		assert_eq!(&allocated[HEADER_SIZE + RECORD_SIZE..], &original[HEADER_SIZE + RECORD_SIZE..]);
+		assert_eq!(
+			&allocated[HEADER_SIZE..HEADER_SIZE + 4],
+			&original[HEADER_SIZE..HEADER_SIZE + 4]
+		);
+		assert_eq!(
+			&allocated[HEADER_SIZE + 12..HEADER_SIZE + 16],
+			&original[HEADER_SIZE + 12..HEADER_SIZE + 16]
+		);
+		assert_eq!(
+			&allocated[HEADER_SIZE + RECORD_SIZE..],
+			&original[HEADER_SIZE + RECORD_SIZE..]
+		);
 		assert!(fs.ps5_pending.is_empty());
 		fs.blk_free(block.get(), 65536).unwrap();
 		fs.commit_pending().unwrap();
@@ -439,7 +765,10 @@ mod tests {
 		assert_eq!(word(&released, 8), 102);
 		assert_eq!(fs.ps5_extension_marker().unwrap(), Some(102));
 		assert_eq!(word(&released, HEADER_SIZE + 4), 0x80000001);
-		assert_eq!(&released[HEADER_SIZE + RECORD_SIZE..], &original[HEADER_SIZE + RECORD_SIZE..]);
+		assert_eq!(
+			&released[HEADER_SIZE + RECORD_SIZE..],
+			&original[HEADER_SIZE + RECORD_SIZE..]
+		);
 		fs.commit_pending().unwrap();
 		assert_eq!(fs.ps5_extension_marker().unwrap(), Some(102));
 		let companion: u32 = fs.file.decode_at(SBLOCK_UFS2 as u64 + 0x2a4).unwrap();
@@ -469,7 +798,7 @@ mod tests {
 		map[0] = 0;
 		map[1] = 0b01101100;
 		map[REGION_BLOCKS + 5] = 0;
-		eager_record(&mut rec, &map, (map.len()*8) as u32).unwrap();
+		eager_record(&mut rec, &map, (map.len() * 8) as u32).unwrap();
 		assert_eq!(word(&rec, 0), 0x12345678);
 		assert_eq!(word(&rec, 4), 0x900007fe);
 		assert_eq!(word(&rec, 8), 4);
@@ -478,7 +807,7 @@ mod tests {
 		assert_eq!(word(&rec, 0x2c), 0xc0000004);
 		assert_eq!(word(&rec, 0x30), 0x84000002);
 		map[REGION_BLOCKS + 5] = 0xff;
-		eager_record(&mut rec, &map, (map.len()*8) as u32).unwrap();
+		eager_record(&mut rec, &map, (map.len() * 8) as u32).unwrap();
 		assert_eq!(word(&rec, 0x2c), 0xc0000006);
 		assert_eq!(word(&rec, 0x30), 0x84000000);
 	}
@@ -491,7 +820,7 @@ mod tests {
 		map[..106].fill(0);
 		// Only 3 trailing bits are valid; upper padding must not count.
 		map[REGION_BLOCKS + 192] = 0xf7;
-		let ndblk = ((map.len()-1)*8+3) as u32;
+		let ndblk = ((map.len() - 1) * 8 + 3) as u32;
 		eager_record(&mut rec, &map, ndblk).unwrap();
 		assert_eq!(word(&rec, 4), 86);
 		assert_eq!(word(&rec, 8), 3);
@@ -504,14 +833,13 @@ mod tests {
 	fn eager_exact_multiple_and_nonzero_wrap() {
 		let mut rec = [0u8; RECORD_SIZE];
 		let map = vec![0xff; REGION_BLOCKS];
-		eager_record(&mut rec, &map, (map.len()*8) as u32).unwrap();
+		eager_record(&mut rec, &map, (map.len() * 8) as u32).unwrap();
 		assert_eq!(word(&rec, 4), 2048);
 		assert_eq!(word(&rec, 0x2c), 1);
 		assert_eq!(advance_marker(123, 0), 123);
 		assert_eq!(advance_marker(u32::MAX, 1), 1);
-		assert_eq!(advance_marker(u32::MAX-1, 3), 2);
+		assert_eq!(advance_marker(u32::MAX - 1, 3), 2);
 	}
-
 
 	#[test]
 	fn ps5_region_maps_ignore_reserved_partial_region_zero() {

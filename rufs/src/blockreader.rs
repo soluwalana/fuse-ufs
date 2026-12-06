@@ -4,12 +4,17 @@ use std::{
 	io::{self, BufRead, Read, Result as IoResult, Seek, SeekFrom, Write},
 	path::Path,
 	sync::{
-		atomic::{AtomicBool, Ordering},
+		atomic::{AtomicU8, Ordering},
+		mpsc,
 		Arc,
 	},
 	thread::JoinHandle,
 	time::Instant,
 };
+
+// Batch physically adjacent backing pages within a single ordering phase.
+// Never coalesce across prepare/publish or across a durability fence.
+const COALESCED_WRITE_BYTES: usize = 4 * 1024 * 1024;
 
 pub trait Backend: Read + Write + Seek {}
 
@@ -23,47 +28,98 @@ fn backend_err(e: io::Error) -> io::Error {
 
 // One append-only transaction. Pages in the two phases must be disjoint;
 // a publication page must never be sent to the backend in phase one.
+#[derive(Clone, Copy)]
+enum SonyPhase {
+	Table,
+	Marker,
+}
+
 #[derive(Default)]
 struct WriteEpoch {
 	pos:             u64,
 	publishing:      bool,
 	prepare:         BTreeMap<u64, Vec<u8>>,
 	publish:         BTreeMap<u64, Vec<u8>>,
+	sony_phase:      Option<SonyPhase>,
+	sony_table:      BTreeMap<u64, Vec<u8>>,
+	sony_marker:     BTreeMap<u64, Vec<u8>>,
 	// Newly allocated indirect tables cannot be reached from the backing
 	// image until this epoch publishes its existing-parent/inode links.
 	detached_tables: BTreeSet<u64>,
 }
 
-// Exactly one immutable epoch may be in flight. Keeping its pages until
-// join lets foreground reads see committed-in-memory data even while the
-// worker is partway through a physical write. The worker owns no cursor
-// or mutable filesystem state.
+impl WriteEpoch {
+	fn page(&self, start: u64) -> Option<&Vec<u8>> {
+		self.sony_marker
+			.get(&start)
+			.or_else(|| self.sony_table.get(&start))
+			.or_else(|| self.publish.get(&start))
+			.or_else(|| self.prepare.get(&start))
+	}
+}
+
+// One immutable epoch can be in flight. The completion channel is also
+// a join point: dropping a filesystem never detaches an active device write.
 struct InFlight {
 	epoch:      Arc<WriteEpoch>,
 	generation: u64,
-	success:    Arc<AtomicBool>,
-	handle:     Option<JoinHandle<IoResult<()>>>,
+	status:     Arc<AtomicU8>,
+	result:     Option<mpsc::Receiver<IoResult<()>>>,
 }
 
 impl InFlight {
 	fn failed(&self) -> bool {
-		self.handle.as_ref().is_some_and(|h| h.is_finished()) &&
-			!self.success.load(Ordering::Acquire)
+		self.status.load(Ordering::Acquire) == 2
 	}
 
 	fn join(&mut self) -> IoResult<()> {
-		self.handle
+		self.result
 			.take()
 			.expect("in-flight worker already joined")
-			.join()
-			.map_err(|_| io::Error::other("ordered writeback worker panicked"))?
+			.recv()
+			.map_err(|_| io::Error::other("ordered writeback worker disconnected"))?
 	}
 }
 
 impl Drop for InFlight {
 	fn drop(&mut self) {
-		// Never detach a device writer, including on an aborted mount.
-		// An uncommitted foreground epoch is discarded, not published.
+		if self.result.is_some() {
+			let _ = self.join();
+		}
+	}
+}
+
+#[cfg(unix)]
+type WriteJob = Box<dyn FnOnce() + Send>;
+
+#[cfg(unix)]
+struct WriteWorker {
+	sender: Option<mpsc::SyncSender<WriteJob>>,
+	handle: Option<JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl WriteWorker {
+	fn new() -> IoResult<Self> {
+		let (sender, receiver) = mpsc::sync_channel::<WriteJob>(1);
+		let handle = std::thread::Builder::new()
+			.name("ufs-writeback".into())
+			.spawn(move || {
+				while let Ok(job) = receiver.recv() {
+					job();
+				}
+			})?;
+		Ok(Self {
+			sender: Some(sender),
+			handle: Some(handle),
+		})
+	}
+}
+
+#[cfg(unix)]
+impl Drop for WriteWorker {
+	fn drop(&mut self) {
+		drop(self.sender.take());
 		if let Some(handle) = self.handle.take() {
 			let _ = handle.join();
 		}
@@ -75,10 +131,12 @@ fn write_epoch_file(file: &File, epoch: &WriteEpoch) -> IoResult<()> {
 	use std::os::unix::fs::FileExt;
 
 	fn write_pages(file: &File, pages: &BTreeMap<u64, Vec<u8>>) -> IoResult<()> {
-		let mut run = Vec::with_capacity(1024 * 1024);
+		let mut run = Vec::with_capacity(COALESCED_WRITE_BYTES);
 		let mut start = 0;
 		for (&pos, page) in pages {
-			if !run.is_empty() && (pos != start + run.len() as u64 || run.len() >= 1024 * 1024) {
+			if !run.is_empty() &&
+				(pos != start + run.len() as u64 || run.len() >= COALESCED_WRITE_BYTES)
+			{
 				file.write_all_at(&run, start).map_err(backend_err)?;
 				run.clear();
 			}
@@ -97,8 +155,29 @@ fn write_epoch_file(file: &File, epoch: &WriteEpoch) -> IoResult<()> {
 	// seek cursor. The two fences are deliberately not combined.
 	write_pages(file, &epoch.prepare)?;
 	file.sync_data().map_err(backend_err)?;
-	write_pages(file, &epoch.publish)?;
-	file.sync_data().map_err(backend_err)
+	if !epoch.publish.is_empty() {
+		write_pages(file, &epoch.publish)?;
+		file.sync_data().map_err(backend_err)?;
+	}
+	// Sony's derived table is published only after standard UFS metadata;
+	// its primary superblock marker must not precede the table's fence.
+	if !epoch.sony_table.is_empty() {
+		write_pages(file, &epoch.sony_table)?;
+		file.sync_data().map_err(backend_err)?;
+	}
+	if !epoch.sony_marker.is_empty() {
+		write_pages(file, &epoch.sony_marker)?;
+		file.sync_data().map_err(backend_err)?;
+	}
+	// Verify the physical final pages, not the foreground overlay.
+	for (&pos, page) in epoch.sony_table.iter().chain(epoch.sony_marker.iter()) {
+		let mut actual = vec![0; page.len()];
+		file.read_exact_at(&mut actual, pos).map_err(backend_err)?;
+		if actual != *page {
+			return Err(io::Error::other("Sony checkpoint readback mismatch"));
+		}
+	}
+	Ok(())
 }
 
 /// Block-level Abstraction Layer.
@@ -125,6 +204,8 @@ pub struct BlockReader<T: Backend> {
 	inflight:        Option<InFlight>,
 	#[cfg(unix)]
 	async_file:      Option<Arc<File>>,
+	#[cfg(unix)]
+	worker:          Option<WriteWorker>,
 	writeback_limit: usize,
 	// File-backed images require a real durability fence; memory fixtures
 	// have no volatile device cache.
@@ -154,7 +235,10 @@ impl BlockReader<File> {
 		if !self.rw || self.staged.is_some() || self.inflight.is_some() {
 			return Err(io::Error::from_raw_os_error(libc::EINVAL));
 		}
-		self.async_file = Some(Arc::new(self.inner.try_clone().map_err(backend_err)?));
+		let file = self.inner.try_clone().map_err(backend_err)?;
+		let worker = WriteWorker::new()?;
+		self.async_file = Some(Arc::new(file));
+		self.worker = Some(worker);
 		Ok(())
 	}
 
@@ -206,6 +290,8 @@ impl<T: Backend> BlockReader<T> {
 			inflight: None,
 			#[cfg(unix)]
 			async_file: None,
+			#[cfg(unix)]
+			worker: None,
 			writeback_limit: 0,
 			fence: None,
 		}
@@ -257,7 +343,11 @@ impl<T: Backend> BlockReader<T> {
 
 	pub(crate) fn staged_bytes(&self) -> usize {
 		self.staged.as_ref().map_or(0, |epoch| {
-			(epoch.prepare.len() + epoch.publish.len()) * self.block.len()
+			(epoch.prepare.len() +
+				epoch.publish.len() +
+				epoch.sony_table.len() +
+				epoch.sony_marker.len()) *
+				self.block.len()
 		})
 	}
 
@@ -270,6 +360,9 @@ impl<T: Backend> BlockReader<T> {
 			return Err(io::Error::from_raw_os_error(libc::EROFS));
 		}
 		if let Some(epoch) = self.staged.as_mut() {
+			if epoch.sony_phase.is_some() {
+				return Err(io::Error::other("sealed Sony allocation epoch"));
+			}
 			epoch.publishing = false;
 			return Ok(());
 		}
@@ -296,6 +389,31 @@ impl<T: Backend> BlockReader<T> {
 			.publishing = true;
 	}
 
+	/// Final two phases are allowed to supersede standard publication pages,
+	/// but never become visible to the physical writer before their fences.
+	pub(crate) fn stage_sony_table(&mut self) {
+		let epoch = self.staged.as_mut().expect("no allocation epoch");
+		assert!(epoch.sony_phase.is_none());
+		epoch.sony_phase = Some(SonyPhase::Table);
+	}
+
+	pub(crate) fn stage_sony_marker(&mut self) {
+		let epoch = self.staged.as_mut().expect("no allocation epoch");
+		assert!(matches!(epoch.sony_phase, Some(SonyPhase::Table)));
+		epoch.sony_phase = Some(SonyPhase::Marker);
+	}
+
+	pub(crate) fn can_submit_async(&self) -> bool {
+		#[cfg(unix)]
+		{
+			self.async_file.is_some() && self.worker.is_some()
+		}
+		#[cfg(not(unix))]
+		{
+			false
+		}
+	}
+
 	/// Register a new, fully initialized indirect table in this epoch.
 	/// Only the allocator of an unreachable table may call this method.
 	pub(crate) fn mark_detached_table(&mut self, pos: u64) {
@@ -318,19 +436,11 @@ impl<T: Backend> BlockReader<T> {
 		}
 		self.cached_start = None;
 		let epoch = self.staged.as_ref().expect("no allocation epoch");
-		if let Some(page) = epoch
-			.publish
-			.get(&start)
-			.or_else(|| epoch.prepare.get(&start))
-			.or_else(|| {
-				self.inflight.as_ref().and_then(|flight| {
-					flight
-						.epoch
-						.publish
-						.get(&start)
-						.or_else(|| flight.epoch.prepare.get(&start))
-				})
-			}) {
+		if let Some(page) = epoch.page(start).or_else(|| {
+			self.inflight
+				.as_ref()
+				.and_then(|flight| flight.epoch.page(start))
+		}) {
 			self.block.copy_from_slice(page);
 		} else {
 			self.inner
@@ -357,10 +467,11 @@ impl<T: Backend> BlockReader<T> {
 			return Ok(0);
 		}
 		// Reject cross-phase page aliasing before modifying the overlay.
-		let conflict = if epoch.publishing {
-			epoch.prepare.contains_key(&start)
-		} else {
-			epoch.publish.contains_key(&start)
+		let conflict = match epoch.sony_phase {
+			Some(SonyPhase::Table) => epoch.sony_marker.contains_key(&start),
+			Some(SonyPhase::Marker) => epoch.sony_table.contains_key(&start),
+			None if epoch.publishing => epoch.prepare.contains_key(&start),
+			None => epoch.publish.contains_key(&start),
 		};
 		if conflict {
 			return Err(io::Error::other("allocation epoch phase page overlap"));
@@ -372,10 +483,11 @@ impl<T: Backend> BlockReader<T> {
 		self.block[off..off + n].copy_from_slice(&buf[..n]);
 		self.cached_start = Some(start);
 		let epoch = self.staged.as_mut().expect("no allocation epoch");
-		let pages = if epoch.publishing {
-			&mut epoch.publish
-		} else {
-			&mut epoch.prepare
+		let pages = match epoch.sony_phase {
+			Some(SonyPhase::Table) => &mut epoch.sony_table,
+			Some(SonyPhase::Marker) => &mut epoch.sony_marker,
+			None if epoch.publishing => &mut epoch.publish,
+			None => &mut epoch.prepare,
 		};
 		pages.insert(start, self.block.clone());
 		epoch.pos = pos
@@ -388,10 +500,12 @@ impl<T: Backend> BlockReader<T> {
 	// Sorted, bounded contiguous runs reduce seeks and writes. These are
 	// full backing pages, so no read-modify-write is needed.
 	fn write_staged_pages(&mut self, pages: BTreeMap<u64, Vec<u8>>) -> IoResult<()> {
-		let mut run = Vec::new();
+		let mut run = Vec::with_capacity(COALESCED_WRITE_BYTES);
 		let mut start = 0;
 		for (pos, page) in pages {
-			if !run.is_empty() && (pos != start + run.len() as u64 || run.len() >= 1024 * 1024) {
+			if !run.is_empty() &&
+				(pos != start + run.len() as u64 || run.len() >= COALESCED_WRITE_BYTES)
+			{
 				self.write_aligned_at(start, &run)?;
 				run.clear();
 			}
@@ -462,34 +576,36 @@ impl<T: Backend> BlockReader<T> {
 		let pos = epoch.pos;
 		let epoch = Arc::new(epoch);
 		let worker_epoch = Arc::clone(&epoch);
-		let success = Arc::new(AtomicBool::new(false));
-		let worker_success = Arc::clone(&success);
+		let status = Arc::new(AtomicU8::new(0));
+		let worker_status = Arc::clone(&status);
+		let (complete, result) = mpsc::channel();
 		let limit = self.writeback_limit;
-		let handle = std::thread::Builder::new()
-			.name("ufs-writeback".into())
-			.spawn(move || {
-				let start = Instant::now();
-				let result = write(&worker_epoch);
-				worker_success.store(result.is_ok(), Ordering::Release);
-				log::info!(
-					"writeback_commit reason=threshold bytes={bytes} limit={limit} elapsed_ms={} success={}",
-					start.elapsed().as_millis(), result.is_ok()
-				);
-				result
-			});
-		let handle = match handle {
-			Ok(handle) => handle,
-			Err(e) => {
-				// No retry or publication after a failed submission.
-				self.write_failed = true;
-				return Err(e);
-			}
-		};
+		let job = Box::new(move || {
+			let start = Instant::now();
+			let result =
+				std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(&worker_epoch)))
+					.unwrap_or_else(|_| Err(io::Error::other("ordered writeback worker panicked")));
+			worker_status.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release);
+			log::info!(
+				"writeback_commit reason=threshold bytes={bytes} limit={limit} elapsed_ms={} success={}",
+				start.elapsed().as_millis(), result.is_ok()
+			);
+			let _ = complete.send(result);
+		});
+		let sent = self
+			.worker
+			.as_ref()
+			.and_then(|worker| worker.sender.as_ref())
+			.is_some_and(|sender| sender.send(job).is_ok());
+		if !sent {
+			self.write_failed = true;
+			return Err(io::Error::other("ordered writeback worker unavailable"));
+		}
 		self.inflight = Some(InFlight {
 			epoch,
 			generation: self.write_epoch,
-			success,
-			handle: Some(handle),
+			status,
+			result: Some(result),
 		});
 		// Preserve the logical cursor but reset the phase maps. Reads and
 		// partial-page writes now prefer active > frozen > backing.
@@ -512,14 +628,20 @@ impl<T: Backend> BlockReader<T> {
 		};
 		self.cached_start = None;
 		self.idx = self.block.len();
+		if epoch.sony_phase.is_some() {
+			self.write_failed = true;
+			return Err(io::Error::other("sealed Sony epoch was not submitted"));
+		}
 		let prepared = epoch.prepare.len();
 		let published = epoch.publish.len();
 		let result = (|| {
 			if prepared != 0 || published != 0 {
 				self.write_staged_pages(epoch.prepare)?;
 				self.ordering_barrier()?;
-				self.write_staged_pages(epoch.publish)?;
-				self.ordering_barrier()?;
+				if published != 0 {
+					self.write_staged_pages(epoch.publish)?;
+					self.ordering_barrier()?;
+				}
 				log::debug!("ordered append commit: {prepared} prerequisite pages, {published} publication pages");
 			}
 			self.seek(SeekFrom::Start(epoch.pos))?;
@@ -1204,6 +1326,52 @@ mod t {
 
 	#[cfg(unix)]
 	#[test]
+	fn sony_epochs_preserve_final_overlay_and_reuse_worker() {
+		let mut br = harness(true);
+		let bs = br.blksize();
+		br.set_writeback_limit(bs * 4);
+		br.enable_async_writeback().unwrap();
+		br.stage_prepare().unwrap();
+		br.write_aligned_at(bs as u64, &vec![1; bs]).unwrap();
+		br.stage_publish();
+		br.write_aligned_at(0, &vec![2; bs]).unwrap();
+		br.stage_sony_table();
+		br.write_aligned_at(2 * bs as u64, &vec![3; bs]).unwrap();
+		br.stage_sony_marker();
+		br.seek(SeekFrom::Start(8)).unwrap();
+		br.write_all(&[4; 8]).unwrap();
+		let (release, gate) = mpsc::channel();
+		let file = br.inner.try_clone().unwrap();
+		br.start_async_commit(move |epoch| {
+			gate.recv().map_err(io::Error::other)?;
+			write_epoch_file(&file, epoch)
+		})
+		.unwrap();
+		let mut page = vec![0; bs];
+		br.read_aligned_at(0, &mut page).unwrap();
+		assert_eq!(
+			&page[..16],
+			&[2, 2, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4]
+		);
+		br.read_aligned_at(2 * bs as u64, &mut page).unwrap();
+		assert_eq!(page, vec![3; bs]);
+		br.stage_prepare().unwrap();
+		br.stage_publish();
+		br.seek(SeekFrom::Start(16)).unwrap();
+		br.write_all(&[5; 8]).unwrap();
+		release.send(()).unwrap();
+		br.submit_staged().unwrap();
+		br.commit_staged().unwrap();
+		br.read_aligned_at(0, &mut page).unwrap();
+		assert_eq!(
+			&page[8..24],
+			&[4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5]
+		);
+		assert!(!br.needs_sync().unwrap());
+	}
+
+	#[cfg(unix)]
+	#[test]
 	fn async_failure_never_publishes_successor() {
 		use std::os::unix::fs::FileExt;
 		let mut br = harness(true);
@@ -1257,6 +1425,58 @@ mod t {
 		br.fence = Some(|_| Err(io::Error::other("injected fence failure")));
 		assert!(br.ordering_barrier().is_err());
 		assert!(br.needs_sync().unwrap());
+	}
+
+	#[test]
+	fn contiguous_phase_writes_are_batched_without_crossing_gaps() {
+		struct Counting {
+			data:   io::Cursor<Vec<u8>>,
+			writes: Vec<(u64, usize)>,
+		}
+		impl Read for Counting {
+			fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+				self.data.read(buf)
+			}
+		}
+		impl Write for Counting {
+			fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+				self.writes.push((self.data.position(), buf.len()));
+				self.data.write(buf)
+			}
+
+			fn flush(&mut self) -> IoResult<()> {
+				Ok(())
+			}
+		}
+		impl Seek for Counting {
+			fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> {
+				self.data.seek(pos)
+			}
+		}
+		let bs = 8192;
+		let mut br = BlockReader::new(
+			Counting {
+				data:   io::Cursor::new(vec![0; 6 * 1024 * 1024]),
+				writes: Vec::new(),
+			},
+			bs,
+			true,
+		);
+		let mut pages = BTreeMap::new();
+		for pos in (0..COALESCED_WRITE_BYTES + bs).step_by(bs) {
+			pages.insert(pos as u64, vec![7; bs]);
+		}
+		pages.insert((COALESCED_WRITE_BYTES + 2 * bs) as u64, vec![9; bs]);
+		br.write_staged_pages(pages).unwrap();
+		assert_eq!(
+			br.inner.writes,
+			vec![
+				(0, COALESCED_WRITE_BYTES),
+				(COALESCED_WRITE_BYTES as u64, bs),
+				((COALESCED_WRITE_BYTES + 2 * bs) as u64, bs),
+			]
+		);
+		assert_eq!(br.inner.data.get_ref()[COALESCED_WRITE_BYTES + bs], 0);
 	}
 
 	#[test]

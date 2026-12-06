@@ -1,6 +1,116 @@
 use super::*;
 use crate::err;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AllocationClass {
+	Any,
+	Ps4Payload,
+	Ps4Indirect,
+	// Exact bitmap-verified candidate, scoped to a single CG.
+	SonyRun { cg: u64, first: u64, count: u64 },
+	SonyTableGroup(u64),
+	SonyTableAny,
+	SonyTableFallback(u64),
+}
+
+// Known observed strides only; traverse all remaining cycles as well.
+fn ps5_group_order(ncg: u64, start: u64) -> Vec<u64> {
+	let stride = match ncg {
+		74 => 4,
+		144 => 10,
+		_ => 1,
+	};
+	let mut seen = vec![false; ncg as usize];
+	let mut order = Vec::with_capacity(ncg as usize);
+	for seed in (0..ncg).map(|i| (start + stride + i) % ncg) {
+		let mut group = seed;
+		while !seen[group as usize] {
+			seen[group as usize] = true;
+			order.push(group);
+			group = (group + stride) % ncg;
+		}
+	}
+	order
+}
+
+#[cfg(test)]
+#[test]
+fn ps5_stride_order_covers_all_groups() {
+	for (ncg, stride) in [(74, 4), (144, 10), (1147, 1)] {
+		let mut order = ps5_group_order(ncg, 3);
+		assert_eq!(order[0], (3 + stride) % ncg);
+		assert_eq!(order[1], (3 + 2 * stride) % ncg);
+		order.sort_unstable();
+		assert_eq!(order, (0..ncg).collect::<Vec<_>>());
+	}
+}
+
+// PS4 payloads begin in their inode's home CG; continuation is based on
+// the preceding logical data block, not on the shared allocation rotor.
+fn ps4_payload_cursor(previous: Option<u64>, home: u64, fpg: u64, frag: u64) -> (u64, usize) {
+	previous.map_or((home, 2048), |p| (p / fpg, (p % fpg / frag) as usize + 1))
+}
+
+#[cfg(test)]
+#[test]
+fn ps4_payload_cursor_uses_home_then_previous_block() {
+	let fpg = 425984;
+	assert_eq!(ps4_payload_cursor(None, 61, fpg, 8), (61, 2048));
+	assert_eq!(ps4_payload_cursor(None, 70, fpg, 8), (70, 2048));
+	assert_eq!(
+		ps4_payload_cursor(Some(62 * fpg + 2048 * 8), 61, fpg, 8),
+		(62, 2049)
+	);
+}
+
+impl AllocationClass {
+	// The observed Sony region coordinates are fixed within each CG.
+	fn group(self) -> Option<u64> {
+		match self {
+			Self::SonyRun { cg, .. } | Self::SonyTableGroup(cg) | Self::SonyTableFallback(cg) => {
+				Some(cg)
+			}
+			_ => None,
+		}
+	}
+
+	fn bounds(self, nblocks: u64) -> (u64, u64) {
+		let split = nblocks.min(2048);
+		match self {
+			Self::Any => (0, nblocks),
+			Self::Ps4Payload => (split, nblocks),
+			Self::Ps4Indirect | Self::SonyTableGroup(_) | Self::SonyTableAny => (0, split),
+			Self::SonyTableFallback(_) => (0, nblocks),
+			Self::SonyRun { first, count, .. } => {
+				(first.min(nblocks), first.saturating_add(count).min(nblocks))
+			}
+		}
+	}
+}
+
+#[cfg(test)]
+#[test]
+fn sony_placement_bounds_preserve_short_groups() {
+	assert_eq!(AllocationClass::Ps4Payload.bounds(53248), (2048, 53248));
+	assert_eq!(AllocationClass::Ps4Indirect.bounds(53248), (0, 2048));
+	assert_eq!(AllocationClass::Ps4Payload.bounds(100), (100, 100));
+	assert_eq!(AllocationClass::Ps4Indirect.bounds(100), (0, 100));
+	assert_eq!(AllocationClass::Any.bounds(100), (0, 100));
+	let run = AllocationClass::SonyRun {
+		cg:    3,
+		first: 2051,
+		count: 7,
+	};
+	assert_eq!(run.group(), Some(3));
+	assert_eq!(run.bounds(53248), (2051, 2058));
+	assert_eq!(run.bounds(2054), (2051, 2054));
+	assert_eq!(AllocationClass::SonyTableGroup(2).bounds(53248), (0, 2048));
+	assert_eq!(
+		AllocationClass::SonyTableFallback(2).bounds(53248),
+		(0, 53248)
+	);
+}
+
 // Scan complete blocks, starting at the allocation hint and wrapping once.
 // Incomplete blocks at the end of a cylinder group are never candidates.
 #[cfg(test)]
@@ -293,6 +403,9 @@ fn fragment_summary(bitmap: &[u8], ndblk: u64, frag: u64) -> (i64, i64, [u32; MA
 	for start in (0..ndblk).step_by(frag as usize) {
 		let width = frag.min(ndblk - start);
 		let bits = (bitmap[(start / 8) as usize] >> (start % 8)) & ((1u16 << width) - 1) as u8;
+		if bits == 0 {
+			continue;
+		}
 		if width == frag && bits == ((1u16 << frag) - 1) as u8 {
 			nbfree += 1;
 		} else {
@@ -452,17 +565,29 @@ impl<R: Backend> Ufs<R> {
 		Ok(Some((cap, count, sum, map)))
 	}
 
+	#[cfg(test)]
 	pub(super) fn cg_check_clusters(&mut self, idx: u64, cg: &CylGroup) -> IoResult<()> {
+		let mut bytes = vec![0; self.superblock.bsize as usize];
+		self.file.read_extent_at(self.cg_addr(idx), &mut bytes)?;
+		self.cg_check_clusters_buffer(idx, cg, &bytes)
+	}
+
+	pub(super) fn cg_check_clusters_buffer(
+		&self,
+		idx: u64,
+		cg: &CylGroup,
+		bytes: &[u8],
+	) -> IoResult<()> {
 		let Some((cap, count, sum, map)) = self.cluster_layout(cg)? else {
 			return Ok(());
 		};
-		let cgo = self.cg_addr(idx);
 		let frag = self.superblock.frag as usize;
-		let mut bitmap = vec![0u8; (cg.ndblk as usize).div_ceil(8)];
-		self.file
-			.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
-		let mut clusters = vec![0u8; count.div_ceil(8)];
-		self.file.read_at(cgo + map, &mut clusters)?;
+		let bitmap = audit_slice(
+			bytes,
+			u64::from(cg.freeoff),
+			u64::from(cg.ndblk).div_ceil(8),
+		)?;
+		let clusters = audit_slice(bytes, map, count.div_ceil(8) as u64)?;
 		let full = ((1u16 << frag) - 1) as u8;
 		for block in 0..count {
 			let start = block * frag;
@@ -472,9 +597,10 @@ impl<R: Backend> Ufs<R> {
 				return Err(err!(EIO));
 			}
 		}
-		let expected = cluster_runs(&clusters, count, cap);
+		let expected = cluster_runs(clusters, count, cap);
 		for (i, &n) in expected.iter().enumerate().skip(1) {
-			if self.file.decode_at::<u32>(cgo + sum + i as u64 * 4)? != n {
+			let raw = audit_slice(bytes, sum + i as u64 * 4, 4)?;
+			if Decoder::new(Cursor::new(raw), self.file.config()).decode::<u32>()? != n {
 				log::error!("CG{idx}: invalid cluster run summary");
 				return Err(err!(EIO));
 			}
@@ -526,7 +652,19 @@ impl<R: Backend> Ufs<R> {
 
 	// Audit rather than silently repair pre-existing inconsistencies.
 	// This is called once at writable mount, not on every allocation.
+	#[cfg(test)]
 	pub(super) fn cg_check_fragments(&mut self, idx: u64, cg: &CylGroup) -> IoResult<()> {
+		let mut bytes = vec![0; self.superblock.bsize as usize];
+		self.file.read_extent_at(self.cg_addr(idx), &mut bytes)?;
+		self.cg_check_fragments_buffer(idx, cg, &bytes)
+	}
+
+	pub(super) fn cg_check_fragments_buffer(
+		&self,
+		idx: u64,
+		cg: &CylGroup,
+		bytes: &[u8],
+	) -> IoResult<()> {
 		let frag = self.superblock.frag as u64;
 		let ndblk = u64::from(cg.ndblk);
 		let fpg = self.superblock.fpg as u64;
@@ -540,9 +678,7 @@ impl<R: Backend> Ufs<R> {
 		{
 			return Err(err!(EIO));
 		}
-		let mut bitmap = vec![0; len as usize];
-		self.file
-			.read_at(self.cg_addr(idx) + u64::from(cg.freeoff), &mut bitmap)?;
+		let bitmap = audit_slice(bytes, u64::from(cg.freeoff), len)?;
 		let base = idx * fpg;
 		for (start, end) in self.reserved_ranges(idx) {
 			for bno in start.max(base)..end.min(base + ndblk) {
@@ -553,7 +689,7 @@ impl<R: Backend> Ufs<R> {
 				}
 			}
 		}
-		let (blocks, frags, runs) = fragment_summary(&bitmap, ndblk, frag);
+		let (blocks, frags, runs) = fragment_summary(bitmap, ndblk, frag);
 		if blocks != i64::from(cg.cs.nbfree) ||
 			frags != i64::from(cg.cs.nffree) ||
 			runs[1..frag as usize] != cg.frsum[1..frag as usize]
@@ -720,6 +856,14 @@ impl<R: Backend> Ufs<R> {
 	// Only used while reserving a detached batch. The caller must persist
 	// the accumulated superblock counts before any pointers are published.
 	pub(super) fn blk_alloc_full_inner(&mut self, persist: bool) -> IoResult<NonZeroU64> {
+		self.blk_alloc_full_class(persist, AllocationClass::Any)
+	}
+
+	pub(super) fn blk_alloc_full_class(
+		&mut self,
+		persist: bool,
+		class: AllocationClass,
+	) -> IoResult<NonZeroU64> {
 		self.assert_rw()?;
 		let sb = &self.superblock;
 		let frag = sb.frag as u64;
@@ -727,13 +871,23 @@ impl<R: Backend> Ufs<R> {
 		let ncg = sb.ncg as u64;
 		let bsize = sb.bsize as u64;
 		let size = sb.size as u64;
-		let start = if sb.cgrotor >= 0 && (sb.cgrotor as u64) < ncg {
+		let start = if let Some(group) = class.group() {
+			if group >= ncg {
+				return Err(err!(EIO));
+			}
+			group
+		} else if class == AllocationClass::SonyTableAny {
+			0
+		} else if sb.cgrotor >= 0 && (sb.cgrotor as u64) < ncg {
 			sb.cgrotor as u64
 		} else {
 			0
 		};
 
 		for i in (start..ncg).chain(0..start) {
+			if class.group().is_some_and(|group| group != i) {
+				break;
+			}
 			let cgo = self.cg_addr(i);
 			let mut cg: CylGroup = self.file.decode_at(cgo)?;
 			if cg.magic != CG_MAGIC || cg.ndblk as u64 > fpg {
@@ -752,13 +906,23 @@ impl<R: Backend> Ufs<R> {
 			// the rotor. Do not read the entire CG bitmap for each block.
 			let bitmap_off = cgo + u64::from(cg.freeoff);
 			let window = self.file.inner().blksize().min(bitmap_len as usize);
-			if let Some(bno) = find_free_block_windowed(
-				ndblk,
+			let (first, end) = class.bounds(ndblk / frag);
+			if first == end {
+				continue;
+			}
+			let base = first * frag;
+			if let Some(local) = find_free_block_windowed(
+				(end - first) * frag,
 				frag,
-				u64::from(cg.rotor),
+				if matches!(class, AllocationClass::SonyRun { .. }) {
+					0
+				} else {
+					u64::from(cg.rotor).saturating_sub(base)
+				},
 				window.max(1),
-				|off, out| self.file.read_at(bitmap_off + off, out),
+				|off, out| self.file.read_at(bitmap_off + base / 8 + off, out),
 			)? {
+				let bno = base + local;
 				let global = i * fpg + bno;
 				let blkno = NonZeroU64::new(global).ok_or_else(|| err!(EIO))?;
 				if global >= size || frag > size - global {
@@ -792,6 +956,14 @@ impl<R: Backend> Ufs<R> {
 	/// best partial run and let the caller continue. No pointer is published
 	/// and the caller must persist the accumulated superblock counts.
 	pub(super) fn blk_alloc_run(&mut self, wanted: usize) -> IoResult<(NonZeroU64, usize)> {
+		self.blk_alloc_run_class(wanted, AllocationClass::Any)
+	}
+
+	pub(super) fn blk_alloc_run_class(
+		&mut self,
+		wanted: usize,
+		class: AllocationClass,
+	) -> IoResult<(NonZeroU64, usize)> {
 		self.assert_rw()?;
 		let sb = &self.superblock;
 		let frag = sb.frag as u64;
@@ -801,12 +973,23 @@ impl<R: Backend> Ufs<R> {
 		if wanted == 0 || wanted > 32 || !matches!(frag, 1 | 2 | 4 | 8) {
 			return Err(err!(EINVAL));
 		}
-		let start = if sb.cgrotor >= 0 && (sb.cgrotor as u64) < ncg {
+		let start = if let Some(group) = class.group() {
+			if group >= ncg {
+				return Err(err!(EIO));
+			}
+			group
+		} else if class == AllocationClass::SonyTableAny {
+			0
+		} else if sb.cgrotor >= 0 && (sb.cgrotor as u64) < ncg {
 			sb.cgrotor as u64
 		} else {
 			0
 		};
+
 		for i in (start..ncg).chain(0..start) {
+			if class.group().is_some_and(|group| group != i) {
+				break;
+			}
 			let cgo = self.cg_addr(i);
 			let mut cg: CylGroup = self.file.decode_at(cgo)?;
 			let ndblk = u64::from(cg.ndblk);
@@ -822,19 +1005,34 @@ impl<R: Backend> Ufs<R> {
 			// Cluster bits describe full blocks directly; otherwise use the
 			// authoritative fragment map with frag bits per candidate.
 			let (map, width) = match layout {
-				Some((_, _, _, map)) => (map, 1),
-				None => (u64::from(cg.freeoff), frag),
+				Some((_, _, _, map)) if !matches!(class, AllocationClass::SonyRun { .. }) => {
+					(map, 1)
+				}
+				_ => (u64::from(cg.freeoff), frag),
 			};
-			let rotor = u64::from(cg.rotor) / frag;
+			let (base, end) = class.bounds(nblocks);
+			if base == end {
+				continue;
+			}
+			let rotor = if matches!(class, AllocationClass::SonyRun { .. }) {
+				0
+			} else {
+				(u64::from(cg.rotor) / frag).saturating_sub(base)
+			};
 			let Some((first, count)) =
-				find_free_run_windowed(nblocks, width, rotor, wanted, 512, |off, bytes| {
-					self.file.read_at(cgo + map + off, bytes)
+				find_free_run_windowed(end - base, width, rotor, wanted, 512, |off, bytes| {
+					self.file.read_at(cgo + map + base * width / 8 + off, bytes)
 				})?
 			else {
+				if class != AllocationClass::Any {
+					// Other allocation classes may still have free blocks.
+					continue;
+				}
 				// A positive full-block count with no matching bitmap bit
 				// indicates inconsistent metadata, not ordinary ENOSPC.
 				return Err(err!(EIO));
 			};
+			let first = base + first;
 			let local = first * frag;
 			let global = i * fpg + local;
 			let result = NonZeroU64::new(global).ok_or_else(|| err!(EIO))?;
@@ -906,16 +1104,229 @@ impl<R: Backend> Ufs<R> {
 		Err(err!(ENOSPC))
 	}
 
+	/// PS5 traversal experiment: continue within the current region, then
+	/// prefer the same region index in the next CG at the observed stride.
+	pub(super) fn sony_package_candidate(
+		&mut self,
+		previous: Option<u64>,
+		wanted: usize,
+		ps5: bool,
+		home: u64,
+	) -> IoResult<Option<AllocationClass>> {
+		if !ps5 {
+			return self.sony_payload_candidate(previous, wanted, home);
+		}
+		const REGION: usize = 2048;
+		let sb = &self.superblock;
+		let frag = sb.frag as u64;
+		let fpg = sb.fpg as u64;
+		let ncg = sb.ncg as u64;
+		let bsize = sb.bsize as u64;
+		if frag != 8 ||
+			bsize != 65536 ||
+			fpg != 26 * REGION as u64 * frag ||
+			ncg == 0 ||
+			wanted == 0 ||
+			wanted > 32
+		{
+			return Err(err!(EINVAL));
+		}
+		let (start, next, region) = previous.map_or((0, REGION, 1), |p| {
+			let local = (p % fpg / frag) as usize;
+			(p / fpg, local + 1, (local / REGION).max(1))
+		});
+		if start >= ncg {
+			return Err(err!(EIO));
+		}
+		if previous.is_some() && next >= REGION && !next.is_multiple_of(REGION) {
+			let cgo = self.cg_addr(start);
+			let cg: CylGroup = self.file.decode_at(cgo)?;
+			let ndblk = u64::from(cg.ndblk);
+			if cg.magic != CG_MAGIC ||
+				ndblk > fpg ||
+				u64::from(cg.freeoff) + ndblk.div_ceil(8) > bsize
+			{
+				return Err(err!(EIO));
+			}
+			let end = ((next / REGION + 1) * REGION).min((ndblk / frag) as usize);
+			if next < end {
+				let mut bytes = [0u8; 32];
+				let len = wanted.min(end - next);
+				self.file
+					.read_at(cgo + u64::from(cg.freeoff) + next as u64, &mut bytes[..len])?;
+				let count = bytes[..len]
+					.iter()
+					.take_while(|&&byte| byte == 0xff)
+					.count();
+				if count != 0 {
+					return Ok(Some(AllocationClass::SonyRun {
+						cg:    start,
+						first: next as u64,
+						count: count as u64,
+					}));
+				}
+			}
+		}
+		let order = if previous.is_some() {
+			ps5_group_order(ncg, start)
+		} else {
+			(0..ncg).collect()
+		};
+		// Cache maps for this boundary search only. No bitmap cache survives
+		// a write or bypasses authoritative allocation validation.
+		let mut maps = std::collections::BTreeMap::<u64, Vec<u8>>::new();
+		for region in (region..26).chain(1..region) {
+			for &group in &order {
+				if let std::collections::btree_map::Entry::Vacant(entry) = maps.entry(group) {
+					let cgo = self.cg_addr(group);
+					let cg: CylGroup = self.file.decode_at(cgo)?;
+					let ndblk = u64::from(cg.ndblk);
+					if cg.magic != CG_MAGIC ||
+						ndblk > fpg ||
+						u64::from(cg.freeoff) + ndblk.div_ceil(8) > bsize
+					{
+						return Err(err!(EIO));
+					}
+					let mut bitmap = Vec::new();
+					if cg.cs.nbfree >= REGION as i32 {
+						bitmap.resize((ndblk / frag) as usize, 0);
+						self.file
+							.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
+					}
+					entry.insert(bitmap);
+				}
+				let bitmap = &maps[&group];
+				let first = region * REGION;
+				if bitmap
+					.get(first..first + REGION)
+					.is_some_and(|b| b.iter().all(|&v| v == 0xff))
+				{
+					log::debug!("Sony PS5 payload selected CG{group} region {region}");
+					return Ok(Some(AllocationClass::SonyRun {
+						cg:    group,
+						first: first as u64,
+						count: wanted as u64,
+					}));
+				}
+			}
+		}
+		Ok(None)
+	}
+
+	/// A region is a placement preference, never a preallocated extent.
+	/// Only the blocks immediately returned to the writer are claimed.
+	/// The previous logical block is the payload cursor, independent of
+	/// the shared UFS rotor and of indirect-table writes.
+	pub(super) fn sony_payload_candidate(
+		&mut self,
+		previous: Option<u64>,
+		wanted: usize,
+		home: u64,
+	) -> IoResult<Option<AllocationClass>> {
+		const REGION: usize = 2048;
+		let sb = &self.superblock;
+		let frag = sb.frag as u64;
+		let fpg = sb.fpg as u64;
+		let ncg = sb.ncg as u64;
+		let bsize = sb.bsize as u64;
+		if frag != 8 ||
+			bsize != 65536 ||
+			fpg != 26 * REGION as u64 * frag ||
+			ncg == 0 ||
+			wanted == 0 ||
+			wanted > 32
+		{
+			return Err(err!(EINVAL));
+		}
+		let (start, next) = ps4_payload_cursor(previous, home, fpg, frag);
+		if start >= ncg {
+			return Err(err!(EIO));
+		}
+		for group in (start..ncg).chain(0..start) {
+			let cgo = self.cg_addr(group);
+			let cg: CylGroup = self.file.decode_at(cgo)?;
+			let ndblk = u64::from(cg.ndblk);
+			if cg.magic != CG_MAGIC ||
+				ndblk > fpg ||
+				u64::from(cg.freeoff) + ndblk.div_ceil(8) > bsize
+			{
+				return Err(err!(EIO));
+			}
+			if cg.cs.nbfree <= 0 {
+				continue;
+			}
+			let blocks = (ndblk / frag) as usize;
+			let bitmap_off = cgo + u64::from(cg.freeoff);
+			let after = if group == start {
+				next.max(REGION)
+			} else {
+				REGION
+			};
+			if group == start &&
+				previous.is_some() &&
+				after == next &&
+				!next.is_multiple_of(REGION) &&
+				next < blocks
+			{
+				let end = ((next / REGION + 1) * REGION).min(blocks);
+				let mut window = [0u8; 32];
+				let len = wanted.min(end - next);
+				self.file
+					.read_at(bitmap_off + next as u64, &mut window[..len])?;
+				let count = window[..len]
+					.iter()
+					.take_while(|&&byte| byte == 0xff)
+					.count();
+				if count != 0 {
+					return Ok(Some(AllocationClass::SonyRun {
+						cg:    group,
+						first: next as u64,
+						count: count as u64,
+					}));
+				}
+			}
+			// At a boundary prefer an entirely free aligned region. If
+			// continuation was blocked, look forward then wrap within CG.
+			let mut bitmap = vec![0; blocks];
+			self.file.read_at(bitmap_off, &mut bitmap)?;
+			let first = after.div_ceil(REGION).max(1);
+			let regions = blocks / REGION;
+			for region in (first.min(regions)..regions).chain(1..first.min(regions)) {
+				let offset = region * REGION;
+				if bitmap[offset..offset + REGION]
+					.iter()
+					.all(|&byte| byte == 0xff)
+				{
+					log::debug!("Sony payload selected CG{group} region {region}");
+					return Ok(Some(AllocationClass::SonyRun {
+						cg:    group,
+						first: offset as u64,
+						count: wanted as u64,
+					}));
+				}
+			}
+		}
+		Ok(None)
+	}
+
 	/// Allocate an exact fragment-rounded extent from a full free block.
 	/// Used by external attributes, whose final block may be a fragment.
 	pub(super) fn blk_alloc_extent(&mut self, size: u64) -> IoResult<NonZeroU64> {
+		self.blk_alloc_extent_class(size, AllocationClass::Any)
+	}
+
+	fn blk_alloc_extent_class(
+		&mut self,
+		size: u64,
+		class: AllocationClass,
+	) -> IoResult<NonZeroU64> {
 		self.assert_rw()?;
 		let bs = self.superblock.bsize as u64;
 		let fs = self.superblock.fsize as u64;
 		if size == 0 || size > bs || !size.is_multiple_of(fs) {
 			return Err(err!(EINVAL));
 		}
-		let bno = self.blk_alloc_full()?;
+		let bno = self.blk_alloc_full_class(true, class)?;
 		if size < bs {
 			self.blk_free(bno.get() + size / fs, bs - size)?;
 		}
@@ -1000,6 +1411,14 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub(super) fn blk_alloc(&mut self, size: u64) -> IoResult<(NonZeroU64, u64)> {
+		self.blk_alloc_class(size, AllocationClass::Any)
+	}
+
+	pub(super) fn blk_alloc_class(
+		&mut self,
+		size: u64,
+		class: AllocationClass,
+	) -> IoResult<(NonZeroU64, u64)> {
 		self.assert_rw()?;
 		let fs = self.superblock.fsize as u64;
 		let bs = self.superblock.bsize as u64;
@@ -1010,6 +1429,10 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EINVAL));
 		}
 
+		if class != AllocationClass::Any {
+			// Never borrow an unrestricted partial extent for a PS4 payload.
+			return Ok((self.blk_alloc_extent_class(size, class)?, size));
+		}
 		if size < bs {
 			let count = size / fs;
 			for cgi in 0..ncg {
@@ -1077,16 +1500,18 @@ fn zeroed_indirect_block_has_no_length_prefix() {
 	// Exercise the allocator itself on a small in-memory fixture. Skip
 	// mount-time checks, which require unrelated cylinder-group metadata.
 	let mut ufs = Ufs {
-		profile:    Profile::Ufs2,
+		profile:            Profile::Ufs2,
+		allocator:          Allocator::Default,
+		sony_ps5_packages:  Default::default(),
 		ps5_table_fragment: None,
-		ps5_pending: Default::default(),
-		session:    Default::default(),
-		pins:       Default::default(),
-		file:       Decoder::new(
+		ps5_pending:        Default::default(),
+		session:            Default::default(),
+		pins:               Default::default(),
+		file:               Decoder::new(
 			BlockReader::new(Cursor::new(img), fs, true),
 			Config::little(),
 		),
-		superblock: sb,
+		superblock:         sb,
 	};
 	assert_eq!(ufs.blk_alloc_full().unwrap().get(), bno as u64);
 	ufs.write_pblock(bno as u64, &vec![0; bs / size_of::<u64>()])
@@ -1146,16 +1571,18 @@ mod reclamation_tests {
 		d.encode_at(off, &byte).unwrap();
 		(
 			Ufs {
-				profile:    Profile::Ufs2,
+				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
-				ps5_pending: Default::default(),
-				session:    Default::default(),
-				pins:       Default::default(),
-				file:       Decoder::new(
+				ps5_pending:        Default::default(),
+				session:            Default::default(),
+				pins:               Default::default(),
+				file:               Decoder::new(
 					BlockReader::new(Cursor::new(img), fs as usize, true),
 					config,
 				),
-				superblock: sb,
+				superblock:         sb,
 			},
 			cgo,
 			off,
@@ -1339,16 +1766,18 @@ fn cluster_metadata_tracks_full_block_transitions() {
 		d.write_at(map + 1, &[7]).unwrap();
 		d.encode_at(sum + 12, &1u32).unwrap();
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(
 				BlockReader::new(Cursor::new(img), fs as usize, true),
 				config,
 			),
-			superblock: sb,
+			superblock:         sb,
 		};
 		let check = |ufs: &mut Ufs<Cursor<Vec<u8>>>, blocks| {
 			let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();

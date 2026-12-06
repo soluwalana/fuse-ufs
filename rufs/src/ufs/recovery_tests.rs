@@ -77,13 +77,18 @@ fn seeded_sparse_mutations_match_byte_model() {
 			let frag = sb.frag as i64;
 			let inr = InodeNum::ROOT;
 			let mut ufs = Ufs {
-				profile:    Profile::Ufs2,
+				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
-				ps5_pending: Default::default(),
-				session:    Default::default(),
-				pins:       Default::default(),
-				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-				superblock: sb,
+				ps5_pending:        Default::default(),
+				session:            Default::default(),
+				pins:               Default::default(),
+				file:               Decoder::new(
+					BlockReader::new(Cursor::new(img), fs, true),
+					config,
+				),
+				superblock:         sb,
 			};
 			let mut rng = StdRng::seed_from_u64(seed);
 			let mut model = Vec::new();
@@ -194,13 +199,15 @@ fn injected_write_failures_poison_session_and_preserve_dirty_marker() {
 				.decode_at(SBLOCK_UFS2 as u64)
 				.unwrap();
 			let mut ufs = Ufs {
-				profile:    Profile::Ufs2,
+				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
-				ps5_pending: Default::default(),
-				session:    Cell::new(WriteSession::Active),
-				pins:       Default::default(),
-				file:       Decoder::new(BlockReader::new(disk, fs, true), config),
-				superblock: disk_sb,
+				ps5_pending:        Default::default(),
+				session:            Cell::new(WriteSession::Active),
+				pins:               Default::default(),
+				file:               Decoder::new(BlockReader::new(disk, fs, true), config),
+				superblock:         disk_sb,
 			};
 			let result = ufs.inode_write(InodeNum::ROOT, UFS_NDADDR as u64 * bs, b"x");
 			match result {
@@ -233,13 +240,15 @@ fn batched_indirect_writes_preserve_data_and_enospc_prefix() {
 		let fs = sb.fsize as usize;
 		let inr = InodeNum::ROOT;
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-			superblock: sb,
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock:         sb,
 		};
 		let offset = UFS_NDADDR as u64 * bs as u64;
 		// One indirect table leaves space for 23 full data blocks.
@@ -275,13 +284,15 @@ fn ordered_append_spans_requests_and_is_visible_before_commit() {
 			limit:  usize::MAX,
 		};
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(BlockReader::new(disk, fs, true), config),
-			superblock: sb,
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(BlockReader::new(disk, fs, true), config),
+			superblock:         sb,
 		};
 		ufs.set_writeback_limit(32 * 1024 * 1024).unwrap();
 		let offset = UFS_NDADDR as u64 * bs as u64;
@@ -382,13 +393,15 @@ fn contiguous_allocator_prefers_run_over_isolated_block() {
 		d.write_at(cgo + 1032, &[0xff, 0, 0xff, 0xff, 0xff])
 			.unwrap();
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-			superblock: sb,
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock:         sb,
 		};
 		let (start, count) = ufs.blk_alloc_run(3).unwrap();
 		assert_eq!((start.get(), count), (80, 3));
@@ -421,13 +434,15 @@ fn coalesced_reads_preserve_holes_partial_eof_and_indirect_boundaries() {
 		let inr = InodeNum::ROOT;
 		let direct_end = UFS_NDADDR * bs;
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-			superblock: sb,
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock:         sb,
 		};
 		ufs.set_writeback_limit(128 * 1024 * 1024).unwrap();
 		let start = direct_end - bs;
@@ -485,13 +500,15 @@ fn relatime_noop_read_does_not_commit_unrelated_append() {
 		let bs = sb.bsize as usize;
 		let inr = InodeNum::ROOT;
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-			superblock: sb,
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock:         sb,
 		};
 		ufs.set_writeback_limit(128 * 1024 * 1024).unwrap();
 		let offset = UFS_NDADDR as u64 * bs as u64;
@@ -594,13 +611,15 @@ fn ordered_indirect_growth_crosses_leaf_and_root_boundaries_without_draining() {
 				limit:  usize::MAX,
 			};
 			let mut ufs = Ufs {
-				profile:    Profile::Ufs2,
+				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
-				ps5_pending: Default::default(),
-				session:    Default::default(),
-				pins:       Default::default(),
-				file:       Decoder::new(BlockReader::new(disk, fs, true), config),
-				superblock: sb,
+				ps5_pending:        Default::default(),
+				session:            Default::default(),
+				pins:               Default::default(),
+				file:               Decoder::new(BlockReader::new(disk, fs, true), config),
+				superblock:         sb,
 			};
 			ufs.set_writeback_limit(128 * 1024 * 1024).unwrap();
 			let offset = (boundary - 1) * bs as u64;
@@ -658,13 +677,18 @@ fn ordered_indirect_growth_enospc_rolls_back_unreachable_tables() {
 			d.write_at(cgo + 1032, &[0; 24]).unwrap();
 			d.write_at(cgo + 1032, &vec![0xff; free as usize]).unwrap();
 			let mut ufs = Ufs {
-				profile:    Profile::Ufs2,
+				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
-				ps5_pending: Default::default(),
-				session:    Default::default(),
-				pins:       Default::default(),
-				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-				superblock: sb,
+				ps5_pending:        Default::default(),
+				session:            Default::default(),
+				pins:               Default::default(),
+				file:               Decoder::new(
+					BlockReader::new(Cursor::new(img), fs, true),
+					config,
+				),
+				superblock:         sb,
 			};
 			ufs.set_writeback_limit(128 * 1024 * 1024).unwrap();
 			let inr = InodeNum::ROOT;

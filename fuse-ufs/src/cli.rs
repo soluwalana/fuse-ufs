@@ -9,6 +9,12 @@ pub enum Profile {
 	Ps5,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Allocator {
+	Default,
+	Sony,
+}
+
 #[derive(Parser)]
 #[command(version, about)]
 pub struct Cli {
@@ -19,6 +25,10 @@ pub struct Cli {
 	/// Filesystem dialect (PS5 writes are experimental; use disposable clones).
 	#[arg(long, value_enum, default_value = "ufs2")]
 	pub profile: Profile,
+
+	/// Experimental PS4/PS5 package region allocator (requires writable PS5 profile).
+	#[arg(long, value_enum, default_value = "default")]
+	pub allocator: Allocator,
 
 	/// Ordered append cache size in MiB (default 128 on async writable mounts; 0 disables).
 	#[arg(long, value_parser = clap::value_parser!(u32).range(0..=512))]
@@ -39,6 +49,10 @@ pub struct Cli {
 	/// Wait until the filesystem is unmounted.
 	#[arg(short)]
 	pub foreground: bool,
+
+	/// Create this new file only after successful foreground FUSE3 shutdown.
+	#[arg(long, requires = "foreground")]
+	pub shutdown_status: Option<PathBuf>,
 }
 
 impl Cli {

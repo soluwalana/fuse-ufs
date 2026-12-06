@@ -4,7 +4,7 @@ use anyhow::Result;
 use cfg_if::cfg_if;
 use clap::Parser;
 use nix::unistd::daemon;
-use rufs::{Profile, Ufs};
+use rufs::{Allocator, Profile, Ufs};
 
 use crate::cli::Cli;
 
@@ -35,11 +35,14 @@ mod fuse3;
 mod fuse2;
 
 struct Fs {
-	ufs:            Ufs<File>,
+	ufs:             Ufs<File>,
 	#[cfg(feature = "fuse3")]
-	clean_shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	clean_shutdown:  std::sync::Arc<std::sync::atomic::AtomicBool>,
+	// Root-only one-shot creation request: parent, name, placement hint.
+	#[cfg(feature = "fuse3")]
+	create_identity: Option<(u64, Vec<u8>, fuse3::CreationHint)>,
 	// None = noatime, Some(false) = relatime, Some(true) = strict atime.
-	atime:          Option<bool>,
+	atime:           Option<bool>,
 }
 
 impl Fs {
@@ -59,6 +62,10 @@ fn main() -> Result<()> {
 		.init();
 
 	let (opts, rw) = cli.options()?;
+	#[cfg(feature = "fuse2")]
+	if cli.shutdown_status.is_some() {
+		anyhow::bail!("shutdown acknowledgement requires FUSE3");
+	}
 	#[cfg(feature = "fuse2")]
 	if rw {
 		anyhow::bail!("FUSE2 writable lifecycle is not supported; use FUSE3 or a read-only mount");
@@ -83,6 +90,13 @@ fn main() -> Result<()> {
 			cli::Profile::Ps5 => Profile::Ps5,
 		},
 	)?;
+	ufs.set_allocator(match cli.allocator {
+		cli::Allocator::Default => Allocator::Default,
+		cli::Allocator::Sony => Allocator::Sony,
+	})?;
+	if cli.allocator == cli::Allocator::Sony {
+		log::warn!("experimental Sony region allocator enabled (PS4/PS5 packages)");
+	}
 	let synchronous = cli
 		.options
 		.iter()
@@ -106,6 +120,8 @@ fn main() -> Result<()> {
 		ufs,
 		#[cfg(feature = "fuse3")]
 		clean_shutdown: clean_shutdown.clone(),
+		#[cfg(feature = "fuse3")]
+		create_identity: None,
 		atime,
 	};
 
@@ -132,6 +148,14 @@ fn main() -> Result<()> {
 			// success from the daemon if its final sync failed.
 			if rw && !clean_shutdown.load(std::sync::atomic::Ordering::Acquire) {
 				anyhow::bail!("writable filesystem did not complete clean shutdown");
+			}
+			// mount2 has returned and owns no further filesystem work. The
+			// manager also waits for this process to exit before closing dm-crypt.
+			if let Some(path) = &cli.shutdown_status {
+				use std::io::Write;
+				let mut status = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+				status.write_all(b"clean\n")?;
+				status.sync_all()?;
 			}
 		} else if #[cfg(feature = "fuse2")] {
 			fuse2rs::mount(mp, fs, opts)?;
