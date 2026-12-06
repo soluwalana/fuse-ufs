@@ -17,23 +17,32 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	fn sony_package(&self, ino: &Inode) -> bool {
-		self.allocator == Allocator::Sony && self.package_class(ino, false) == AllocationClass::Ps4Payload
+		self.allocator == Allocator::Sony &&
+			self.package_class(ino, false) == AllocationClass::Ps4Payload
 	}
 
 	fn payload_previous(&mut self, inr: InodeNum, ino: &Inode, lbn: u64) -> IoResult<Option<u64>> {
 		if !self.sony_package(ino) || lbn == 0 {
 			return Ok(None);
 		}
-		Ok(self.inode_resolve_block(inr, ino, lbn - 1)?.map(NonZeroU64::get))
+		Ok(self
+			.inode_resolve_block(inr, ino, lbn - 1)?
+			.map(NonZeroU64::get))
 	}
 
-	fn alloc_inode_data(&mut self, inr: InodeNum, ino: &Inode, lbn: u64, size: u64) -> IoResult<(NonZeroU64, u64)> {
+	fn alloc_inode_data(
+		&mut self,
+		inr: InodeNum,
+		ino: &Inode,
+		lbn: u64,
+		size: u64,
+	) -> IoResult<(NonZeroU64, u64)> {
 		let class = self.package_class(ino, false);
 		if self.sony_package(ino) {
 			let previous = self.payload_previous(inr, ino, lbn)?;
 			if let Some(candidate) = self.sony_payload_candidate(previous, 1)? {
 				match self.blk_alloc_class(size, candidate) {
-					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {},
+					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
 					result => return result,
 				}
 			}
@@ -48,12 +57,17 @@ impl<R: Backend> Ufs<R> {
 		}
 	}
 
-	fn alloc_inode_run(&mut self, ino: &Inode, previous: Option<u64>, count: usize) -> IoResult<(NonZeroU64, usize)> {
+	fn alloc_inode_run(
+		&mut self,
+		ino: &Inode,
+		previous: Option<u64>,
+		count: usize,
+	) -> IoResult<(NonZeroU64, usize)> {
 		let class = self.package_class(ino, false);
 		if self.sony_package(ino) {
 			if let Some(candidate) = self.sony_payload_candidate(previous, count)? {
 				match self.blk_alloc_run_class(count, candidate) {
-					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {},
+					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
 					result => return result,
 				}
 			}
@@ -72,23 +86,29 @@ impl<R: Backend> Ufs<R> {
 		let class = self.package_class(ino, true);
 		if self.sony_package(ino) {
 			let preferred = match &ino.data {
-				InodeData::Blocks(blocks) => blocks.indirect.iter().find(|&&p| p > 0)
-					.map(|&p| p as u64 / self.superblock.fpg as u64),
+				InodeData::Blocks(blocks) => {
+					blocks
+						.indirect
+						.iter()
+						.find(|&&p| p > 0)
+						.map(|&p| p as u64 / self.superblock.fpg as u64)
+				}
 				_ => None,
 			};
 			if let Some(group) = preferred {
 				match self.blk_alloc_full_class(persist, AllocationClass::SonyTableGroup(group)) {
-					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {},
+					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
 					result => return result,
 				}
 			}
 			match self.blk_alloc_full_class(persist, AllocationClass::SonyTableAny) {
-				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {},
+				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
 				result => return result,
 			}
 			if let Some(group) = preferred {
-				match self.blk_alloc_full_class(persist, AllocationClass::SonyTableFallback(group)) {
-					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {},
+				match self.blk_alloc_full_class(persist, AllocationClass::SonyTableFallback(group))
+				{
+					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
 					result => return result,
 				}
 			}

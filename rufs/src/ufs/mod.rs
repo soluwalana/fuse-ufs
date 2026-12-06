@@ -406,9 +406,7 @@ impl<R: Backend> Ufs<R> {
 
 	/// Select before beginning a writable session. No on-disk format changes.
 	pub fn set_allocator(&mut self, allocator: Allocator) -> IoResult<()> {
-		if allocator == Allocator::Sony &&
-			(self.profile != Profile::Ps5 || !self.write_enabled())
-		{
+		if allocator == Allocator::Sony && (self.profile != Profile::Ps5 || !self.write_enabled()) {
 			return Err(err!(EINVAL));
 		}
 		self.allocator = allocator;
