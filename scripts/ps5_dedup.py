@@ -23,7 +23,13 @@ import zlib
 
 CHUNK = 4096
 SCHEMA = 1
-LABEL = re.compile(r'S(?:[A-H]?\d+|[A-D]1\.[0-4]|E-baseline)\Z')
+def valid_label(label):
+    """An arbitrary printable filename component, not a series grammar."""
+    return (isinstance(label, str) and bool(label.strip()) and
+            label not in ('.', '..') and not label.startswith('-') and
+            '/' not in label and '\\' not in label and label.isprintable() and
+            len(label.encode('utf-8')) <= 200)
+
 SUFFIX = '.summary.json.gz'
 U32 = struct.Struct('<I')
 
@@ -172,7 +178,7 @@ def archive(path, writing):
 
 def pack(destination, states, manifest, load_summary, export_state):
     """Callbacks load a summary / export pointer evidence for one label."""
-    require(states and len(states)==len(set(states)) and all(LABEL.fullmatch(s) for s in states),
+    require(states and len(states)==len(set(states)) and all(valid_label(s) for s in states),
             'invalid or duplicate labels')
     require(not destination.exists(),'archive already exists')
     destination.parent.mkdir(parents=True,exist_ok=True)
@@ -225,7 +231,7 @@ def unpack(source, destination):
                 valid = name in ('dedup.json','experiments.json','chunks.bin')
                 if not valid:
                     match = re.fullmatch(r'(summaries|evidence)/([^/]+)\.json',name)
-                    valid = bool(match and LABEL.fullmatch(match[2]))
+                    valid = bool(match and valid_label(match[2]))
                 require(valid and item.isfile() and name not in files,'unexpected archive member: '+name)
                 files.add(name)
                 path = root/name
@@ -237,7 +243,7 @@ def unpack(source, destination):
         states = meta['states']
         require(meta['schema']==SCHEMA and meta['kind']=='ps5-deduplicated-evidence'
                 and meta['chunk_size']==CHUNK,'unsupported dedup schema')
-        require(states and len(states)==len(set(states)) and all(LABEL.fullmatch(s) for s in states),'invalid states')
+        require(states and len(states)==len(set(states)) and all(valid_label(s) for s in states),'invalid states')
         expected = {'dedup.json','experiments.json','chunks.bin'} | {
             f'{prefix}/{label}.json' for prefix in ('summaries','evidence') for label in states}
         require(files==expected,'archive inventory mismatch')
