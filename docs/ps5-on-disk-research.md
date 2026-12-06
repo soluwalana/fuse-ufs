@@ -686,7 +686,7 @@ SF1 v4 reconstructed 82 selected files, totaling 12,648,999 logical bytes, and i
 | PBM file equals corresponding .backup byte-for-byte | 12/12 |
 | BGFT embedded nonempty base/patch JSON equals standalone JSON | 5/5 |
 
-Note the hash direction: the SHA-256 of app.crc is stored as hexadecimal in app.json, NOT a hash of JSON stored in app.crc. The internal app.crc record layout, PBM bit semantics, package digest calculation, PDB field schema beyond the identified IDs and transaction update ordering are unresolved. Matching checksums does not establish package authenticity, launchability or licensing.
+Note the hash direction: the SHA-256 of app.crc is stored as hexadecimal in app.json, NOT a hash of JSON stored in app.crc. The PBM structure and app.crc entry count are decoded further in section 7.4; package digest calculation, CRC algorithm, PDB field schema beyond the identified IDs and transaction update ordering remain unresolved. Matching checksums does not establish package authenticity, launchability or licensing.
 
 ### 7.1 Reserved prefix: mixed encryption domains and plaintext capacity accounting (Z1)
 
@@ -828,6 +828,60 @@ Writer policy: preserve the existing destination stamp and let the console updat
 
 Initialized inode-table blocks are distinct from uninitialized regions, which may contain unrelated bytes. Native deleted records can retain timestamps/generation/revision while clearing allocation-relevant fields; reuse changes generation. Do not infer that retained fields imply a live inode. Preserve the distinction between inode number and generation in cross-state ownership analysis.
 
+### 7.4 PBM and app.crc layout (2026-12-06)
+
+Reconstructed logical metadata files from the SF-v4, SG-v4, S105–S114, P, SP, X and Z deduplicated archives. Each contributing chunk's reconstructed record length and SHA-256 were checked against the summary. The selected files were fully covered by captured logical blocks. The older SC and SF archives did not supply usable path-bearing metadata payloads for this sweep; SB and the 4 TB baseline were excluded. The seven usable archive sets contain 31 named states with selected payloads, 173 primary PBM instances (120 pdbm, 53 ppbm), corresponding backups and 32 app.crc instances. These are repeated observations of 20 unique primary PBM/CRC paths (11 pdbm, 3 ppbm, 6 CRC); each path has exactly one observed content hash. Do not treat repeated states as independent title formats.
+
+All 173 PBM instances have a 256-byte header and a 32-byte SHA-256 footer equal to SHA-256 of all preceding file bytes. All 173 have byte-identical .backup files. These are integrity/consistency checks only; the checksum does not establish authenticity or entitlement. The payloads in the captures are complete-install states, not active downloads.
+
+#### 7.4.1 Package bitmap (pdbm)
+
+| Relative offset | Encoding | Observed interpretation |
+|---|---|---|
+| 0x00 | ASCII, 4 B | pdbm |
+| 0x04 | ASCII, 10 B | Title ID, NUL terminated |
+| 0x0e | ASCII, 6 B | Version string, NUL terminated or zero |
+| 0x14 | LE u32 | 0x990, observed constant |
+| 0x18–0x21 | Bytes | Header flags/type; preserve |
+| 0x22 | LE u32 (at least) | Number N of logical 64 KiB package blocks |
+| 0x26–0x5f | Bytes | Zero in sampled pdbm headers |
+| 0x60 | 32 B | Package digest, identical to JSON packageDigest decoded from hex |
+| 0x80–0x9f | Bytes | Zero |
+| 0xa0 | LE u32 | 1 |
+| 0xa4 | LE u32 | 0 |
+| 0xa8 | LE u32 | 0x100, bitmap start |
+| 0xac | LE u32 | L = ceil(N / 8), bitmap length |
+| 0xb0–0xff | Bytes | Zero |
+| 0x100 | L bytes | MSB-first bitmap; all N valid bits set in sampled completed packages |
+| 0x100 + L | 32 B | SHA-256 of preceding header and bitmap |
+
+The count is ceil(JSON originalFileSize / 65536). The file length is 288 + ceil(N / 8). All four relationships (count, length, digest equality and full valid-bit mask with unused low bits clear) hold for all 120 observations. The observed count fits a u32, but the format's maximum count and actual field width beyond sampled values have not been established. Version is absent for the Magicka base sample. The type bytes at +0x1e vary among 0x00, 0x11 and 0x31; preserve rather than assign speculative provenance semantics.
+
+#### 7.4.2 PlayGo bitmap (ppbm)
+
+The three PS4 pfs.pbm files share magic ppbm, title/version fields at the same offsets as pdbm, LE word 0x1000 at +0x14, and invariant sampled bytes 00 00 01 00 01 01 02 00 00 00 at +0x18–0x21. Eight little-endian counts are visible at +0x22, +0x2a, +0x32, +0x3a, +0x42, +0x4a, +0x52 and +0x5a. Read their low 32 bits for these samples; intervening bytes are zero. Full field widths and exact meanings of the second and fourth counts per package are not established. Two 32-byte package digests at +0x60 and +0x80 match the associated base and patch pdbm headers (zero patch digest if absent). All 53 observations satisfy these digest/count relationships and the third count equals the first minus the second for each package.
+
+| Title | Base counts (four) | Patch counts (four) | File bytes |
+|---|---|---|---:|
+| CUSA02421 | 47719, 208, 47511, 47485 | 0, 0, 0, 0 | 12176 |
+| CUSA00473 | 186113, 200, 185913, 185998 | 40330, 96, 40234, 40391 | 56896 |
+| CUSA00527 | 472657, 352, 472305, 500595 | 641829, 264, 641565, 642308 | 282416 |
+
+Four 16-byte descriptors at +0xc0, +0xd0, +0xe0 and +0xf0 each consist of four LE u32 values: present (1 or 0), reserved zero, absolute file byte offset, bitmap byte length. Their bit counts correspond to the third and fourth base counts and the third and fourth patch counts respectively. All 212 descriptors match the expected presence flag, reserved zero, 16-byte alignment for present maps, ceil(bit count / 8) length and completed MSB-first bitmap (unused low bits clear). Absent descriptors are all zero. The final file footer is SHA-256 of every preceding byte including alignment padding. The first bitmap starts at +0x100. The four bitmap roles and meaning of the omitted-block count and alternate bit count remain candidates, not a specification of PFS mapping. In particular the alternate bit count can be larger or smaller than the package count; do not equate it with the number of package blocks.
+
+#### 7.4.3 app.crc
+
+All 32 instances across six PS5 titles satisfy:
+
+    len(app.crc) = 4 * ceil(app.json.originalFileSize / 65536)
+    SHA256(app.crc) = hex_decode(app.json.playgoChunkCrcHashValue)
+
+The observed layout is consistent with a flat array of four-byte entries, one per logical package block, with no extra header/footer. A block CRC interpretation is plausible; neither polynomial, initialization, byte order nor exact covered input bytes are established. Repeated 4-byte values near the end of several titles are compatible with repeated padding blocks but are not proof of their contents. Package payloads were intentionally excluded from these metadata captures, so no direct package-block checksum validation is possible here.
+
+#### 7.4.4 Restore implications
+
+The reconstructed Witcher base, patch and PFS PBM payloads are byte-identical at Z1, Z3, Z5 and Z6, spanning native installation, Linux restore and failed native reconciliation. Each passes footer and backup checks. Thus the PBM file contents alone do not distinguish the known-good and failing states. No PBM or app.crc writer changes follow from this result. Preserve original metadata byte for byte; checksum validity is not native compatibility. Investigate PDB field/lifecycle differences, filesystem placement/identity and internal console reconciliation separately.
+
 ## 8. Intermittent Magicka duplicate-title defect
 
 Operator reports a duplicate-title prompt on reattachment after an apparent successful move to the console. The SF8 and SF17 endpoints retain the original BGFT task; the second prompt is reported during attachment leading to SF18, not during SF17's transfer. SF18 included resolution selecting deletion of the external copy, not the console copy, and a four-title round trip. Exact ordering inside that checkpoint is not recoverable from the final snapshot alone.
@@ -939,7 +993,7 @@ Research questions still open:
 - Trigger and ordering of eager/deferred bookkeeping, partial eligibility, marker deltas and fallback policy.
 - Whether the internal PS5 filesystem shares the same reservation mechanisms.
 - Native validation of plaintext capacity-record synchronization and recognition of any genuinely different format. The sampled prefix constants 7/0/3 are no longer active decoding targets. Media stamp layout and approximate elapsed-tick rate are established; exact clock source, reset triggers and console validation semantics remain open, not writer synthesis targets.
-- PDB remaining field IDs, unequal-length semantics, PBM/app.crc internal layouts, task lifecycle and console database reconciliation.
+- PDB remaining field IDs, unequal-length semantics, task lifecycle and console database reconciliation; exact ppbm bitmap roles and app.crc per-block checksum algorithm (requires controlled payload evidence). PBM framing, counts, digest equality, footer and completed bitmap encoding are established for the sampled states.
 - Crash-consistent update ordering and native PS5 acceptance of driver-written changes.
 
 Do not turn unresolved correlations into writer invariants. Keep the raw experimental evidence, and update this reference when a hypothesis is contradicted or independently verified.
