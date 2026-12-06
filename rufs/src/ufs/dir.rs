@@ -369,7 +369,6 @@ impl<R: Backend> Ufs<R> {
 						return Err(err!(EINVAL));
 					}
 					if value != hdr.dtype {
-						drop(file);
 						block[off as usize + 6] = value;
 						self.inode_write(parent, pos, &block)?;
 					}
