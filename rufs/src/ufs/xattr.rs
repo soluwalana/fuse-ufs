@@ -682,6 +682,7 @@ mod t {
 			}
 			let mut ufs = Ufs {
 				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
 				ps5_table_fragment: None,
 				ps5_pending:        Default::default(),
 				session:            Default::default(),
@@ -801,6 +802,7 @@ mod t {
 		}
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),

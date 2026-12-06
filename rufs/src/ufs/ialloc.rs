@@ -16,8 +16,29 @@ impl<R: Backend> Ufs<R> {
 		}
 	}
 
-	fn alloc_inode_data(&mut self, ino: &Inode, size: u64) -> IoResult<(NonZeroU64, u64)> {
+	fn sony_package(&self, ino: &Inode) -> bool {
+		self.allocator == Allocator::Sony && self.package_class(ino, false) == AllocationClass::Ps4Payload
+	}
+
+	fn payload_previous(&mut self, inr: InodeNum, ino: &Inode, lbn: u64) -> IoResult<Option<u64>> {
+		if !self.sony_package(ino) || lbn == 0 {
+			return Ok(None);
+		}
+		Ok(self.inode_resolve_block(inr, ino, lbn - 1)?.map(NonZeroU64::get))
+	}
+
+	fn alloc_inode_data(&mut self, inr: InodeNum, ino: &Inode, lbn: u64, size: u64) -> IoResult<(NonZeroU64, u64)> {
 		let class = self.package_class(ino, false);
+		if self.sony_package(ino) {
+			let previous = self.payload_previous(inr, ino, lbn)?;
+			if let Some(candidate) = self.sony_payload_candidate(previous, 1)? {
+				match self.blk_alloc_class(size, candidate) {
+					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {},
+					result => return result,
+				}
+			}
+			log::debug!("Sony aligned payload preference exhausted; using baseline policy");
+		}
 		match self.blk_alloc_class(size, class) {
 			Err(e) if class != AllocationClass::Any && e.raw_os_error() == Some(libc::ENOSPC) => {
 				log::debug!("PS4 data placement preference exhausted; using ordinary allocation");
@@ -27,8 +48,17 @@ impl<R: Backend> Ufs<R> {
 		}
 	}
 
-	fn alloc_inode_run(&mut self, ino: &Inode, count: usize) -> IoResult<(NonZeroU64, usize)> {
+	fn alloc_inode_run(&mut self, ino: &Inode, previous: Option<u64>, count: usize) -> IoResult<(NonZeroU64, usize)> {
 		let class = self.package_class(ino, false);
+		if self.sony_package(ino) {
+			if let Some(candidate) = self.sony_payload_candidate(previous, count)? {
+				match self.blk_alloc_run_class(count, candidate) {
+					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {},
+					result => return result,
+				}
+			}
+			log::debug!("Sony aligned payload run preference exhausted; using baseline policy");
+		}
 		match self.blk_alloc_run_class(count, class) {
 			Err(e) if class != AllocationClass::Any && e.raw_os_error() == Some(libc::ENOSPC) => {
 				log::debug!("PS4 data placement preference exhausted; using ordinary allocation");
@@ -40,6 +70,30 @@ impl<R: Backend> Ufs<R> {
 
 	fn alloc_inode_table(&mut self, ino: &Inode, persist: bool) -> IoResult<NonZeroU64> {
 		let class = self.package_class(ino, true);
+		if self.sony_package(ino) {
+			let preferred = match &ino.data {
+				InodeData::Blocks(blocks) => blocks.indirect.iter().find(|&&p| p > 0)
+					.map(|&p| p as u64 / self.superblock.fpg as u64),
+				_ => None,
+			};
+			if let Some(group) = preferred {
+				match self.blk_alloc_full_class(persist, AllocationClass::SonyTableGroup(group)) {
+					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {},
+					result => return result,
+				}
+			}
+			match self.blk_alloc_full_class(persist, AllocationClass::SonyTableAny) {
+				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {},
+				result => return result,
+			}
+			if let Some(group) = preferred {
+				match self.blk_alloc_full_class(persist, AllocationClass::SonyTableFallback(group)) {
+					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {},
+					result => return result,
+				}
+			}
+			log::debug!("Sony indirect locality preference exhausted; using baseline policy");
+		}
 		if class == AllocationClass::Any && persist {
 			return self.blk_alloc_full();
 		}
@@ -526,7 +580,7 @@ impl<R: Backend> Ufs<R> {
 				let mut data = vec![0; new_alloc as usize];
 				self.file
 					.read_at(old_bno * fs, &mut data[..used as usize])?;
-				let (new_block, _) = self.alloc_inode_data(ino, new_alloc)?;
+				let (new_block, _) = self.alloc_inode_data(inr, ino, lbn, new_alloc)?;
 				self.file.write_at(new_block.get() * fs, &data)?;
 				let InodeData::Blocks(blocks) = &mut ino.data else {
 					return Err(err!(EIO));
@@ -769,7 +823,7 @@ impl<R: Backend> Ufs<R> {
 		// The reservation vector contains only detached extents. Ordinary
 		// ENOSPC is reversible; an unexpected allocator error may have
 		// changed metadata, so stop writes rather than guess at ownership.
-		let (block, block_size) = match self.alloc_inode_data(ino, size) {
+		let (block, block_size) = match self.alloc_inode_data(inr, ino, blkidx, size) {
 			Ok(extent) => extent,
 			Err(e) => {
 				if e.raw_os_error() != Some(libc::ENOSPC) {
@@ -901,8 +955,9 @@ impl<R: Backend> Ufs<R> {
 		let mut pointers = Vec::with_capacity(holes * 8);
 		let result = (|| -> IoResult<usize> {
 			let mut done = 0;
+			let mut previous = self.payload_previous(inr, ino, blkidx)?;
 			while done < holes {
-				let (block, run) = match self.alloc_inode_run(ino, holes - done) {
+				let (block, run) = match self.alloc_inode_run(ino, previous, holes - done) {
 					Ok((block, run)) => (block.get(), run),
 					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
 					Err(e) => return Err(e),
@@ -918,6 +973,7 @@ impl<R: Backend> Ufs<R> {
 					};
 					pointers.extend_from_slice(&raw);
 				}
+				previous = Some(block + (run as u64 - 1) * (bs as u64 / fs));
 				done += run;
 			}
 			if pointers.is_empty() {
@@ -1009,6 +1065,7 @@ impl<R: Backend> Ufs<R> {
 			.checked_add((count + missing) as u64 * bs as u64 / STAT_BLKSIZE)
 			.ok_or_else(|| err!(EIO))?;
 		let little = matches!(self.file.config(), Config::Little(_));
+		let mut previous = self.payload_previous(inr, &ino, offset / bs as u64)?;
 		self.file.inner_mut().stage_prepare()?;
 
 		// Reserve the missing path before allocating data. Nothing in this
@@ -1028,7 +1085,7 @@ impl<R: Backend> Ufs<R> {
 		let mut pointers = Vec::with_capacity(count * 8);
 		let mut done = 0;
 		while done < count {
-			let (block, run) = match self.alloc_inode_run(&ino, count - done) {
+			let (block, run) = match self.alloc_inode_run(&ino, previous, count - done) {
 				Ok((block, run)) => (block.get(), run),
 				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
 				Err(e) => return Err(e),
@@ -1044,6 +1101,7 @@ impl<R: Backend> Ufs<R> {
 				};
 				pointers.extend_from_slice(&raw);
 			}
+			previous = Some(block + (run as u64 - 1) * (bs as u64 / fs));
 			done += run;
 		}
 		if pointers.is_empty() {
@@ -1148,6 +1206,7 @@ fn pointer_block_bulk_io_preserves_layout() {
 		let start = bno as usize * fs;
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),
@@ -1214,6 +1273,7 @@ fn indirect_allocation_accounting_persists() {
 	}
 	let mut ufs = Ufs {
 		profile:            Profile::Ufs2,
+		allocator:          Allocator::Default,
 		ps5_table_fragment: None,
 		ps5_pending:        Default::default(),
 		session:            Default::default(),
@@ -1298,6 +1358,7 @@ fn fragment_growth_relocation_and_reclamation() {
 	img[(64 * fs) as usize..(96 * fs) as usize].fill(0xa5);
 	let mut ufs = Ufs {
 		profile:            Profile::Ufs2,
+		allocator:          Allocator::Default,
 		ps5_table_fragment: None,
 		ps5_pending:        Default::default(),
 		session:            Default::default(),
@@ -1417,6 +1478,7 @@ fn unlink_reclaims_data_and_external_attributes() {
 		}
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),
@@ -1509,6 +1571,7 @@ fn truncate_sparse_indirect_boundaries() {
 		}
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),
@@ -1617,6 +1680,7 @@ fn sparse_growth_and_hole_writes_preserve_zeroes() {
 		img[64 * fs..].fill(0xa5);
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),
@@ -1745,6 +1809,7 @@ mod lazy_inode_tests {
 		(
 			Ufs {
 				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
 				ps5_table_fragment: None,
 				ps5_pending:        Default::default(),
 				session:            Default::default(),
@@ -1973,6 +2038,7 @@ fn cylinder_group_summary_follows_allocator() {
 		d.encode_at(summary, &cg.cs).unwrap();
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),
@@ -2088,6 +2154,7 @@ fn detached_indirect_allocation_rolls_back_on_enospc() {
 			d.write_at(bitmap_off, &original).unwrap();
 			let mut ufs = Ufs {
 				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
 				ps5_table_fragment: None,
 				ps5_pending:        Default::default(),
 				session:            Default::default(),
@@ -2182,6 +2249,7 @@ fn enospc_preserves_eof_and_reports_completed_prefix() {
 		d.encode_at(cgo + 1032, &0xffu8).unwrap();
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),
@@ -2234,6 +2302,7 @@ fn indirect_entry_update_preserves_table_neighbors() {
 			.unwrap();
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),

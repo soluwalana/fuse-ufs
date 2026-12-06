@@ -143,9 +143,18 @@ pub enum Profile {
 	Ps5,
 }
 
+/// Allocation policy is independent of the on-disk dialect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Allocator {
+	#[default]
+	Default,
+	Sony,
+}
+
 /// Berkley Unix (Fast) Filesystem v2
 pub struct Ufs<R: Backend> {
 	profile:            Profile,
+	allocator:          Allocator,
 	// Validated full-block extent owned by Sony's hidden inode 3.
 	ps5_table_fragment: Option<u64>,
 	// Dirty cylinder groups and changed-block event counts since checkpoint.
@@ -374,6 +383,7 @@ impl<R: Backend> Ufs<R> {
 		}
 		let mut s = Self {
 			profile,
+			allocator: Allocator::Default,
 			ps5_table_fragment: None,
 			ps5_pending: Default::default(),
 			file,
@@ -392,6 +402,17 @@ impl<R: Backend> Ufs<R> {
 			log::warn!("EXPERIMENTAL Sony writes: eager accounting for touched groups; use disposable clones only");
 		}
 		Ok(s)
+	}
+
+	/// Select before beginning a writable session. No on-disk format changes.
+	pub fn set_allocator(&mut self, allocator: Allocator) -> IoResult<()> {
+		if allocator == Allocator::Sony &&
+			(self.profile != Profile::Ps5 || !self.write_enabled())
+		{
+			return Err(err!(EINVAL));
+		}
+		self.allocator = allocator;
+		Ok(())
 	}
 
 	pub fn write_enabled(&self) -> bool {
@@ -1107,6 +1128,7 @@ mod t {
 				.unwrap();
 			let mut ufs = Ufs {
 				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
 				ps5_table_fragment: None,
 				ps5_pending:        Default::default(),
 				session:            Default::default(),
@@ -1156,6 +1178,7 @@ mod t {
 				.unwrap();
 			let mut ufs = Ufs {
 				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
 				ps5_table_fragment: None,
 				ps5_pending:        Default::default(),
 				session:            Default::default(),
@@ -1235,6 +1258,7 @@ mod t {
 			file.rewind().unwrap();
 			let mut ufs = Ufs {
 				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
 				ps5_table_fragment: None,
 				ps5_pending:        Default::default(),
 				session:            Default::default(),
@@ -1295,6 +1319,7 @@ mod t {
 			d.encode_at(summary, &cg.cs).unwrap();
 			let mut ufs = Ufs {
 				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
 				ps5_table_fragment: None,
 				ps5_pending:        Default::default(),
 				session:            Default::default(),

@@ -526,6 +526,7 @@ mod tests {
 		(
 			Ufs {
 				profile:            Profile::Ps5,
+				allocator:          Allocator::Default,
 				ps5_table_fragment: Some(880),
 				ps5_pending:        Default::default(),
 				session:            Default::default(),

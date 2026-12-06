@@ -4,7 +4,7 @@ use anyhow::Result;
 use cfg_if::cfg_if;
 use clap::Parser;
 use nix::unistd::daemon;
-use rufs::{Profile, Ufs};
+use rufs::{Allocator, Profile, Ufs};
 
 use crate::cli::Cli;
 
@@ -83,6 +83,13 @@ fn main() -> Result<()> {
 			cli::Profile::Ps5 => Profile::Ps5,
 		},
 	)?;
+	ufs.set_allocator(match cli.allocator {
+		cli::Allocator::Default => Allocator::Default,
+		cli::Allocator::Sony => Allocator::Sony,
+	})?;
+	if cli.allocator == cli::Allocator::Sony {
+		log::warn!("experimental Sony region allocator enabled (PS4 packages)");
+	}
 	let synchronous = cli
 		.options
 		.iter()
