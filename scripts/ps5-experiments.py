@@ -157,14 +157,17 @@ def device_info(source):
 
 def capture(args, states):
     pending = []
-    if args.device:
-        require(len(states) == 1, 'direct device capture requires exactly one explicit label')
+    explicit_source = args.device is not None or args.image is not None
+    if explicit_source:
+        require(len(states) == 1, 'explicit source capture requires exactly one label')
     for label in states:
         if completed(args, label):
-            require(not args.device, f'{label}: capture already exists; choose a new label')
+            require(not explicit_source, f'{label}: capture already exists; choose a new label')
             print(f'{label}: existing capture preserved', flush=True)
         else:
-            if not args.device:
+            if args.image is not None:
+                require(args.image.is_file(), f'not a regular image file: {args.image}')
+            elif not args.device:
                 require(image_path(args, label).is_file(), f'missing image: {image_path(args, label)}')
             pending.append(label)
     if not pending:
@@ -178,7 +181,7 @@ def capture(args, states):
     command(['sudo', 'mkdir', '-p', args.mountpoint])
     for label in pending:
         start = time.monotonic()
-        source = image_path(args, label)
+        source = args.image.resolve(strict=True) if args.image is not None else image_path(args, label)
         if args.device:
             source, info = device_info(args.device)
             print(f"{label}: physical device {source} — {info.get('model')}, {info['size']:,} bytes", flush=True)
@@ -278,7 +281,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action', choices=('capture', 'package', 'run', 'list'))
     p.add_argument('states', nargs='*', help="free-form state labels, e.g. P101 or 'restore test'; default discovers existing images/summaries")
-    p.add_argument('--device', type=Path, help='physical PS5 disk; capture one explicit state without a full image')
+    sources = p.add_mutually_exclusive_group()
+    sources.add_argument('--device', type=Path, help='physical PS5 disk; capture one explicit state without a full image')
+    sources.add_argument('--image', type=Path, help='explicit raw PS5 disk image; capture one state without the label-based filename convention')
     p.add_argument('--common-baseline', help='existing baseline label; historical series retain their comparison conventions')
     p.add_argument('--image-dir', type=Path, default=Path('/mnt/devdrive'))
     p.add_argument('--study-dir', type=Path, default=Path('/mnt/devdrive/sony-study'))
@@ -295,7 +300,7 @@ def main():
     p.add_argument('--no-diff', action='store_true', help='capture independent summaries, without embedded diffs')
     args = p.parse_args()
     require(args.unknown_byte_limit >= -1, 'unknown byte limit must be -1 or nonnegative')
-    require(not args.device or (args.action == 'capture' and len(args.states) == 1), '--device requires capture and one explicit state')
+    require(not (args.device or args.image) or (args.action == 'capture' and len(args.states) == 1), '--device/--image requires capture and one explicit state')
     require(not args.common_baseline or valid_label(args.common_baseline), 'invalid shared baseline label')
     args.study_dir.mkdir(parents=True, exist_ok=True)
     states = args.states or discover(args, images=args.action != 'package')
