@@ -404,6 +404,16 @@ impl Filesystem for Fs {
 
 		let f = || {
 			let inr = transino(inr)?;
+			if name.as_encoded_bytes() == b"user.psstorage.inode-v1" {
+				let data = self.ufs.ps5_inode_metadata(inr)?;
+				return Ok(if size == 0 {
+					R::Len(data.len() as u32)
+				} else if size as usize >= data.len() {
+					R::Data(data)
+				} else {
+					R::TooShort
+				});
+			}
 			if size == 0 {
 				let len = self.ufs.xattr_len(inr, name)?;
 				Ok(R::Len(len))
@@ -441,6 +451,15 @@ impl Filesystem for Fs {
 			}
 			if position != 0 {
 				return Err(err!(EINVAL));
+			}
+			if name.as_encoded_bytes() == b"user.psstorage.inode-v1" {
+				if req.uid() != 0 {
+					return Err(err!(EACCES));
+				}
+				if flags != 0 {
+					return Err(err!(EINVAL));
+				}
+				return self.ufs.ps5_set_inode_metadata(transino(ino)?, value);
 			}
 			let acl = cfg!(target_os = "linux") &&
 				matches!(

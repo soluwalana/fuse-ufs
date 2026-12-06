@@ -1,4 +1,36 @@
 use super::*;
+use super::balloc::AllocationClass;
+
+impl<R: Backend> Ufs<R> {
+	fn package_class(&self, ino: &Inode, indirect: bool) -> AllocationClass {
+		if self.profile == Profile::Ps5 && ino.kind() == InodeType::RegularFile &&
+			ino.flags & 0x6000_0000 == 0x6000_0000
+		{
+			if indirect { AllocationClass::Ps4Indirect } else { AllocationClass::Ps4Payload }
+		} else {
+			AllocationClass::Any
+		}
+	}
+
+	fn alloc_inode_data(&mut self, ino: &Inode, size: u64) -> IoResult<(NonZeroU64, u64)> {
+		let class = self.package_class(ino, false);
+		if class == AllocationClass::Any { self.blk_alloc(size) }
+		else { self.blk_alloc_class(size, class) }
+	}
+
+	fn alloc_inode_run(&mut self, ino: &Inode, count: usize) -> IoResult<(NonZeroU64, usize)> {
+		let class = self.package_class(ino, false);
+		if class == AllocationClass::Any { self.blk_alloc_run(count) }
+		else { self.blk_alloc_run_class(count, class) }
+	}
+
+	fn alloc_inode_table(&mut self, ino: &Inode, persist: bool) -> IoResult<NonZeroU64> {
+		let class = self.package_class(ino, true);
+		if class == AllocationClass::Any && persist { self.blk_alloc_full() }
+		else { self.blk_alloc_full_class(persist, class) }
+	}
+}
+
 use crate::{err, InodeNum};
 
 const STAT_BLKSIZE: u64 = 512;
@@ -470,7 +502,7 @@ impl<R: Backend> Ufs<R> {
 				let mut data = vec![0; new_alloc as usize];
 				self.file
 					.read_at(old_bno * fs, &mut data[..used as usize])?;
-				let (new_block, _) = self.blk_alloc(new_alloc)?;
+				let (new_block, _) = self.alloc_inode_data(ino, new_alloc)?;
 				self.file.write_at(new_block.get() * fs, &data)?;
 				let InodeData::Blocks(blocks) = &mut ino.data else {
 					return Err(err!(EIO));
@@ -713,7 +745,7 @@ impl<R: Backend> Ufs<R> {
 		// The reservation vector contains only detached extents. Ordinary
 		// ENOSPC is reversible; an unexpected allocator error may have
 		// changed metadata, so stop writes rather than guess at ownership.
-		let (block, block_size) = match self.blk_alloc(size) {
+		let (block, block_size) = match self.alloc_inode_data(ino, size) {
 			Ok(extent) => extent,
 			Err(e) => {
 				if e.raw_os_error() != Some(libc::ENOSPC) {
@@ -724,7 +756,7 @@ impl<R: Backend> Ufs<R> {
 		};
 		let mut allocated = vec![(block.get(), block_size)];
 		for _ in 0..missing {
-			match self.blk_alloc_full() {
+			match self.alloc_inode_table(ino, true) {
 				Ok(ptr) => allocated.push((ptr.get(), bs)),
 				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
 					for &(bno, len) in allocated.iter().rev() {
@@ -846,7 +878,7 @@ impl<R: Backend> Ufs<R> {
 		let result = (|| -> IoResult<usize> {
 			let mut done = 0;
 			while done < holes {
-				let (block, run) = match self.blk_alloc_run(holes - done) {
+				let (block, run) = match self.alloc_inode_run(ino, holes - done) {
 					Ok((block, run)) => (block.get(), run),
 					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
 					Err(e) => return Err(e),
@@ -959,7 +991,7 @@ impl<R: Backend> Ufs<R> {
 		// vector is reachable yet; on ENOSPC return only these reservations.
 		let mut detached = Vec::with_capacity(missing);
 		for _ in 0..missing {
-			match self.blk_alloc_full_inner(false) {
+			match self.alloc_inode_table(&ino, false) {
 				Ok(ptr) => detached.push(ptr.get()),
 				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
 					self.rollback_detached_tables(&detached, bs as u64)?;
@@ -972,7 +1004,7 @@ impl<R: Backend> Ufs<R> {
 		let mut pointers = Vec::with_capacity(count * 8);
 		let mut done = 0;
 		while done < count {
-			let (block, run) = match self.blk_alloc_run(count - done) {
+			let (block, run) = match self.alloc_inode_run(&ino, count - done) {
 				Ok((block, run)) => (block.get(), run),
 				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
 				Err(e) => return Err(e),
