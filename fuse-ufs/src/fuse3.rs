@@ -767,7 +767,7 @@ impl Filesystem for Fs {
 
 			let perm = self.ufs.creation_permissions(dinr, perm, umask as u16)?;
 			let identity = self.take_create_identity(parent, name, req.uid())?;
-			let attr = self.ufs.mknod_identity(dinr, name, kind, perm, req.uid(), req.gid(), identity)?;
+			let attr = self.ufs.mknod_identity(dinr, name, kind, perm, (req.uid(), req.gid()), identity)?;
 			self.ufs.inode_pin(attr.inr, 1);
 			Ok((attr.gen, attr))
 		};
@@ -804,7 +804,7 @@ impl Filesystem for Fs {
 
 			let perm = self.ufs.creation_permissions(dinr, perm, umask as u16)?;
 			let identity = self.take_create_identity(parent, name, req.uid())?;
-			let attr = self.ufs.mknod_identity(dinr, name, kind, perm, req.uid(), req.gid(), identity)?;
+			let attr = self.ufs.mknod_identity(dinr, name, kind, perm, (req.uid(), req.gid()), identity)?;
 			self.ufs.inode_pin(attr.inr, 2);
 			Ok((attr.gen, attr))
 		};
