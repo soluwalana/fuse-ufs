@@ -542,6 +542,49 @@ mod tests {
 	}
 
 	#[test]
+	fn sony_payload_candidates_prefer_aligned_regions_and_continue_until_a_hole() {
+		use super::super::balloc::AllocationClass;
+		let (mut fs, _) = checkpoint_fixture();
+		fs.superblock.ncg = 1;
+		fs.superblock.frag = 8;
+		fs.set_allocator(Allocator::Sony).unwrap();
+		let cgo = fs.cg_addr(0);
+		let mut cg: CylGroup = fs.file.decode_at(cgo).unwrap();
+		cg.ndblk = (4 * REGION_BLOCKS * 8) as u32;
+		cg.cs.nbfree = (4 * REGION_BLOCKS - 1) as i32;
+		fs.file.encode_at(cgo, &cg).unwrap();
+		let map = cgo + u64::from(cg.freeoff);
+		let mut bitmap = vec![0xff; 4 * REGION_BLOCKS];
+		bitmap[REGION_BLOCKS + 10] = 0;
+		fs.file.write_at(map, &bitmap).unwrap();
+
+		// Region zero is excluded, and region one is not entirely free.
+		let region2 = (2 * REGION_BLOCKS) as u64;
+		assert_eq!(
+			fs.sony_payload_candidate(None, 32).unwrap(),
+			Some(AllocationClass::SonyRun { cg: 0, first: region2, count: 32 })
+		);
+		// Continue independently of the ordinary rotor, stopping at the
+		// first unavailable block rather than skipping a hole in this run.
+		bitmap[region2 as usize + 6] = 0;
+		bitmap[region2 as usize + 20] = 0;
+		fs.file.write_at(map, &bitmap).unwrap();
+		assert_eq!(
+			fs.sony_payload_candidate(Some((region2 + 6) * 8), 32).unwrap(),
+			Some(AllocationClass::SonyRun { cg: 0, first: region2 + 7, count: 13 })
+		);
+		let region3 = (3 * REGION_BLOCKS) as u64;
+		assert_eq!(
+			fs.sony_payload_candidate(Some((region3 - 1) * 8), 32).unwrap(),
+			Some(AllocationClass::SonyRun { cg: 0, first: region3, count: 32 })
+		);
+		// Exhaust aligned candidates without claiming partial regions.
+		bitmap[region3 as usize] = 0;
+		fs.file.write_at(map, &bitmap).unwrap();
+		assert_eq!(fs.sony_payload_candidate(None, 32).unwrap(), None);
+	}
+
+	#[test]
 	fn allocator_checkpoint_synchronizes_markers_and_preserves_tail() {
 		let (mut fs, offset) = checkpoint_fixture();
 		let mut original = vec![0; 65536];
