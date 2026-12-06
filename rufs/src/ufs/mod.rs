@@ -207,11 +207,23 @@ impl Ufs<File> {
 			return Err(err!(EIO));
 		}
 		self.commit_pending_for(reason)?;
-		let result = if data_only {
-			self.file.inner().sync_data()
-		} else {
-			self.file.inner().sync_all()
-		};
+		// Sony checkpoints have already fenced all filesystem bytes, including
+		// inode/CG metadata and both marker copies. For this fixed-size backing,
+		// a subsequent FUSE fsync needs no second fence if no writes intervened.
+		// Keep ordinary UFS and explicit unmount synchronization unchanged.
+		let result = (|| {
+			if self.profile == Profile::Ps5 &&
+				reason != "unmount" &&
+				!self.file.inner().needs_sync()?
+			{
+				return Ok(());
+			}
+			if data_only {
+				self.file.inner().sync_data()
+			} else {
+				self.file.inner().sync_all()
+			}
+		})();
 		if result.is_err() && self.write_enabled() {
 			self.fail_write_session();
 		}
