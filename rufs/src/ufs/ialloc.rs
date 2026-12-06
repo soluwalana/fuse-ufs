@@ -1,12 +1,16 @@
-use super::*;
-use super::balloc::AllocationClass;
+use super::{balloc::AllocationClass, *};
 
 impl<R: Backend> Ufs<R> {
 	fn package_class(&self, ino: &Inode, indirect: bool) -> AllocationClass {
-		if self.profile == Profile::Ps5 && ino.kind() == InodeType::RegularFile &&
+		if self.profile == Profile::Ps5 &&
+			ino.kind() == InodeType::RegularFile &&
 			ino.flags & 0x6000_0000 == 0x6000_0000
 		{
-			if indirect { AllocationClass::Ps4Indirect } else { AllocationClass::Ps4Payload }
+			if indirect {
+				AllocationClass::Ps4Indirect
+			} else {
+				AllocationClass::Ps4Payload
+			}
 		} else {
 			AllocationClass::Any
 		}
@@ -41,7 +45,9 @@ impl<R: Backend> Ufs<R> {
 		}
 		match self.blk_alloc_full_class(persist, class) {
 			Err(e) if class != AllocationClass::Any && e.raw_os_error() == Some(libc::ENOSPC) => {
-				log::debug!("PS4 indirect placement preference exhausted; using ordinary allocation");
+				log::debug!(
+					"PS4 indirect placement preference exhausted; using ordinary allocation"
+				);
 				self.blk_alloc_full_inner(persist)
 			}
 			result => result,

@@ -327,17 +327,26 @@ impl<R: Backend> Ufs<R> {
 
 	/// Update only the observed regular/package type marker, not the inode,
 	/// link count, record length, name, or any unrelated directory entry.
-	pub fn ps5_set_dirent_type(&mut self, parent: InodeNum, name: &[u8], value: u8) -> IoResult<()> {
+	pub fn ps5_set_dirent_type(
+		&mut self,
+		parent: InodeNum,
+		name: &[u8],
+		value: u8,
+	) -> IoResult<()> {
 		if self.profile != Profile::Ps5 || !matches!(value, 0x08 | 0x88) {
 			return Err(err!(EINVAL));
 		}
 		self.mutation("sony-dirent-type", |fs| {
-			fs.ps5_dirent_type_inner(parent, name, Some(value)).map(|_| ())
+			fs.ps5_dirent_type_inner(parent, name, Some(value))
+				.map(|_| ())
 		})
 	}
 
 	fn ps5_dirent_type_inner(
-		&mut self, parent: InodeNum, name: &[u8], value: Option<u8>,
+		&mut self,
+		parent: InodeNum,
+		name: &[u8],
+		value: Option<u8>,
 	) -> IoResult<u8> {
 		check_name_is_legal(name, false)?;
 		if value.is_some() {
@@ -380,7 +389,8 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	fn native_link_type(&mut self, inr: InodeNum, kind: InodeType) -> IoResult<u8> {
-		if self.profile == Profile::Ps5 && kind == InodeType::RegularFile &&
+		if self.profile == Profile::Ps5 &&
+			kind == InodeType::RegularFile &&
 			self.read_inode(inr)?.flags & 0x6000_0000 == 0x6000_0000
 		{
 			Ok(0x88)
