@@ -883,8 +883,13 @@ impl<R: Backend> Ufs<R> {
 
 	/// Experimental exact inode creation. No relocation of an existing inode.
 	pub fn mknod_identity(
-		&mut self, dinr: InodeNum, name: &OsStr, kind: InodeType,
-		perm: u16, owner: (u32, u32), identity: Option<(u32, u32)>,
+		&mut self,
+		dinr: InodeNum,
+		name: &OsStr,
+		kind: InodeType,
+		perm: u16,
+		owner: (u32, u32),
+		identity: Option<(u32, u32)>,
 	) -> IoResult<InodeAttr> {
 		if identity.is_some() && kind != InodeType::RegularFile {
 			return Err(err!(EINVAL));
@@ -929,10 +934,17 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub fn mkdir_identity(
-		&mut self, dinr: InodeNum, name: &OsStr, perm: u16,
-		uid: u32, gid: u32, identity: Option<(u32, u32)>,
+		&mut self,
+		dinr: InodeNum,
+		name: &OsStr,
+		perm: u16,
+		uid: u32,
+		gid: u32,
+		identity: Option<(u32, u32)>,
 	) -> IoResult<InodeAttr> {
-		self.mutation("mkdir", |fs| fs.mkdir_inner(dinr, name, perm, uid, gid, identity))
+		self.mutation("mkdir", |fs| {
+			fs.mkdir_inner(dinr, name, perm, uid, gid, identity)
+		})
 	}
 
 	fn mkdir_inner(

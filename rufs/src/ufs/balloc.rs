@@ -1089,7 +1089,10 @@ impl<R: Backend> Ufs<R> {
 	/// PS5 traversal experiment: continue within the current region, then
 	/// prefer the same region index in the next CG at the observed stride.
 	pub(super) fn sony_package_candidate(
-		&mut self, previous: Option<u64>, wanted: usize, ps5: bool,
+		&mut self,
+		previous: Option<u64>,
+		wanted: usize,
+		ps5: bool,
 	) -> IoResult<Option<AllocationClass>> {
 		if !ps5 {
 			return self.sony_payload_candidate(previous, wanted);
@@ -1100,8 +1103,12 @@ impl<R: Backend> Ufs<R> {
 		let fpg = sb.fpg as u64;
 		let ncg = sb.ncg as u64;
 		let bsize = sb.bsize as u64;
-		if frag != 8 || bsize != 65536 || fpg != 26 * REGION as u64 * frag ||
-			ncg == 0 || wanted == 0 || wanted > 32
+		if frag != 8 ||
+			bsize != 65536 ||
+			fpg != 26 * REGION as u64 * frag ||
+			ncg == 0 ||
+			wanted == 0 ||
+			wanted > 32
 		{
 			return Err(err!(EINVAL));
 		}
@@ -1116,7 +1123,8 @@ impl<R: Backend> Ufs<R> {
 			let cgo = self.cg_addr(start);
 			let cg: CylGroup = self.file.decode_at(cgo)?;
 			let ndblk = u64::from(cg.ndblk);
-			if cg.magic != CG_MAGIC || ndblk > fpg ||
+			if cg.magic != CG_MAGIC ||
+				ndblk > fpg ||
 				u64::from(cg.freeoff) + ndblk.div_ceil(8) > bsize
 			{
 				return Err(err!(EIO));
@@ -1125,11 +1133,17 @@ impl<R: Backend> Ufs<R> {
 			if next < end {
 				let mut bytes = [0u8; 32];
 				let len = wanted.min(end - next);
-				self.file.read_at(cgo + u64::from(cg.freeoff) + next as u64, &mut bytes[..len])?;
-				let count = bytes[..len].iter().take_while(|&&byte| byte == 0xff).count();
+				self.file
+					.read_at(cgo + u64::from(cg.freeoff) + next as u64, &mut bytes[..len])?;
+				let count = bytes[..len]
+					.iter()
+					.take_while(|&&byte| byte == 0xff)
+					.count();
 				if count != 0 {
 					return Ok(Some(AllocationClass::SonyRun {
-						cg: start, first: next as u64, count: count as u64,
+						cg:    start,
+						first: next as u64,
+						count: count as u64,
 					}));
 				}
 			}
@@ -1148,7 +1162,8 @@ impl<R: Backend> Ufs<R> {
 					let cgo = self.cg_addr(group);
 					let cg: CylGroup = self.file.decode_at(cgo)?;
 					let ndblk = u64::from(cg.ndblk);
-					if cg.magic != CG_MAGIC || ndblk > fpg ||
+					if cg.magic != CG_MAGIC ||
+						ndblk > fpg ||
 						u64::from(cg.freeoff) + ndblk.div_ceil(8) > bsize
 					{
 						return Err(err!(EIO));
@@ -1156,16 +1171,22 @@ impl<R: Backend> Ufs<R> {
 					let mut bitmap = Vec::new();
 					if cg.cs.nbfree >= REGION as i32 {
 						bitmap.resize((ndblk / frag) as usize, 0);
-						self.file.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
+						self.file
+							.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
 					}
 					entry.insert(bitmap);
 				}
 				let bitmap = &maps[&group];
 				let first = region * REGION;
-				if bitmap.get(first..first + REGION).is_some_and(|b| b.iter().all(|&v| v == 0xff)) {
+				if bitmap
+					.get(first..first + REGION)
+					.is_some_and(|b| b.iter().all(|&v| v == 0xff))
+				{
 					log::debug!("Sony PS5 payload selected CG{group} region {region}");
 					return Ok(Some(AllocationClass::SonyRun {
-						cg: group, first: first as u64, count: wanted as u64,
+						cg:    group,
+						first: first as u64,
+						count: wanted as u64,
 					}));
 				}
 			}

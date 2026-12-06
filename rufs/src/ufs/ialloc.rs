@@ -17,7 +17,8 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	fn sony_ps5_package(&self, inr: InodeNum, ino: &Inode) -> bool {
-		self.allocator == Allocator::Sony && self.profile == Profile::Ps5 &&
+		self.allocator == Allocator::Sony &&
+			self.profile == Profile::Ps5 &&
 			ino.kind() == InodeType::RegularFile &&
 			self.sony_ps5_packages.get(&inr) == Some(&ino.gen)
 	}
@@ -47,7 +48,9 @@ impl<R: Backend> Ufs<R> {
 		let class = self.package_class(ino, false);
 		if self.sony_package(inr, ino) {
 			let previous = self.payload_previous(inr, ino, lbn)?;
-			if let Some(candidate) = self.sony_package_candidate(previous, 1, self.sony_ps5_package(inr, ino))? {
+			if let Some(candidate) =
+				self.sony_package_candidate(previous, 1, self.sony_ps5_package(inr, ino))?
+			{
 				match self.blk_alloc_class(size, candidate) {
 					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
 					result => return result,
@@ -73,7 +76,9 @@ impl<R: Backend> Ufs<R> {
 	) -> IoResult<(NonZeroU64, usize)> {
 		let class = self.package_class(ino, false);
 		if self.sony_package(inr, ino) {
-			if let Some(candidate) = self.sony_package_candidate(previous, count, self.sony_ps5_package(inr, ino))? {
+			if let Some(candidate) =
+				self.sony_package_candidate(previous, count, self.sony_ps5_package(inr, ino))?
+			{
 				match self.blk_alloc_run_class(count, candidate) {
 					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
 					result => return result,
@@ -90,7 +95,12 @@ impl<R: Backend> Ufs<R> {
 		}
 	}
 
-	fn alloc_inode_table(&mut self, inr: InodeNum, ino: &Inode, persist: bool) -> IoResult<NonZeroU64> {
+	fn alloc_inode_table(
+		&mut self,
+		inr: InodeNum,
+		ino: &Inode,
+		persist: bool,
+	) -> IoResult<NonZeroU64> {
 		let class = self.package_class(ino, true);
 		if self.sony_package(inr, ino) {
 			let preferred = match &ino.data {
@@ -143,7 +153,12 @@ const STAT_BLKSIZE: u64 = 512;
 const INODE_GEN_OFFSET: usize = 80;
 
 impl<R: Backend> Ufs<R> {
-	fn inode_setup(&mut self, inr: InodeNum, ino: &mut Inode, generation: Option<u32>) -> IoResult<()> {
+	fn inode_setup(
+		&mut self,
+		inr: InodeNum,
+		ino: &mut Inode,
+		generation: Option<u32>,
+	) -> IoResult<()> {
 		log::trace!("inode_setup({inr});");
 		let inp = self.superblock.ino_to_fso(inr);
 		let old_nlink: u16 = self.file.decode_at(inp + 2)?;
@@ -234,7 +249,9 @@ impl<R: Backend> Ufs<R> {
 
 	// Exact allocation is deliberately opt-in, never a fallback hint.
 	pub(super) fn inode_alloc_identity(
-		&mut self, ino: &mut Inode, requested: Option<(u32, u32)>,
+		&mut self,
+		ino: &mut Inode,
+		requested: Option<(u32, u32)>,
 	) -> IoResult<InodeNum> {
 		self.assert_rw()?;
 		if let Some((number, generation)) = requested {
@@ -1981,14 +1998,23 @@ mod lazy_inode_tests {
 		ufs.profile = Profile::Ps5;
 		let bs = ufs.superblock.bsize as u32;
 		let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs);
-		let inr = ufs.inode_alloc_identity(&mut ino, Some((129, 123456))).unwrap();
+		let inr = ufs
+			.inode_alloc_identity(&mut ino, Some((129, 123456)))
+			.unwrap();
 		assert_eq!(inr.get(), 129);
 		assert_eq!(ufs.read_inode(inr).unwrap().gen, 123456);
 		assert!(!ufs.ps5_inode_available(129).unwrap());
 		let mut other = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs);
-		assert_eq!(ufs.inode_alloc_identity(&mut other, Some((129, 99))).unwrap_err().raw_os_error(), Some(libc::EEXIST));
+		assert_eq!(
+			ufs.inode_alloc_identity(&mut other, Some((129, 99)))
+				.unwrap_err()
+				.raw_os_error(),
+			Some(libc::EEXIST)
+		);
 		assert!(ufs.inode_alloc_identity(&mut other, Some((3, 99))).is_err());
-		assert!(ufs.inode_alloc_identity(&mut other, Some((130, 0))).is_err());
+		assert!(ufs
+			.inode_alloc_identity(&mut other, Some((130, 0)))
+			.is_err());
 	}
 
 	#[test]

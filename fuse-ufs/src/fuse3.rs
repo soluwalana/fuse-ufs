@@ -17,8 +17,12 @@ const MAX_CACHE: Duration = Duration::MAX;
 const RW_CACHE: Duration = Duration::from_secs(1);
 
 impl Fs {
-	fn take_create_identity(&mut self, parent: u64, name: &OsStr, uid: u32)
-		-> IoResult<Option<(u32, u32)>> {
+	fn take_create_identity(
+		&mut self,
+		parent: u64,
+		name: &OsStr,
+		uid: u32,
+	) -> IoResult<Option<(u32, u32)>> {
 		let Some((p, n, _, _)) = self.create_identity.as_ref() else {
 			return Ok(None);
 		};
@@ -425,24 +429,44 @@ impl Filesystem for Fs {
 			}
 			if name.as_encoded_bytes() == b"user.psstorage.identity-v1" {
 				let data = self.ufs.ps5_inode_identity(inr)?;
-				return Ok(if size == 0 { R::Len(data.len() as u32) } else if size as usize >= data.len() {
+				return Ok(if size == 0 {
+					R::Len(data.len() as u32)
+				} else if size as usize >= data.len() {
 					R::Data(data)
-				} else { R::TooShort });
+				} else {
+					R::TooShort
+				});
 			}
-			if let Some(raw) = name.as_encoded_bytes().strip_prefix(b"user.psstorage.inode-free-v1.") {
+			if let Some(raw) = name
+				.as_encoded_bytes()
+				.strip_prefix(b"user.psstorage.inode-free-v1.")
+			{
 				if inr != InodeNum::ROOT {
 					return Err(err!(EINVAL));
 				}
-				let number = std::str::from_utf8(raw).map_err(|_| err!(EINVAL))?
-					.parse::<u32>().map_err(|_| err!(EINVAL))?;
+				let number = std::str::from_utf8(raw)
+					.map_err(|_| err!(EINVAL))?
+					.parse::<u32>()
+					.map_err(|_| err!(EINVAL))?;
 				let free = self.ufs.ps5_inode_available(number)?;
-				return Ok(if size == 0 { R::Len(1) } else { R::Data(vec![u8::from(free)]) });
+				return Ok(if size == 0 {
+					R::Len(1)
+				} else {
+					R::Data(vec![u8::from(free)])
+				});
 			}
 			if name.as_encoded_bytes() == b"user.psstorage.package-v1" {
 				let value = self.ufs.sony_ps5_package_hint(inr)?;
-				return Ok(if size == 0 { R::Len(1) } else { R::Data(vec![value]) });
+				return Ok(if size == 0 {
+					R::Len(1)
+				} else {
+					R::Data(vec![value])
+				});
 			}
-			if matches!(name.as_encoded_bytes(), b"user.psstorage.inode-v1" | b"user.psstorage.inode-v2") {
+			if matches!(
+				name.as_encoded_bytes(),
+				b"user.psstorage.inode-v1" | b"user.psstorage.inode-v2"
+			) {
 				let data = if name.as_encoded_bytes() == b"user.psstorage.inode-v2" {
 					self.ufs.ps5_inode_metadata_v2(inr)?
 				} else {
@@ -499,7 +523,11 @@ impl Filesystem for Fs {
 					return Err(err!(EACCES));
 				}
 				if value.is_empty() {
-					if self.create_identity.as_ref().is_some_and(|(p, _, _, _)| *p != ino) {
+					if self
+						.create_identity
+						.as_ref()
+						.is_some_and(|(p, _, _, _)| *p != ino)
+					{
 						return Err(err!(EBUSY));
 					}
 					self.create_identity = None;
@@ -521,7 +549,9 @@ impl Filesystem for Fs {
 				return Ok(());
 			}
 			if name.as_encoded_bytes() == b"user.psstorage.identity-v1" ||
-				name.as_encoded_bytes().starts_with(b"user.psstorage.inode-free-v1.") {
+				name.as_encoded_bytes()
+					.starts_with(b"user.psstorage.inode-free-v1.")
+			{
 				return Err(err!(EOPNOTSUPP));
 			}
 			if let Some(child) = name
@@ -547,14 +577,21 @@ impl Filesystem for Fs {
 				}
 				return self.ufs.sony_set_ps5_package_hint(transino(ino)?);
 			}
-			if matches!(name.as_encoded_bytes(), b"user.psstorage.inode-v1" | b"user.psstorage.inode-v2") {
+			if matches!(
+				name.as_encoded_bytes(),
+				b"user.psstorage.inode-v1" | b"user.psstorage.inode-v2"
+			) {
 				if req.uid() != 0 {
 					return Err(err!(EACCES));
 				}
 				if flags != 0 {
 					return Err(err!(EINVAL));
 				}
-				let expected = if name.as_encoded_bytes() == b"user.psstorage.inode-v2" { 48 } else { 40 };
+				let expected = if name.as_encoded_bytes() == b"user.psstorage.inode-v2" {
+					48
+				} else {
+					40
+				};
 				if value.len() != expected {
 					return Err(err!(EINVAL));
 				}
@@ -767,7 +804,14 @@ impl Filesystem for Fs {
 
 			let perm = self.ufs.creation_permissions(dinr, perm, umask as u16)?;
 			let identity = self.take_create_identity(parent, name, req.uid())?;
-			let attr = self.ufs.mknod_identity(dinr, name, kind, perm, (req.uid(), req.gid()), identity)?;
+			let attr = self.ufs.mknod_identity(
+				dinr,
+				name,
+				kind,
+				perm,
+				(req.uid(), req.gid()),
+				identity,
+			)?;
 			self.ufs.inode_pin(attr.inr, 1);
 			Ok((attr.gen, attr))
 		};
@@ -804,7 +848,14 @@ impl Filesystem for Fs {
 
 			let perm = self.ufs.creation_permissions(dinr, perm, umask as u16)?;
 			let identity = self.take_create_identity(parent, name, req.uid())?;
-			let attr = self.ufs.mknod_identity(dinr, name, kind, perm, (req.uid(), req.gid()), identity)?;
+			let attr = self.ufs.mknod_identity(
+				dinr,
+				name,
+				kind,
+				perm,
+				(req.uid(), req.gid()),
+				identity,
+			)?;
 			self.ufs.inode_pin(attr.inr, 2);
 			Ok((attr.gen, attr))
 		};
@@ -856,7 +907,9 @@ impl Filesystem for Fs {
 				self.ufs
 					.creation_permissions(dinr, (mode & !S_IFMT) as u16, umask as u16)?;
 			let identity = self.take_create_identity(parent, name, req.uid())?;
-			let attr = self.ufs.mkdir_identity(dinr, name, perm, req.uid(), req.gid(), identity)?;
+			let attr = self
+				.ufs
+				.mkdir_identity(dinr, name, perm, req.uid(), req.gid(), identity)?;
 			self.ufs.inode_pin(attr.inr, 1);
 			Ok((attr.gen, attr))
 		};

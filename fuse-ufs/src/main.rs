@@ -35,14 +35,14 @@ mod fuse3;
 mod fuse2;
 
 struct Fs {
-	ufs:            Ufs<File>,
+	ufs:             Ufs<File>,
 	#[cfg(feature = "fuse3")]
-	clean_shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	clean_shutdown:  std::sync::Arc<std::sync::atomic::AtomicBool>,
 	// Root-only one-shot exact creation request: parent, name, inode, gen.
 	#[cfg(feature = "fuse3")]
 	create_identity: Option<(u64, Vec<u8>, u32, u32)>,
 	// None = noatime, Some(false) = relatime, Some(true) = strict atime.
-	atime:          Option<bool>,
+	atime:           Option<bool>,
 }
 
 impl Fs {

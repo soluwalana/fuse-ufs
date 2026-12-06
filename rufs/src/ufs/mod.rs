@@ -385,8 +385,8 @@ impl<R: Backend> Ufs<R> {
 		}
 		let mut s = Self {
 			profile,
-			allocator:          Allocator::Default,
-			sony_ps5_packages:  Default::default(),
+			allocator: Allocator::Default,
+			sony_ps5_packages: Default::default(),
 			ps5_table_fragment: None,
 			ps5_pending: Default::default(),
 			file,

@@ -109,7 +109,10 @@ impl WriteWorker {
 					job();
 				}
 			})?;
-		Ok(Self { sender: Some(sender), handle: Some(handle) })
+		Ok(Self {
+			sender: Some(sender),
+			handle: Some(handle),
+		})
 	}
 }
 
@@ -340,8 +343,11 @@ impl<T: Backend> BlockReader<T> {
 
 	pub(crate) fn staged_bytes(&self) -> usize {
 		self.staged.as_ref().map_or(0, |epoch| {
-			(epoch.prepare.len() + epoch.publish.len() + epoch.sony_table.len() +
-				epoch.sony_marker.len()) * self.block.len()
+			(epoch.prepare.len() +
+				epoch.publish.len() +
+				epoch.sony_table.len() +
+				epoch.sony_marker.len()) *
+				self.block.len()
 		})
 	}
 
@@ -431,7 +437,9 @@ impl<T: Backend> BlockReader<T> {
 		self.cached_start = None;
 		let epoch = self.staged.as_ref().expect("no allocation epoch");
 		if let Some(page) = epoch.page(start).or_else(|| {
-			self.inflight.as_ref().and_then(|flight| flight.epoch.page(start))
+			self.inflight
+				.as_ref()
+				.and_then(|flight| flight.epoch.page(start))
 		}) {
 			self.block.copy_from_slice(page);
 		} else {
@@ -574,10 +582,9 @@ impl<T: Backend> BlockReader<T> {
 		let limit = self.writeback_limit;
 		let job = Box::new(move || {
 			let start = Instant::now();
-			let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-				write(&worker_epoch)
-			}))
-			.unwrap_or_else(|_| Err(io::Error::other("ordered writeback worker panicked")));
+			let result =
+				std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(&worker_epoch)))
+					.unwrap_or_else(|_| Err(io::Error::other("ordered writeback worker panicked")));
 			worker_status.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release);
 			log::info!(
 				"writeback_commit reason=threshold bytes={bytes} limit={limit} elapsed_ms={} success={}",
@@ -585,7 +592,9 @@ impl<T: Backend> BlockReader<T> {
 			);
 			let _ = complete.send(result);
 		});
-		let sent = self.worker.as_ref()
+		let sent = self
+			.worker
+			.as_ref()
 			.and_then(|worker| worker.sender.as_ref())
 			.is_some_and(|sender| sender.send(job).is_ok());
 		if !sent {
@@ -1336,10 +1345,14 @@ mod t {
 		br.start_async_commit(move |epoch| {
 			gate.recv().map_err(io::Error::other)?;
 			write_epoch_file(&file, epoch)
-		}).unwrap();
+		})
+		.unwrap();
 		let mut page = vec![0; bs];
 		br.read_aligned_at(0, &mut page).unwrap();
-		assert_eq!(&page[..16], &[2, 2, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4]);
+		assert_eq!(
+			&page[..16],
+			&[2, 2, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4]
+		);
 		br.read_aligned_at(2 * bs as u64, &mut page).unwrap();
 		assert_eq!(page, vec![3; bs]);
 		br.stage_prepare().unwrap();
@@ -1350,7 +1363,10 @@ mod t {
 		br.submit_staged().unwrap();
 		br.commit_staged().unwrap();
 		br.read_aligned_at(0, &mut page).unwrap();
-		assert_eq!(&page[8..24], &[4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5]);
+		assert_eq!(
+			&page[8..24],
+			&[4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5]
+		);
 		assert!(!br.needs_sync().unwrap());
 	}
 

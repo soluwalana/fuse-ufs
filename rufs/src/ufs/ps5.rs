@@ -279,7 +279,11 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EOPNOTSUPP));
 		}
 		let ino = self.read_inode(inr)?;
-		Ok(if self.sony_ps5_packages.get(&inr) == Some(&ino.gen) { 5 } else { 0 })
+		Ok(if self.sony_ps5_packages.get(&inr) == Some(&ino.gen) {
+			5
+		} else {
+			0
+		})
 	}
 
 	/// A session-only allocation hint; never persisted as an inode flag or xattr.
@@ -304,8 +308,14 @@ impl<R: Backend> Ufs<R> {
 		}
 		let sb = &self.superblock;
 		let mut bytes = Vec::with_capacity(32);
-		for value in [sb.id[0] as u32, sb.id[1] as u32, sb.ipg,
-			sb.fpg as u32, sb.fsize as u32, sb.iblkno as u32] {
+		for value in [
+			sb.id[0] as u32,
+			sb.id[1] as u32,
+			sb.ipg,
+			sb.fpg as u32,
+			sb.fsize as u32,
+			sb.iblkno as u32,
+		] {
 			bytes.extend(value.to_le_bytes());
 		}
 		Ok(bytes)
@@ -325,8 +335,10 @@ impl<R: Backend> Ufs<R> {
 		}
 		let number = word(raw, 24);
 		let generation = word(raw, 28);
-		if number <= 3 || generation == 0 ||
-			u64::from(number) >= u64::from(self.superblock.ipg) * u64::from(self.superblock.ncg) {
+		if number <= 3 ||
+			generation == 0 ||
+			u64::from(number) >= u64::from(self.superblock.ipg) * u64::from(self.superblock.ncg)
+		{
 			return Err(err!(EINVAL));
 		}
 		Ok((number, generation))
@@ -344,13 +356,18 @@ impl<R: Backend> Ufs<R> {
 		let cga = self.cg_addr(cgi);
 		let cg: CylGroup = self.file.decode_at(cga)?;
 		let header_end = self.file.pos()? - cga;
-		if cg.magic != CG_MAGIC || u64::from(cg.cgx) != cgi ||
-			u64::from(cg.niblk) != ipg || u64::from(cg.iusedoff) < header_end ||
+		if cg.magic != CG_MAGIC ||
+			u64::from(cg.cgx) != cgi ||
+			u64::from(cg.niblk) != ipg ||
+			u64::from(cg.iusedoff) < header_end ||
 			u64::from(cg.iusedoff) + ipg.div_ceil(8) > u64::from(cg.freeoff) ||
-			u64::from(cg.freeoff) > self.superblock.bsize as u64 {
+			u64::from(cg.freeoff) > self.superblock.bsize as u64
+		{
 			return Err(err!(EIO));
 		}
-		let byte: u8 = self.file.decode_at(cga + u64::from(cg.iusedoff) + local / 8)?;
+		let byte: u8 = self
+			.file
+			.decode_at(cga + u64::from(cg.iusedoff) + local / 8)?;
 		Ok(byte & (1u8 << (local % 8)) == 0 && cg.cs.nifree > 0)
 	}
 
@@ -384,7 +401,10 @@ impl<R: Backend> Ufs<R> {
 		if self.profile != Profile::Ps5 || self.checksummed(super::checkhash::CK_INODE) {
 			return Err(err!(EOPNOTSUPP));
 		}
-		if !matches!(raw.len(), 40 | 48) || word(raw, 24) >= 1_000_000_000 || word(raw, 36) >= 1_000_000_000 {
+		if !matches!(raw.len(), 40 | 48) ||
+			word(raw, 24) >= 1_000_000_000 ||
+			word(raw, 36) >= 1_000_000_000
+		{
 			return Err(err!(EINVAL));
 		}
 		self.mutation("sony-inode-metadata", |fs| {
@@ -673,7 +693,11 @@ mod tests {
 		let region2 = (2 * REGION_BLOCKS) as u64;
 		assert_eq!(
 			fs.sony_payload_candidate(None, 32).unwrap(),
-			Some(AllocationClass::SonyRun { cg: 0, first: region2, count: 32 })
+			Some(AllocationClass::SonyRun {
+				cg:    0,
+				first: region2,
+				count: 32,
+			})
 		);
 		// Continue independently of the ordinary rotor, stopping at the
 		// first unavailable block rather than skipping a hole in this run.
@@ -681,13 +705,23 @@ mod tests {
 		bitmap[region2 as usize + 20] = 0;
 		fs.file.write_at(map, &bitmap).unwrap();
 		assert_eq!(
-			fs.sony_payload_candidate(Some((region2 + 6) * 8), 32).unwrap(),
-			Some(AllocationClass::SonyRun { cg: 0, first: region2 + 7, count: 13 })
+			fs.sony_payload_candidate(Some((region2 + 6) * 8), 32)
+				.unwrap(),
+			Some(AllocationClass::SonyRun {
+				cg:    0,
+				first: region2 + 7,
+				count: 13,
+			})
 		);
 		let region3 = (3 * REGION_BLOCKS) as u64;
 		assert_eq!(
-			fs.sony_payload_candidate(Some((region3 - 1) * 8), 32).unwrap(),
-			Some(AllocationClass::SonyRun { cg: 0, first: region3, count: 32 })
+			fs.sony_payload_candidate(Some((region3 - 1) * 8), 32)
+				.unwrap(),
+			Some(AllocationClass::SonyRun {
+				cg:    0,
+				first: region3,
+				count: 32,
+			})
 		);
 		// Exhaust aligned candidates without claiming partial regions.
 		bitmap[region3 as usize] = 0;
