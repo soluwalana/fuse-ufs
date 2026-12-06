@@ -45,6 +45,24 @@ fn ps5_stride_order_covers_all_groups() {
 	}
 }
 
+// PS4 payloads begin in their inode's home CG; continuation is based on
+// the preceding logical data block, not on the shared allocation rotor.
+fn ps4_payload_cursor(previous: Option<u64>, home: u64, fpg: u64, frag: u64) -> (u64, usize) {
+	previous.map_or((home, 2048), |p| (p / fpg, (p % fpg / frag) as usize + 1))
+}
+
+#[cfg(test)]
+#[test]
+fn ps4_payload_cursor_uses_home_then_previous_block() {
+	let fpg = 425984;
+	assert_eq!(ps4_payload_cursor(None, 61, fpg, 8), (61, 2048));
+	assert_eq!(ps4_payload_cursor(None, 70, fpg, 8), (70, 2048));
+	assert_eq!(
+		ps4_payload_cursor(Some(62 * fpg + 2048 * 8), 61, fpg, 8),
+		(62, 2049)
+	);
+}
+
 impl AllocationClass {
 	// The observed Sony region coordinates are fixed within each CG.
 	fn group(self) -> Option<u64> {
@@ -1220,8 +1238,7 @@ impl<R: Backend> Ufs<R> {
 		{
 			return Err(err!(EINVAL));
 		}
-		let (start, next) =
-			previous.map_or((home, REGION), |p| (p / fpg, (p % fpg / frag) as usize + 1));
+		let (start, next) = ps4_payload_cursor(previous, home, fpg, frag);
 		if start >= ncg {
 			return Err(err!(EIO));
 		}
