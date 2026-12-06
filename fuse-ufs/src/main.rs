@@ -60,6 +60,10 @@ fn main() -> Result<()> {
 
 	let (opts, rw) = cli.options()?;
 	#[cfg(feature = "fuse2")]
+	if cli.shutdown_status.is_some() {
+		anyhow::bail!("shutdown acknowledgement requires FUSE3");
+	}
+	#[cfg(feature = "fuse2")]
 	if rw {
 		anyhow::bail!("FUSE2 writable lifecycle is not supported; use FUSE3 or a read-only mount");
 	}
@@ -139,6 +143,14 @@ fn main() -> Result<()> {
 			// success from the daemon if its final sync failed.
 			if rw && !clean_shutdown.load(std::sync::atomic::Ordering::Acquire) {
 				anyhow::bail!("writable filesystem did not complete clean shutdown");
+			}
+			// mount2 has returned and owns no further filesystem work. The
+			// manager also waits for this process to exit before closing dm-crypt.
+			if let Some(path) = &cli.shutdown_status {
+				use std::io::Write;
+				let mut status = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+				status.write_all(b"clean\n")?;
+				status.sync_all()?;
 			}
 		} else if #[cfg(feature = "fuse2")] {
 			fuse2rs::mount(mp, fs, opts)?;

@@ -49,6 +49,10 @@ pub struct Cli {
 	/// Wait until the filesystem is unmounted.
 	#[arg(short)]
 	pub foreground: bool,
+
+	/// Create this new file only after successful foreground FUSE3 shutdown.
+	#[arg(long, requires = "foreground")]
+	pub shutdown_status: Option<PathBuf>,
 }
 
 impl Cli {
