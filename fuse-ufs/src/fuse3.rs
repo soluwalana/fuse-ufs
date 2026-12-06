@@ -427,6 +427,26 @@ impl Filesystem for Fs {
 				let data = vec![self.ufs.ps5_dirent_type(inr, child)?];
 				return Ok(if size == 0 { R::Len(1) } else { R::Data(data) });
 			}
+			if matches!(
+				name.as_encoded_bytes(),
+				b"user.psstorage.reserved-field-v1" | b"user.psstorage.reserved-context-v1"
+			) {
+				if inr != InodeNum::ROOT {
+					return Err(err!(EINVAL));
+				}
+				let data = if name.as_encoded_bytes() == b"user.psstorage.reserved-field-v1" {
+					self.ufs.ps5_reserved_field()?
+				} else {
+					self.ufs.ps5_reserved_context()?
+				};
+				return Ok(if size == 0 {
+					R::Len(data.len() as u32)
+				} else if size as usize >= data.len() {
+					R::Data(data)
+				} else {
+					R::TooShort
+				});
+			}
 			if name.as_encoded_bytes() == b"user.psstorage.identity-v1" {
 				let data = self.ufs.ps5_inode_identity(inr)?;
 				return Ok(if size == 0 {
@@ -517,6 +537,18 @@ impl Filesystem for Fs {
 			}
 			if position != 0 {
 				return Err(err!(EINVAL));
+			}
+			if name.as_encoded_bytes() == b"user.psstorage.reserved-field-v1" {
+				if req.uid() != 0 {
+					return Err(err!(EACCES));
+				}
+				if flags != 0 || transino(ino)? != InodeNum::ROOT {
+					return Err(err!(EINVAL));
+				}
+				return self.ufs.ps5_set_reserved_field(value);
+			}
+			if name.as_encoded_bytes() == b"user.psstorage.reserved-context-v1" {
+				return Err(err!(EOPNOTSUPP));
 			}
 			if name.as_encoded_bytes() == b"user.psstorage.create-identity-v1" {
 				if req.uid() != 0 || flags != 0 {
@@ -648,6 +680,12 @@ impl Filesystem for Fs {
 
 	fn removexattr(&mut self, req: &Request<'_>, ino: u64, name: &OsStr, reply: ReplyEmpty) {
 		let mut f = || {
+			if matches!(
+				name.as_encoded_bytes(),
+				b"user.psstorage.reserved-field-v1" | b"user.psstorage.reserved-context-v1"
+			) {
+				return Err(err!(EOPNOTSUPP));
+			}
 			if !self.ufs.write_enabled() {
 				return Err(err!(EROFS));
 			}
