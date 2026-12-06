@@ -878,9 +878,25 @@ All 32 instances across six PS5 titles satisfy:
 
 The observed layout is consistent with a flat array of four-byte entries, one per logical package block, with no extra header/footer. A block CRC interpretation is plausible; neither polynomial, initialization, byte order nor exact covered input bytes are established. Repeated 4-byte values near the end of several titles are compatible with repeated padding blocks but are not proof of their contents. Package payloads were intentionally excluded from these metadata captures, so no direct package-block checksum validation is possible here.
 
-#### 7.4.4 Restore implications
+#### 7.4.4 Native placement comparison (2026-12-06)
 
-The reconstructed Witcher base, patch and PFS PBM payloads are byte-identical at Z1, Z3, Z5 and Z6, spanning native installation, Linux restore and failed native reconciliation. Each passes footer and backup checks. Thus the PBM file contents alone do not distinguish the known-good and failing states. No PBM or app.crc writer changes follow from this result. Preserve original metadata byte for byte; checksum validity is not native compatibility. Investigate PDB field/lifecycle differences, filesystem placement/identity and internal console reconciliation separately.
+The operator ran the read-only mounted-image probe in ps-extended-storage (feature/title-backup-restore, 7c3f7ec) and subsequently compared PBMs by path independently of package sample fingerprints. The reported results are:
+
+| Package | Native capture pair | Inode numbers | First data byte offsets | Geometry |
+|---|---|---|---|---|
+| CUSA00473 base | S5 / SC1 | 905221 / 2902020 | 118782689280 / 380507258880 | 74 / 144 CGs |
+| CUSA00473 patch | S5 / SC1 | 1011714 / 3008514 | 132741332992 / 394465902592 | 74 / 144 CGs |
+| CUSA02421 base | S1 / SG1 | 905220 / 931844 | 118782689280 / 122272350208 | 74 / 144 CGs |
+
+Correction: Magicka's inode in S1 is 905220; LBP's base inode in S5 is 905221. The repeated first data address is not a shared package identity.
+
+For LBP, app.pbm, patch.pbm and pfs.pbm are each byte-identical across the pair. For Magicka, app.pbm and pfs.pbm are each byte-identical across the pair. The operator's comparison also confirms identical header hashes, bitmap body hashes and the first embedded package digest for all five files. Whole-file equality additionally covers the second digest where present. No differing header bytes were reported.
+
+The corresponding package sizes match between states, but their three-sample fingerprints differ. Consequently the automatic same-payload comparison excluded these pairs; this is a same-title, same-size, same-PBM comparison, not proof of identical package bytes. The different first data addresses nevertheless establish different physical placement, and the different inode numbers establish different inode identity. The five matching PBMs strongly disfavor dependencies on absolute UFS block addresses, inode numbers or disk geometry in these observed native states. Logical package/PFS addressing remains the leading interpretation. This does not rule out dependencies on other metadata external to PBM, or prove every PBM format behaves identically. Full package identity and the reason for differing sample hashes remain unresolved. No package modification is proposed.
+
+#### 7.4.5 Restore implications
+
+The reconstructed Witcher base, patch and PFS PBM payloads are byte-identical at Z1, Z3, Z5 and Z6, spanning native installation, Linux restore and failed native reconciliation. Each passes footer and backup checks. Combined with the independent native placement comparisons above, the PBM contents are unlikely to require rewriting merely because package blocks or inode numbers change. No PBM or app.crc writer changes follow from this result. Preserve original metadata byte for byte; checksum validity is not native compatibility. Investigate PDB field/lifecycle differences, filesystem placement/identity and internal console reconciliation separately.
 
 ## 8. Intermittent Magicka duplicate-title defect
 
