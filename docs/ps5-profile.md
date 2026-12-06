@@ -92,3 +92,31 @@ in batches of up to 4096 records. All previous checks remain enabled; Sony
 mask discrepancies remain advisory. No cross-session metadata cache is used.
 The `allocation_audit` info log reports elapsed milliseconds and logical
 buffered read calls/bytes (not physical disk I/O; excludes Sony table setup).
+
+
+## Experimental exact package placement
+
+The offline exporter `scripts/export-ps4-placement.py` reconstructs native
+PS4 package data runs and indirect table locations from existing deduplicated
+capture evidence, checking the captured inode and pointer-table hashes.
+It does not read or change the source device.
+
+Extract a trusted deduplicated archive as its original members (not the
+rehydrated output of `ps5_dedup.py unpack`):
+
+```sh
+mkdir -p /mnt/devdrive/placement-evidence
+tar --zstd -xf /mnt/devdrive/sony-z-series.tar.zst -C /mnt/devdrive/placement-evidence
+python3 scripts/export-ps4-placement.py /mnt/devdrive/placement-evidence Z20 CUSA00473 \
+    -o /mnt/devdrive/lbp-z20-placement.json
+```
+
+Use an archive that actually contains the native source state. The resulting
+manifest is consumed by the experimental `psstorage restore --exact-placement PLAN`
+flag with `--preserve-inode-identity --readback`, on a disposable original-volume
+baseline mounted with the Sony allocator. All planned data and table blocks
+must be free. The initial protocol supports dense, full-block PS4 packages
+with direct, single- and double-indirect addressing only. It does not support
+resume or cross-volume identity rebinding. Capture the restored layout
+independently before testing it on the console. Do not publish private
+capture archives or title-specific generated manifests.
