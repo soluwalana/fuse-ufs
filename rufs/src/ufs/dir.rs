@@ -919,6 +919,11 @@ impl<R: Backend> Ufs<R> {
 		})
 	}
 
+	/// The portable package-create hint is supported only on Sony writable mounts.
+	pub fn ps4_package_creation_supported(&self) -> bool {
+		self.profile == Profile::Ps5 && self.allocator == Allocator::Sony && self.write_enabled()
+	}
+
 	/// Create a new PS4 package with a destination-selected inode identity.
 	/// Set the native allocation class before inode and dirent creation.
 	pub fn mknod_ps4_package(
