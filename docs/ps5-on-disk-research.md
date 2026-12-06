@@ -973,6 +973,24 @@ All three new captures report zero structural verification findings, zero claime
 
 The captures omit actual package payload bytes and do not establish whole-package byte equality or internal-console database state. The reserved decrypted prefix is not independent evidence of the raw plaintext capacity record. Correct reported capacity, successful migration and launch are operator observations. No new writer fix is indicated by the residual differences above. Next validation: additional PS4 titles on the same post-move Z9 volume, without reformatting.
 
+#### 7.5.6 Z10–Z13 mixed-title restore without exact inode identity
+
+Operator states: Z10 after restoring Astro Bot PPSA01325, LBP CUSA00473 and Magicka CUSA02421 onto Z9 without --preserve-inode-identity; Z11 after first attachment; Z12 after reconnect (LBP appears); Z13 after failed LBP move, CE-109573-5. The earlier X7 Witcher move also returned CE-109573-5 according to the operator's historical report; the Z6 numeric code was not recorded.
+
+Inspected the new deduplicated archive and verified SHA-256 and length of reconstructed directory and changed application-metadata records. Z10/11/12/13 have 37/35/30/32 native-pattern directory fragments plus root, zero zero-padded fragments, no reported structural findings, complete candidate ownership audit, zero referenced-free fragments, zero unowned bytes, and 288/288 candidate allocation-mask matches. There is no observed regression in directory padding or basic accounting.
+
+| Package | Native reference | Native inode / generation | Z10 inode / generation | Native home / first data / indirect-root CGs | Z10 home / first data / indirect-root CGs |
+|---|---|---|---|---|---|
+| LBP base | SC1 | 2902020 / 55815 | 28 / 31 | 109 / 109 / 109 | 0 / 0 / 0 |
+| LBP patch | SC1 | 3008514 / 57861 | 30 / 33 | 113 / 113 / 113 | 0 / 4 / 0 |
+| Magicka base | SG1 | 931844 / 17927 | 29 / 32 | 35 / 35 / 35 | 0 / 3 / 0 |
+
+All three PS4 package inodes retain mode 0100770, flags 0x60000000, modrev 6, blksize 0, ckhash 1 and native dirent type 0x88. Native references are independent installations of the same titles, not necessarily the precise backup source. Without exact identity, all restored package inodes were allocated in CG0. Initial data for LBP patch and Magicka fell back to other CGs. This experiment therefore varies both inode identity and package locality, as well as title composition and backup provenance; it cannot establish whether exact inode number/generation is independently mandatory.
+
+Z10 -> Z11 removes the two retained empty Witcher app/patch directories. Magicka d0.pdb shortens 2222 -> 2177 bytes; both LBP d0/d1 shorten 2381 -> 2336 bytes. Z11 -> Z12 removes Magicka's complete package and associated app, PFS, appmeta and PlayGo tree, plus LBP f0.pdb. nbfree rises by 47726; nffree rises by 15. Z12 -> Z13 recreates Magicka's two PlayGo PDBs and their parents, without recreating the package; LBP f0.pdb reappears. LBP d0 changes at equal length on reconnect, d1 at equal length on failed move. Astro and LBP payload inode identities and sizes persist. Astro launch was not reported. This is consistent with native reconciliation of stale or conflicting registration, but console-internal databases and whole-package contents remain uncaptured.
+
+Next controlled test: recapture a native source backup with identity preservation, restore one PS4 title at a time to a compatible fresh baseline, and preserve all previously adopted writer invariants. Cross-volume original inode identity may not be compatible with target geometry; do not force incompatible identities. If that succeeds, later test native-style distributed inode allocation without requiring exact source identity, rather than assuming the observed failure proves exact identity alone is required.
+
 ## 8. Intermittent Magicka duplicate-title defect
 
 Operator reports a duplicate-title prompt on reattachment after an apparent successful move to the console. The SF8 and SF17 endpoints retain the original BGFT task; the second prompt is reported during attachment leading to SF18, not during SF17's transfer. SF18 included resolution selecting deletion of the external copy, not the console copy, and a four-title round trip. Exact ordering inside that checkpoint is not recoverable from the final snapshot alone.
