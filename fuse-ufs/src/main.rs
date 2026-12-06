@@ -38,9 +38,9 @@ struct Fs {
 	ufs:             Ufs<File>,
 	#[cfg(feature = "fuse3")]
 	clean_shutdown:  std::sync::Arc<std::sync::atomic::AtomicBool>,
-	// Root-only one-shot exact creation request: parent, name, inode, gen.
+	// Root-only one-shot creation request: parent, name, placement hint.
 	#[cfg(feature = "fuse3")]
-	create_identity: Option<(u64, Vec<u8>, u32, u32)>,
+	create_identity: Option<(u64, Vec<u8>, fuse3::CreationHint)>,
 	// None = noatime, Some(false) = relatime, Some(true) = strict atime.
 	atime:           Option<bool>,
 }
