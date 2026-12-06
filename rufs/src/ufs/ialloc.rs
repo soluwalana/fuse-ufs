@@ -49,7 +49,12 @@ impl<R: Backend> Ufs<R> {
 		if self.sony_package(inr, ino) {
 			let previous = self.payload_previous(inr, ino, lbn)?;
 			if let Some(candidate) =
-				self.sony_package_candidate(previous, 1, self.sony_ps5_package(inr, ino))?
+				self.sony_package_candidate(
+					previous,
+					1,
+					self.sony_ps5_package(inr, ino),
+					inr.get64() / self.superblock.ipg as u64,
+				)?
 			{
 				match self.blk_alloc_class(size, candidate) {
 					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
@@ -77,7 +82,12 @@ impl<R: Backend> Ufs<R> {
 		let class = self.package_class(ino, false);
 		if self.sony_package(inr, ino) {
 			if let Some(candidate) =
-				self.sony_package_candidate(previous, count, self.sony_ps5_package(inr, ino))?
+				self.sony_package_candidate(
+					previous,
+					count,
+					self.sony_ps5_package(inr, ino),
+					inr.get64() / self.superblock.ipg as u64,
+				)?
 			{
 				match self.blk_alloc_run_class(count, candidate) {
 					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
@@ -113,6 +123,12 @@ impl<R: Backend> Ufs<R> {
 				}
 				_ => None,
 			};
+			// Native PS4 package roots begin in the inode's home CG. Once
+			// allocated, retain the existing indirect-root locality policy.
+			let preferred = preferred.or_else(|| {
+				(class == AllocationClass::Ps4Indirect)
+					.then(|| inr.get64() / self.superblock.ipg as u64)
+			});
 			if let Some(group) = preferred {
 				match self.blk_alloc_full_class(persist, AllocationClass::SonyTableGroup(group)) {
 					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
@@ -654,11 +670,13 @@ impl<R: Backend> Ufs<R> {
 			let extra = (new_alloc - old_alloc) / STAT_BLKSIZE;
 			let new_blocks = ino.blocks.checked_add(extra).ok_or_else(|| err!(EIO))?;
 			if new_alloc == old_alloc || self.blk_expand_fragments(old_bno, old_alloc, new_alloc)? {
-				self.file
-					.write_at(old_bno * fs + used, &vec![0; (new_alloc - used) as usize])?;
+				let mut padding = vec![0; (new_alloc - used) as usize];
+				super::dir::initialize_directory_padding(self.profile, ino.kind(), &mut padding);
+				self.file.write_at(old_bno * fs + used, &padding)?;
 			} else {
 				// Copy only the live bytes; never read adjacent fragments.
 				let mut data = vec![0; new_alloc as usize];
+				super::dir::initialize_directory_padding(self.profile, ino.kind(), &mut data[used as usize..]);
 				self.file
 					.read_at(old_bno * fs, &mut data[..used as usize])?;
 				let (new_block, _) = self.alloc_inode_data(inr, ino, lbn, new_alloc)?;
@@ -769,10 +787,9 @@ impl<R: Backend> Ufs<R> {
 				bs
 			};
 			if new_alloc > used {
-				self.file.write_at(
-					bno.get() * fs + used,
-					&vec![0u8; (new_alloc - used) as usize],
-				)?;
+				let mut padding = vec![0; (new_alloc - used) as usize];
+				super::dir::initialize_directory_padding(self.profile, ino.kind(), &mut padding);
+				self.file.write_at(bno.get() * fs + used, &padding)?;
 			}
 			if new_alloc < old_alloc {
 				self.plan_free_block(
