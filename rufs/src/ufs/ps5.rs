@@ -292,6 +292,13 @@ impl<R: Backend> Ufs<R> {
 		Ok(bytes)
 	}
 
+	/// Version two appends the native 64-bit modification revision to v1.
+	pub fn ps5_inode_metadata_v2(&mut self, inr: InodeNum) -> IoResult<Vec<u8>> {
+		let mut bytes = self.ps5_inode_metadata(inr)?;
+		bytes.extend(self.read_inode(inr)?.modrev.to_le_bytes());
+		Ok(bytes)
+	}
+
 	/// Set before allocation to select PS4 placement, and after the final
 	/// POSIX metadata writes to preserve native timestamps. Existing extents
 	/// are not relocated when this metadata is changed on a populated inode.
@@ -299,7 +306,7 @@ impl<R: Backend> Ufs<R> {
 		if self.profile != Profile::Ps5 || self.checksummed(super::checkhash::CK_INODE) {
 			return Err(err!(EOPNOTSUPP));
 		}
-		if raw.len() != 40 || word(raw, 24) >= 1_000_000_000 || word(raw, 36) >= 1_000_000_000 {
+		if !matches!(raw.len(), 40 | 48) || word(raw, 24) >= 1_000_000_000 || word(raw, 36) >= 1_000_000_000 {
 			return Err(err!(EINVAL));
 		}
 		self.mutation("sony-inode-metadata", |fs| {
@@ -316,6 +323,9 @@ impl<R: Backend> Ufs<R> {
 			ino.birthnsec = word(raw, 24);
 			ino.ctime = i64::from_le_bytes(raw[28..36].try_into().unwrap());
 			ino.ctimensec = word(raw, 36);
+			if raw.len() == 48 {
+				ino.modrev = u64::from_le_bytes(raw[40..48].try_into().unwrap());
+			}
 			fs.write_inode(inr, &ino)
 		})
 	}

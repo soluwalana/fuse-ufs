@@ -415,8 +415,12 @@ impl Filesystem for Fs {
 				let value = self.ufs.sony_ps5_package_hint(inr)?;
 				return Ok(if size == 0 { R::Len(1) } else { R::Data(vec![value]) });
 			}
-			if name.as_encoded_bytes() == b"user.psstorage.inode-v1" {
-				let data = self.ufs.ps5_inode_metadata(inr)?;
+			if matches!(name.as_encoded_bytes(), b"user.psstorage.inode-v1" | b"user.psstorage.inode-v2") {
+				let data = if name.as_encoded_bytes() == b"user.psstorage.inode-v2" {
+					self.ufs.ps5_inode_metadata_v2(inr)?
+				} else {
+					self.ufs.ps5_inode_metadata(inr)?
+				};
 				return Ok(if size == 0 {
 					R::Len(data.len() as u32)
 				} else if size as usize >= data.len() {
@@ -486,11 +490,15 @@ impl Filesystem for Fs {
 				}
 				return self.ufs.sony_set_ps5_package_hint(transino(ino)?);
 			}
-			if name.as_encoded_bytes() == b"user.psstorage.inode-v1" {
+			if matches!(name.as_encoded_bytes(), b"user.psstorage.inode-v1" | b"user.psstorage.inode-v2") {
 				if req.uid() != 0 {
 					return Err(err!(EACCES));
 				}
 				if flags != 0 {
+					return Err(err!(EINVAL));
+				}
+				let expected = if name.as_encoded_bytes() == b"user.psstorage.inode-v2" { 48 } else { 40 };
+				if value.len() != expected {
 					return Err(err!(EINVAL));
 				}
 				return self.ufs.ps5_set_inode_metadata(transino(ino)?, value);
