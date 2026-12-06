@@ -1091,16 +1091,16 @@ fn pointer_block_bulk_io_preserves_layout() {
 		let bno = 64u64;
 		let start = bno as usize * fs;
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(
 				BlockReader::new(Cursor::new(vec![0xa5; start + bs + fs]), fs, true),
 				config,
 			),
-			superblock: sb,
+			superblock:         sb,
 		};
 		let pointers: Vec<u64> = (0..bs / 8)
 			.map(|i| 0x0102030405060708u64 + i as u64)
@@ -1157,16 +1157,16 @@ fn indirect_allocation_accounting_persists() {
 			.unwrap();
 	}
 	let mut ufs = Ufs {
-		profile:    Profile::Ufs2,
+		profile:            Profile::Ufs2,
 		ps5_table_fragment: None,
-		ps5_pending: Default::default(),
-		session:    Default::default(),
-		pins:       Default::default(),
-		file:       Decoder::new(
+		ps5_pending:        Default::default(),
+		session:            Default::default(),
+		pins:               Default::default(),
+		file:               Decoder::new(
 			BlockReader::new(Cursor::new(img), fs, true),
 			Config::little(),
 		),
-		superblock: sb,
+		superblock:         sb,
 	};
 
 	let (single, double, triple, _) = ufs.inode_data_zones();
@@ -1241,16 +1241,16 @@ fn fragment_growth_relocation_and_reclamation() {
 	// Stale on-disk contents must never become visible when files grow.
 	img[(64 * fs) as usize..(96 * fs) as usize].fill(0xa5);
 	let mut ufs = Ufs {
-		profile:    Profile::Ufs2,
+		profile:            Profile::Ufs2,
 		ps5_table_fragment: None,
-		ps5_pending: Default::default(),
-		session:    Default::default(),
-		pins:       Default::default(),
-		file:       Decoder::new(
+		ps5_pending:        Default::default(),
+		session:            Default::default(),
+		pins:               Default::default(),
+		file:               Decoder::new(
 			BlockReader::new(Cursor::new(img), fs as usize, true),
 			Config::little(),
 		),
-		superblock: sb,
+		superblock:         sb,
 	};
 
 	let check = |ufs: &mut Ufs<Cursor<Vec<u8>>>, inr, blocks, bno| {
@@ -1360,16 +1360,16 @@ fn unlink_reclaims_data_and_external_attributes() {
 			d.encode_at(bitmap_off + bno / 8, &0xffu8).unwrap();
 		}
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(
 				BlockReader::new(Cursor::new(img), fs as usize, true),
 				config,
 			),
-			superblock: sb,
+			superblock:         sb,
 		};
 
 		ufs.inode_write(inr, 0, b"first").unwrap();
@@ -1452,13 +1452,13 @@ fn truncate_sparse_indirect_boundaries() {
 				.unwrap();
 		}
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-			superblock: sb,
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock:         sb,
 		};
 
 		let (single, double, triple, _) = ufs.inode_data_zones();
@@ -1560,13 +1560,13 @@ fn sparse_growth_and_hole_writes_preserve_zeroes() {
 		// Fill free data with nonzero bytes to catch accidental disclosure.
 		img[64 * fs..].fill(0xa5);
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-			superblock: sb,
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock:         sb,
 		};
 
 		let (single, double, triple, limit) = ufs.inode_data_zones();
@@ -1688,16 +1688,16 @@ mod lazy_inode_tests {
 		d.write_at(bitmap, &[0xff; 16]).unwrap();
 		(
 			Ufs {
-				profile:    Profile::Ufs2,
+				profile:            Profile::Ufs2,
 				ps5_table_fragment: None,
-				ps5_pending: Default::default(),
-				session:    Default::default(),
-				pins:       Default::default(),
-				file:       Decoder::new(
+				ps5_pending:        Default::default(),
+				session:            Default::default(),
+				pins:               Default::default(),
+				file:               Decoder::new(
 					BlockReader::new(Cursor::new(img), fs as usize, true),
 					config,
 				),
-				superblock: sb,
+				superblock:         sb,
 			},
 			cgo,
 			table,
@@ -1916,16 +1916,16 @@ fn cylinder_group_summary_follows_allocator() {
 		d.write_at(summary, &vec![0xa5; fs as usize]).unwrap();
 		d.encode_at(summary, &cg.cs).unwrap();
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(
 				BlockReader::new(Cursor::new(img), fs as usize, true),
 				config,
 			),
-			superblock: sb,
+			superblock:         sb,
 		};
 		let check = |ufs: &mut Ufs<Cursor<Vec<u8>>>, blocks, frags, inodes| {
 			let cg: CylGroup = ufs.file.decode_at(cga).unwrap();
@@ -2031,13 +2031,16 @@ fn detached_indirect_allocation_rolls_back_on_enospc() {
 			d.encode_at(cgo, &cg).unwrap();
 			d.write_at(bitmap_off, &original).unwrap();
 			let mut ufs = Ufs {
-				profile:    Profile::Ufs2,
+				profile:            Profile::Ufs2,
 				ps5_table_fragment: None,
-				ps5_pending: Default::default(),
-				session:    Default::default(),
-				pins:       Default::default(),
-				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-				superblock: sb,
+				ps5_pending:        Default::default(),
+				session:            Default::default(),
+				pins:               Default::default(),
+				file:               Decoder::new(
+					BlockReader::new(Cursor::new(img), fs, true),
+					config,
+				),
+				superblock:         sb,
 			};
 			if available < 4 {
 				assert_eq!(
@@ -2122,13 +2125,13 @@ fn enospc_preserves_eof_and_reports_completed_prefix() {
 		d.encode_at(cgo, &cg).unwrap();
 		d.encode_at(cgo + 1032, &0xffu8).unwrap();
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-			superblock: sb,
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock:         sb,
 		};
 		let single = UFS_NDADDR as u64 * bs;
 		assert_eq!(
@@ -2174,13 +2177,13 @@ fn indirect_entry_update_preserves_table_neighbors() {
 		d.write_at(bno * fs as u64, &vec![0xa5; sb.bsize as usize])
 			.unwrap();
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
-			superblock: sb,
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+			superblock:         sb,
 		};
 		let before = ufs.file.inner().write_epoch();
 		let slot = n / 2;

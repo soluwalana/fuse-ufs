@@ -78,7 +78,11 @@ impl<R: Backend> Ufs<R> {
 			if !(1376..=SBLOCKSIZE).contains(&len) {
 				return Err(err!(EIO));
 			}
-			verify(bytes.get(..len).ok_or_else(|| err!(EIO))?, SB_HASH_OFFSET, sb.ckhash)?;
+			verify(
+				bytes.get(..len).ok_or_else(|| err!(EIO))?,
+				SB_HASH_OFFSET,
+				sb.ckhash,
+			)?;
 		}
 		Ok(())
 	}
@@ -107,8 +111,11 @@ impl<R: Backend> Ufs<R> {
 
 	pub(super) fn verify_cg_buffer(&self, bytes: &[u8], cg: &CylGroup) -> IoResult<()> {
 		if self.checksummed(CK_CYLGRP) {
-			verify(bytes.get(..self.cg_hash_len()?).ok_or_else(|| err!(EIO))?,
-				CG_HASH_OFFSET, cg.ckhash)?;
+			verify(
+				bytes.get(..self.cg_hash_len()?).ok_or_else(|| err!(EIO))?,
+				CG_HASH_OFFSET,
+				cg.ckhash,
+			)?;
 		}
 		Ok(())
 	}

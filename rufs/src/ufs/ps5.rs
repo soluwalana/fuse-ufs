@@ -59,9 +59,15 @@ fn eager_record(record: &mut [u8], bitmap: &[u8], ndblk: u32) -> IoResult<()> {
 	{
 		return Err(err!(EIO));
 	}
-	let first = if full == 0 { 0 } else {
+	let first = if full == 0 {
+		0
+	} else {
 		let short = full % REGION_BLOCKS;
-		if short == 0 { REGION_BLOCKS } else { short }
+		if short == 0 {
+			REGION_BLOCKS
+		} else {
+			short
+		}
 	};
 	let mut nb = 0u32;
 	let mut nf = 0u32;
@@ -115,12 +121,12 @@ fn advance_marker(marker: u32, events: u64) -> u32 {
 }
 
 pub(super) struct Ps5Audit {
-	table: Vec<u8>,
-	table_bno: u64,
-	free_matches: usize,
+	table:           Vec<u8>,
+	table_bno:       u64,
+	free_matches:    usize,
 	partial_matches: usize,
-	unknown_upper: usize,
-	excluded_free: u64,
+	unknown_upper:   usize,
+	excluded_free:   u64,
 	excluded_blocks: u64,
 	impossible_free: u64,
 }
@@ -134,7 +140,8 @@ impl<R: Backend> Ufs<R> {
 			return Ok(());
 		}
 		if self.ps5_table_fragment.is_none() ||
-			group >= u64::from(self.superblock.ncg) || events == 0
+			group >= u64::from(self.superblock.ncg) ||
+			events == 0
 		{
 			self.fail_write_session();
 			return Err(err!(EIO));
@@ -164,7 +171,8 @@ impl<R: Backend> Ufs<R> {
 	fn ps5_flush_accounting_inner(&mut self) -> IoResult<()> {
 		self.assert_rw()?;
 		let fragment = self.ps5_table_fragment.ok_or_else(|| err!(EIO))?;
-		let offset = fragment.checked_mul(self.superblock.fsize as u64)
+		let offset = fragment
+			.checked_mul(self.superblock.fsize as u64)
 			.ok_or_else(|| err!(EIO))?;
 		let marker = self.ps5_extension_marker()?.ok_or_else(|| err!(EIO))?;
 		let mut table = vec![0u8; 65536];
@@ -179,14 +187,17 @@ impl<R: Backend> Ufs<R> {
 			let nfrags = u64::from(cg.ndblk);
 			let fpg = self.superblock.fpg as u64;
 			let len = nfrags.div_ceil(8);
-			if cg.magic != CG_MAGIC || cg.cgx != idx || nfrags > fpg ||
+			if cg.magic != CG_MAGIC ||
+				cg.cgx != idx ||
+				nfrags > fpg ||
 				nfrags > (self.superblock.size as u64).saturating_sub(u64::from(idx) * fpg) ||
 				u64::from(cg.freeoff) + len > self.superblock.bsize as u64
 			{
 				return Err(err!(EIO));
 			}
 			let mut bitmap = vec![0; len as usize];
-			self.file.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
+			self.file
+				.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
 			if u64::from(idx) == fragment / fpg &&
 				bitmap.get(((fragment % fpg) / 8) as usize).copied() != Some(0)
 			{
@@ -205,8 +216,10 @@ impl<R: Backend> Ufs<R> {
 		let mut sb_bytes = [0u8; 1376];
 		Decoder::new(Cursor::new(&mut sb_bytes[..]), config).encode(&self.superblock)?;
 		if word(&sb_bytes, 0x290) != marker as u32 ||
-			word(&sb_bytes, 0x294) != 0 || word(&sb_bytes, 0x298) != 2 ||
-			word(&sb_bytes, 0x29c) != 0 || word(&sb_bytes, 0x2a0) != 3
+			word(&sb_bytes, 0x294) != 0 ||
+			word(&sb_bytes, 0x298) != 2 ||
+			word(&sb_bytes, 0x29c) != 0 ||
+			word(&sb_bytes, 0x2a0) != 3
 		{
 			return Err(err!(EIO));
 		}
@@ -231,10 +244,12 @@ impl<R: Backend> Ufs<R> {
 		if readback != table || self.ps5_extension_marker()? != Some(u64::from(next)) {
 			return Err(err!(EIO));
 		}
-		log::debug!("Sony eager checkpoint: {} CGs, {events} events, marker {marker}->{next}", groups.len());
+		log::debug!(
+			"Sony eager checkpoint: {} CGs, {events} events, marker {marker}->{next}",
+			groups.len()
+		);
 		Ok(())
 	}
-
 
 	pub(super) fn ps5_check_ordinary_inode(&self, inr: InodeNum) -> IoResult<()> {
 		if self.profile == Profile::Ps5 && inr.get() == TABLE_INODE {
@@ -274,8 +289,10 @@ impl<R: Backend> Ufs<R> {
 		let mut audit = self.ps5_begin_audit()?;
 		let mut bytes = vec![0; self.superblock.bsize as usize];
 		for idx in 0..self.superblock.ncg {
-			self.file.read_extent_at(self.cg_addr(u64::from(idx)), &mut bytes)?;
-			let cg: CylGroup = Decoder::new(Cursor::new(&bytes[..]), self.file.config()).decode()?;
+			self.file
+				.read_extent_at(self.cg_addr(u64::from(idx)), &mut bytes)?;
+			let cg: CylGroup =
+				Decoder::new(Cursor::new(&bytes[..]), self.file.config()).decode()?;
 			self.ps5_audit_group(&mut audit, idx, &cg, &bytes)?;
 		}
 		self.ps5_finish_audit(audit);
@@ -310,27 +327,44 @@ impl<R: Backend> Ufs<R> {
 		}
 		self.check_standard_data_extent(table_bno, 8)?;
 		let mut table = vec![0; ino.size as usize];
-		self.file.read_at(table_bno * self.superblock.fsize as u64, &mut table)?;
+		self.file
+			.read_at(table_bno * self.superblock.fsize as u64, &mut table)?;
 		let records = table_records(&table, self.superblock.ncg, marker)?;
 		let trailing = HEADER_SIZE + records.len();
 		log::warn!("PS5 allocation table: inode 3, fragment {table_bno}, {} records; header word0={}, marker={marker}, padding={} bytes (nonzero={})",
 			self.superblock.ncg, word(&table, 0), table.len() - trailing,
 			table[trailing..].iter().filter(|&&b| b != 0).count());
 		Ok(Ps5Audit {
-			table, table_bno, free_matches: 0, partial_matches: 0,
-			unknown_upper: 0, excluded_free: 0, excluded_blocks: 0, impossible_free: 0,
+			table,
+			table_bno,
+			free_matches: 0,
+			partial_matches: 0,
+			unknown_upper: 0,
+			excluded_free: 0,
+			excluded_blocks: 0,
+			impossible_free: 0,
 		})
 	}
 
-	pub(super) fn ps5_audit_group(&self, audit: &mut Ps5Audit, idx: u32,
-		cg: &CylGroup, bytes: &[u8]) -> IoResult<()> {
+	pub(super) fn ps5_audit_group(
+		&self,
+		audit: &mut Ps5Audit,
+		idx: u32,
+		cg: &CylGroup,
+		bytes: &[u8],
+	) -> IoResult<()> {
 		let start = HEADER_SIZE + idx as usize * RECORD_SIZE;
-		let record = audit.table.get(start..start + RECORD_SIZE).ok_or_else(|| err!(EIO))?;
+		let record = audit
+			.table
+			.get(start..start + RECORD_SIZE)
+			.ok_or_else(|| err!(EIO))?;
 		let fpg = self.superblock.fpg as u64;
 		let table_group = audit.table_bno / fpg;
 		let local_table = (audit.table_bno % fpg) / 8;
 		let ndblk = u64::from(cg.ndblk);
-		if cg.magic != CG_MAGIC || cg.cgx != idx || ndblk > fpg ||
+		if cg.magic != CG_MAGIC ||
+			cg.cgx != idx ||
+			ndblk > fpg ||
 			ndblk > (self.superblock.size as u64).saturating_sub(u64::from(idx) * fpg) ||
 			u64::from(cg.freeoff) + ndblk.div_ceil(8) > self.superblock.bsize as u64
 		{
@@ -364,8 +398,7 @@ impl<R: Backend> Ufs<R> {
 		audit.free_matches += usize::from(free == disk_free & REGION_MASK);
 		audit.partial_matches += usize::from(partial == disk_partial & REGION_MASK);
 		audit.unknown_upper += usize::from(
-			disk_free & !REGION_MASK != 0x8000_0000 ||
-				disk_partial & !REGION_MASK != 0x8000_0000,
+			disk_free & !REGION_MASK != 0x8000_0000 || disk_partial & !REGION_MASK != 0x8000_0000,
 		);
 		if free != disk_free & REGION_MASK || partial != disk_partial & REGION_MASK {
 			log::warn!("PS5 CG{idx}: region maps differ: stored {disk_free:#010x}/{disk_partial:#010x}, reconstructed {free:#010x}/{partial:#010x}");
@@ -374,8 +407,16 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub(super) fn ps5_finish_audit(&mut self, audit: Ps5Audit) {
-		let Ps5Audit { table_bno, free_matches, partial_matches, unknown_upper,
-			excluded_free, excluded_blocks, impossible_free, .. } = audit;
+		let Ps5Audit {
+			table_bno,
+			free_matches,
+			partial_matches,
+			unknown_upper,
+			excluded_free,
+			excluded_blocks,
+			impossible_free,
+			..
+		} = audit;
 
 		log::warn!("PS5 allocation audit: free map {free_matches}/{}, partial map {partial_matches}/{}, unexpected upper bits in {unknown_upper} groups; unknown fields preserved; inspection only",
 			self.superblock.ncg, self.superblock.ncg);
@@ -404,13 +445,19 @@ mod tests {
 		sb.cstotal.nbfree = 1;
 		let config = Config::little();
 		let mut bytes = [0u8; 1376];
-		Decoder::new(Cursor::new(&mut bytes[..]), config).encode(&sb).unwrap();
+		Decoder::new(Cursor::new(&mut bytes[..]), config)
+			.encode(&sb)
+			.unwrap();
 		bytes[0x290..0x294].copy_from_slice(&100u32.to_le_bytes());
 		bytes[0x298..0x29c].copy_from_slice(&2u32.to_le_bytes());
 		bytes[0x2a0..0x2a4].copy_from_slice(&3u32.to_le_bytes());
 		bytes[0x2a4..0x2a8].copy_from_slice(&0x140000u32.to_le_bytes());
-		let sb: Superblock = Decoder::new(Cursor::new(&bytes[..]), config).decode().unwrap();
-		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config).decode().unwrap();
+		let sb: Superblock = Decoder::new(Cursor::new(&bytes[..]), config)
+			.decode()
+			.unwrap();
+		let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), config)
+			.decode()
+			.unwrap();
 		cg.magic = CG_MAGIC;
 		cg.ndblk = 2048;
 		cg.freeoff = 1024;
@@ -422,21 +469,28 @@ mod tests {
 		let mut d = Decoder::new(Cursor::new(&mut image[..]), config);
 		d.encode_at(SBLOCK_UFS2 as u64, &sb).unwrap();
 		d.encode_at(cgo, &cg).unwrap();
-		d.encode_at(cgo + u64::from(cg.freeoff) + 128, &0xffu8).unwrap();
+		d.encode_at(cgo + u64::from(cg.freeoff) + 128, &0xffu8)
+			.unwrap();
 		let mut raw = vec![0x5a; 65536];
 		raw[4..8].copy_from_slice(&(RECORD_SIZE as u32).to_le_bytes());
 		raw[8..12].copy_from_slice(&100u32.to_le_bytes());
 		raw[HEADER_SIZE + 4..HEADER_SIZE + 8].copy_from_slice(&0x80000001u32.to_le_bytes());
 		d.write_at(table, &raw).unwrap();
-		(Ufs {
-			profile: Profile::Ps5,
-			ps5_table_fragment: Some(880),
-			ps5_pending: Default::default(),
-			session: Default::default(),
-			pins: Default::default(),
-			file: Decoder::new(BlockReader::new(Cursor::new(image), 8192, true), config),
-			superblock: sb,
-		}, table)
+		(
+			Ufs {
+				profile:            Profile::Ps5,
+				ps5_table_fragment: Some(880),
+				ps5_pending:        Default::default(),
+				session:            Default::default(),
+				pins:               Default::default(),
+				file:               Decoder::new(
+					BlockReader::new(Cursor::new(image), 8192, true),
+					config,
+				),
+				superblock:         sb,
+			},
+			table,
+		)
 	}
 
 	#[test]
@@ -455,9 +509,18 @@ mod tests {
 		assert_eq!(fs.ps5_extension_marker().unwrap(), Some(101));
 		assert_eq!(word(&allocated, HEADER_SIZE + 4), 0x80000000);
 		assert_eq!(&allocated[..8], &original[..8]);
-		assert_eq!(&allocated[HEADER_SIZE..HEADER_SIZE + 4], &original[HEADER_SIZE..HEADER_SIZE + 4]);
-		assert_eq!(&allocated[HEADER_SIZE + 12..HEADER_SIZE + 16], &original[HEADER_SIZE + 12..HEADER_SIZE + 16]);
-		assert_eq!(&allocated[HEADER_SIZE + RECORD_SIZE..], &original[HEADER_SIZE + RECORD_SIZE..]);
+		assert_eq!(
+			&allocated[HEADER_SIZE..HEADER_SIZE + 4],
+			&original[HEADER_SIZE..HEADER_SIZE + 4]
+		);
+		assert_eq!(
+			&allocated[HEADER_SIZE + 12..HEADER_SIZE + 16],
+			&original[HEADER_SIZE + 12..HEADER_SIZE + 16]
+		);
+		assert_eq!(
+			&allocated[HEADER_SIZE + RECORD_SIZE..],
+			&original[HEADER_SIZE + RECORD_SIZE..]
+		);
 		assert!(fs.ps5_pending.is_empty());
 		fs.blk_free(block.get(), 65536).unwrap();
 		fs.commit_pending().unwrap();
@@ -466,7 +529,10 @@ mod tests {
 		assert_eq!(word(&released, 8), 102);
 		assert_eq!(fs.ps5_extension_marker().unwrap(), Some(102));
 		assert_eq!(word(&released, HEADER_SIZE + 4), 0x80000001);
-		assert_eq!(&released[HEADER_SIZE + RECORD_SIZE..], &original[HEADER_SIZE + RECORD_SIZE..]);
+		assert_eq!(
+			&released[HEADER_SIZE + RECORD_SIZE..],
+			&original[HEADER_SIZE + RECORD_SIZE..]
+		);
 		fs.commit_pending().unwrap();
 		assert_eq!(fs.ps5_extension_marker().unwrap(), Some(102));
 		let companion: u32 = fs.file.decode_at(SBLOCK_UFS2 as u64 + 0x2a4).unwrap();
@@ -496,7 +562,7 @@ mod tests {
 		map[0] = 0;
 		map[1] = 0b01101100;
 		map[REGION_BLOCKS + 5] = 0;
-		eager_record(&mut rec, &map, (map.len()*8) as u32).unwrap();
+		eager_record(&mut rec, &map, (map.len() * 8) as u32).unwrap();
 		assert_eq!(word(&rec, 0), 0x12345678);
 		assert_eq!(word(&rec, 4), 0x900007fe);
 		assert_eq!(word(&rec, 8), 4);
@@ -505,7 +571,7 @@ mod tests {
 		assert_eq!(word(&rec, 0x2c), 0xc0000004);
 		assert_eq!(word(&rec, 0x30), 0x84000002);
 		map[REGION_BLOCKS + 5] = 0xff;
-		eager_record(&mut rec, &map, (map.len()*8) as u32).unwrap();
+		eager_record(&mut rec, &map, (map.len() * 8) as u32).unwrap();
 		assert_eq!(word(&rec, 0x2c), 0xc0000006);
 		assert_eq!(word(&rec, 0x30), 0x84000000);
 	}
@@ -518,7 +584,7 @@ mod tests {
 		map[..106].fill(0);
 		// Only 3 trailing bits are valid; upper padding must not count.
 		map[REGION_BLOCKS + 192] = 0xf7;
-		let ndblk = ((map.len()-1)*8+3) as u32;
+		let ndblk = ((map.len() - 1) * 8 + 3) as u32;
 		eager_record(&mut rec, &map, ndblk).unwrap();
 		assert_eq!(word(&rec, 4), 86);
 		assert_eq!(word(&rec, 8), 3);
@@ -531,14 +597,13 @@ mod tests {
 	fn eager_exact_multiple_and_nonzero_wrap() {
 		let mut rec = [0u8; RECORD_SIZE];
 		let map = vec![0xff; REGION_BLOCKS];
-		eager_record(&mut rec, &map, (map.len()*8) as u32).unwrap();
+		eager_record(&mut rec, &map, (map.len() * 8) as u32).unwrap();
 		assert_eq!(word(&rec, 4), 2048);
 		assert_eq!(word(&rec, 0x2c), 1);
 		assert_eq!(advance_marker(123, 0), 123);
 		assert_eq!(advance_marker(u32::MAX, 1), 1);
-		assert_eq!(advance_marker(u32::MAX-1, 3), 2);
+		assert_eq!(advance_marker(u32::MAX - 1, 3), 2);
 	}
-
 
 	#[test]
 	fn ps5_region_maps_ignore_reserved_partial_region_zero() {

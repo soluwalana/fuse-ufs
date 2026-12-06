@@ -462,12 +462,21 @@ impl<R: Backend> Ufs<R> {
 		self.cg_check_clusters_buffer(idx, cg, &bytes)
 	}
 
-	pub(super) fn cg_check_clusters_buffer(&self, idx: u64, cg: &CylGroup, bytes: &[u8]) -> IoResult<()> {
+	pub(super) fn cg_check_clusters_buffer(
+		&self,
+		idx: u64,
+		cg: &CylGroup,
+		bytes: &[u8],
+	) -> IoResult<()> {
 		let Some((cap, count, sum, map)) = self.cluster_layout(cg)? else {
 			return Ok(());
 		};
 		let frag = self.superblock.frag as usize;
-		let bitmap = audit_slice(bytes, u64::from(cg.freeoff), u64::from(cg.ndblk).div_ceil(8))?;
+		let bitmap = audit_slice(
+			bytes,
+			u64::from(cg.freeoff),
+			u64::from(cg.ndblk).div_ceil(8),
+		)?;
 		let clusters = audit_slice(bytes, map, count.div_ceil(8) as u64)?;
 		let full = ((1u16 << frag) - 1) as u8;
 		for block in 0..count {
@@ -540,7 +549,12 @@ impl<R: Backend> Ufs<R> {
 		self.cg_check_fragments_buffer(idx, cg, &bytes)
 	}
 
-	pub(super) fn cg_check_fragments_buffer(&self, idx: u64, cg: &CylGroup, bytes: &[u8]) -> IoResult<()> {
+	pub(super) fn cg_check_fragments_buffer(
+		&self,
+		idx: u64,
+		cg: &CylGroup,
+		bytes: &[u8],
+	) -> IoResult<()> {
 		let frag = self.superblock.frag as u64;
 		let ndblk = u64::from(cg.ndblk);
 		let fpg = self.superblock.fpg as u64;
@@ -1089,16 +1103,16 @@ fn zeroed_indirect_block_has_no_length_prefix() {
 	// Exercise the allocator itself on a small in-memory fixture. Skip
 	// mount-time checks, which require unrelated cylinder-group metadata.
 	let mut ufs = Ufs {
-		profile:    Profile::Ufs2,
+		profile:            Profile::Ufs2,
 		ps5_table_fragment: None,
-		ps5_pending: Default::default(),
-		session:    Default::default(),
-		pins:       Default::default(),
-		file:       Decoder::new(
+		ps5_pending:        Default::default(),
+		session:            Default::default(),
+		pins:               Default::default(),
+		file:               Decoder::new(
 			BlockReader::new(Cursor::new(img), fs, true),
 			Config::little(),
 		),
-		superblock: sb,
+		superblock:         sb,
 	};
 	assert_eq!(ufs.blk_alloc_full().unwrap().get(), bno as u64);
 	ufs.write_pblock(bno as u64, &vec![0; bs / size_of::<u64>()])
@@ -1158,16 +1172,16 @@ mod reclamation_tests {
 		d.encode_at(off, &byte).unwrap();
 		(
 			Ufs {
-				profile:    Profile::Ufs2,
+				profile:            Profile::Ufs2,
 				ps5_table_fragment: None,
-				ps5_pending: Default::default(),
-				session:    Default::default(),
-				pins:       Default::default(),
-				file:       Decoder::new(
+				ps5_pending:        Default::default(),
+				session:            Default::default(),
+				pins:               Default::default(),
+				file:               Decoder::new(
 					BlockReader::new(Cursor::new(img), fs as usize, true),
 					config,
 				),
-				superblock: sb,
+				superblock:         sb,
 			},
 			cgo,
 			off,
@@ -1351,16 +1365,16 @@ fn cluster_metadata_tracks_full_block_transitions() {
 		d.write_at(map + 1, &[7]).unwrap();
 		d.encode_at(sum + 12, &1u32).unwrap();
 		let mut ufs = Ufs {
-			profile:    Profile::Ufs2,
+			profile:            Profile::Ufs2,
 			ps5_table_fragment: None,
-			ps5_pending: Default::default(),
-			session:    Default::default(),
-			pins:       Default::default(),
-			file:       Decoder::new(
+			ps5_pending:        Default::default(),
+			session:            Default::default(),
+			pins:               Default::default(),
+			file:               Decoder::new(
 				BlockReader::new(Cursor::new(img), fs as usize, true),
 				config,
 			),
-			superblock: sb,
+			superblock:         sb,
 		};
 		let check = |ufs: &mut Ufs<Cursor<Vec<u8>>>, blocks| {
 			let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
