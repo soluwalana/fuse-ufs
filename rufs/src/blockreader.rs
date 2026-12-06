@@ -82,7 +82,9 @@ fn write_epoch_file(file: &File, epoch: &WriteEpoch) -> IoResult<()> {
 		let mut run = Vec::with_capacity(COALESCED_WRITE_BYTES);
 		let mut start = 0;
 		for (&pos, page) in pages {
-			if !run.is_empty() && (pos != start + run.len() as u64 || run.len() >= COALESCED_WRITE_BYTES) {
+			if !run.is_empty() &&
+				(pos != start + run.len() as u64 || run.len() >= COALESCED_WRITE_BYTES)
+			{
 				file.write_all_at(&run, start).map_err(backend_err)?;
 				run.clear();
 			}
@@ -395,7 +397,9 @@ impl<T: Backend> BlockReader<T> {
 		let mut run = Vec::with_capacity(COALESCED_WRITE_BYTES);
 		let mut start = 0;
 		for (pos, page) in pages {
-			if !run.is_empty() && (pos != start + run.len() as u64 || run.len() >= COALESCED_WRITE_BYTES) {
+			if !run.is_empty() &&
+				(pos != start + run.len() as u64 || run.len() >= COALESCED_WRITE_BYTES)
+			{
 				self.write_aligned_at(start, &run)?;
 				run.clear();
 			}
@@ -1266,7 +1270,7 @@ mod t {
 	#[test]
 	fn contiguous_phase_writes_are_batched_without_crossing_gaps() {
 		struct Counting {
-			data: io::Cursor<Vec<u8>>,
+			data:   io::Cursor<Vec<u8>>,
 			writes: Vec<(u64, usize)>,
 		}
 		impl Read for Counting {
@@ -1292,7 +1296,7 @@ mod t {
 		let bs = 8192;
 		let mut br = BlockReader::new(
 			Counting {
-				data: io::Cursor::new(vec![0; 6 * 1024 * 1024]),
+				data:   io::Cursor::new(vec![0; 6 * 1024 * 1024]),
 				writes: Vec::new(),
 			},
 			bs,
