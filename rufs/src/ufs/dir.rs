@@ -310,7 +310,7 @@ pub(super) fn initialize_directory_padding(profile: Profile, kind: InodeType, pa
 		kind == InodeType::Directory &&
 		padding.len().is_multiple_of(DIRBLKSIZE)
 	{
-		for chunk in padding.chunks_exact_mut(DIRBLKSIZE) {
+		for chunk in padding.as_chunks_mut::<DIRBLKSIZE>().0 {
 			chunk.fill(0);
 			chunk[4..6].copy_from_slice(&(DIRBLKSIZE as u16).to_le_bytes());
 		}
@@ -1028,7 +1028,7 @@ mod t {
 			&mut fragment[DIRBLKSIZE..],
 		);
 		assert_eq!(fragment[..DIRBLKSIZE], [0x5a; DIRBLKSIZE]);
-		for chunk in fragment[DIRBLKSIZE..].chunks_exact(DIRBLKSIZE) {
+		for chunk in fragment[DIRBLKSIZE..].as_chunks::<DIRBLKSIZE>().0 {
 			assert_eq!(&chunk[..8], &[0, 0, 0, 0, 0, 2, 0, 0]);
 			assert!(chunk[8..].iter().all(|&b| b == 0));
 		}
