@@ -296,6 +296,64 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
+	// Identity v1: fs_id[2], ipg, fpg, fsize, iblkno, inode, generation.
+	// All eight words are little-endian; geometry guards physical inode offsets.
+	fn ps5_identity_prefix(&self) -> IoResult<Vec<u8>> {
+		if self.profile != Profile::Ps5 || self.checksummed(super::checkhash::CK_INODE) {
+			return Err(err!(EOPNOTSUPP));
+		}
+		let sb = &self.superblock;
+		let mut bytes = Vec::with_capacity(32);
+		for value in [sb.id[0] as u32, sb.id[1] as u32, sb.ipg,
+			sb.fpg as u32, sb.fsize as u32, sb.iblkno as u32] {
+			bytes.extend(value.to_le_bytes());
+		}
+		Ok(bytes)
+	}
+
+	pub fn ps5_inode_identity(&mut self, inr: InodeNum) -> IoResult<Vec<u8>> {
+		let mut bytes = self.ps5_identity_prefix()?;
+		let ino = self.read_inode(inr)?;
+		bytes.extend(inr.get().to_le_bytes());
+		bytes.extend(ino.gen.to_le_bytes());
+		Ok(bytes)
+	}
+
+	pub fn ps5_parse_identity(&self, raw: &[u8]) -> IoResult<(u32, u32)> {
+		if raw.len() != 32 || raw[..24] != self.ps5_identity_prefix()?[..] {
+			return Err(err!(EINVAL));
+		}
+		let number = word(raw, 24);
+		let generation = word(raw, 28);
+		if number <= 3 || generation == 0 ||
+			u64::from(number) >= u64::from(self.superblock.ipg) * u64::from(self.superblock.ncg) {
+			return Err(err!(EINVAL));
+		}
+		Ok((number, generation))
+	}
+
+	/// Check the authoritative inode bitmap, not merely visible directory paths.
+	pub fn ps5_inode_available(&mut self, number: u32) -> IoResult<bool> {
+		self.ps5_identity_prefix()?;
+		let ipg = u64::from(self.superblock.ipg);
+		if number <= 3 || ipg == 0 || u64::from(number) >= ipg * u64::from(self.superblock.ncg) {
+			return Err(err!(EINVAL));
+		}
+		let cgi = u64::from(number) / ipg;
+		let local = u64::from(number) % ipg;
+		let cga = self.cg_addr(cgi);
+		let cg: CylGroup = self.file.decode_at(cga)?;
+		let header_end = self.file.pos()? - cga;
+		if cg.magic != CG_MAGIC || u64::from(cg.cgx) != cgi ||
+			u64::from(cg.niblk) != ipg || u64::from(cg.iusedoff) < header_end ||
+			u64::from(cg.iusedoff) + ipg.div_ceil(8) > u64::from(cg.freeoff) ||
+			u64::from(cg.freeoff) > self.superblock.bsize as u64 {
+			return Err(err!(EIO));
+		}
+		let byte: u8 = self.file.decode_at(cga + u64::from(cg.iusedoff) + local / 8)?;
+		Ok(byte & (1u8 << (local % 8)) == 0 && cg.cs.nifree > 0)
+	}
+
 	pub fn ps5_inode_metadata(&mut self, inr: InodeNum) -> IoResult<Vec<u8>> {
 		if self.profile != Profile::Ps5 || self.checksummed(super::checkhash::CK_INODE) {
 			return Err(err!(EOPNOTSUPP));
