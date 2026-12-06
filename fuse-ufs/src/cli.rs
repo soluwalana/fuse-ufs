@@ -26,7 +26,7 @@ pub struct Cli {
 	#[arg(long, value_enum, default_value = "ufs2")]
 	pub profile: Profile,
 
-	/// Experimental PS4 package region allocator (requires writable PS5 profile).
+	/// Experimental PS4/PS5 package region allocator (requires writable PS5 profile).
 	#[arg(long, value_enum, default_value = "default")]
 	pub allocator: Allocator,
 

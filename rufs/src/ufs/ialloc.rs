@@ -16,13 +16,20 @@ impl<R: Backend> Ufs<R> {
 		}
 	}
 
-	fn sony_package(&self, ino: &Inode) -> bool {
+	fn sony_ps5_package(&self, inr: InodeNum, ino: &Inode) -> bool {
+		self.allocator == Allocator::Sony && self.profile == Profile::Ps5 &&
+			ino.kind() == InodeType::RegularFile &&
+			self.sony_ps5_packages.get(&inr) == Some(&ino.gen)
+	}
+
+	fn sony_package(&self, inr: InodeNum, ino: &Inode) -> bool {
 		self.allocator == Allocator::Sony &&
-			self.package_class(ino, false) == AllocationClass::Ps4Payload
+			(self.package_class(ino, false) == AllocationClass::Ps4Payload ||
+				self.sony_ps5_package(inr, ino))
 	}
 
 	fn payload_previous(&mut self, inr: InodeNum, ino: &Inode, lbn: u64) -> IoResult<Option<u64>> {
-		if !self.sony_package(ino) || lbn == 0 {
+		if !self.sony_package(inr, ino) || lbn == 0 {
 			return Ok(None);
 		}
 		Ok(self
@@ -38,9 +45,9 @@ impl<R: Backend> Ufs<R> {
 		size: u64,
 	) -> IoResult<(NonZeroU64, u64)> {
 		let class = self.package_class(ino, false);
-		if self.sony_package(ino) {
+		if self.sony_package(inr, ino) {
 			let previous = self.payload_previous(inr, ino, lbn)?;
-			if let Some(candidate) = self.sony_payload_candidate(previous, 1)? {
+			if let Some(candidate) = self.sony_package_candidate(previous, 1, self.sony_ps5_package(inr, ino))? {
 				match self.blk_alloc_class(size, candidate) {
 					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
 					result => return result,
@@ -59,13 +66,14 @@ impl<R: Backend> Ufs<R> {
 
 	fn alloc_inode_run(
 		&mut self,
+		inr: InodeNum,
 		ino: &Inode,
 		previous: Option<u64>,
 		count: usize,
 	) -> IoResult<(NonZeroU64, usize)> {
 		let class = self.package_class(ino, false);
-		if self.sony_package(ino) {
-			if let Some(candidate) = self.sony_payload_candidate(previous, count)? {
+		if self.sony_package(inr, ino) {
+			if let Some(candidate) = self.sony_package_candidate(previous, count, self.sony_ps5_package(inr, ino))? {
 				match self.blk_alloc_run_class(count, candidate) {
 					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
 					result => return result,
@@ -82,9 +90,9 @@ impl<R: Backend> Ufs<R> {
 		}
 	}
 
-	fn alloc_inode_table(&mut self, ino: &Inode, persist: bool) -> IoResult<NonZeroU64> {
+	fn alloc_inode_table(&mut self, inr: InodeNum, ino: &Inode, persist: bool) -> IoResult<NonZeroU64> {
 		let class = self.package_class(ino, true);
-		if self.sony_package(ino) {
+		if self.sony_package(inr, ino) {
 			let preferred = match &ino.data {
 				InodeData::Blocks(blocks) => {
 					blocks
@@ -854,7 +862,7 @@ impl<R: Backend> Ufs<R> {
 		};
 		let mut allocated = vec![(block.get(), block_size)];
 		for _ in 0..missing {
-			match self.alloc_inode_table(ino, true) {
+			match self.alloc_inode_table(inr, ino, true) {
 				Ok(ptr) => allocated.push((ptr.get(), bs)),
 				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
 					for &(bno, len) in allocated.iter().rev() {
@@ -977,7 +985,7 @@ impl<R: Backend> Ufs<R> {
 			let mut done = 0;
 			let mut previous = self.payload_previous(inr, ino, blkidx)?;
 			while done < holes {
-				let (block, run) = match self.alloc_inode_run(ino, previous, holes - done) {
+				let (block, run) = match self.alloc_inode_run(inr, ino, previous, holes - done) {
 					Ok((block, run)) => (block.get(), run),
 					Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
 					Err(e) => return Err(e),
@@ -1092,7 +1100,7 @@ impl<R: Backend> Ufs<R> {
 		// vector is reachable yet; on ENOSPC return only these reservations.
 		let mut detached = Vec::with_capacity(missing);
 		for _ in 0..missing {
-			match self.alloc_inode_table(&ino, false) {
+			match self.alloc_inode_table(inr, &ino, false) {
 				Ok(ptr) => detached.push(ptr.get()),
 				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
 					self.rollback_detached_tables(&detached, bs as u64)?;
@@ -1105,7 +1113,7 @@ impl<R: Backend> Ufs<R> {
 		let mut pointers = Vec::with_capacity(count * 8);
 		let mut done = 0;
 		while done < count {
-			let (block, run) = match self.alloc_inode_run(&ino, previous, count - done) {
+			let (block, run) = match self.alloc_inode_run(inr, &ino, previous, count - done) {
 				Ok((block, run)) => (block.get(), run),
 				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
 				Err(e) => return Err(e),
@@ -1227,6 +1235,7 @@ fn pointer_block_bulk_io_preserves_layout() {
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
 			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),
@@ -1294,6 +1303,7 @@ fn indirect_allocation_accounting_persists() {
 	let mut ufs = Ufs {
 		profile:            Profile::Ufs2,
 		allocator:          Allocator::Default,
+		sony_ps5_packages:  Default::default(),
 		ps5_table_fragment: None,
 		ps5_pending:        Default::default(),
 		session:            Default::default(),
@@ -1379,6 +1389,7 @@ fn fragment_growth_relocation_and_reclamation() {
 	let mut ufs = Ufs {
 		profile:            Profile::Ufs2,
 		allocator:          Allocator::Default,
+		sony_ps5_packages:  Default::default(),
 		ps5_table_fragment: None,
 		ps5_pending:        Default::default(),
 		session:            Default::default(),
@@ -1499,6 +1510,7 @@ fn unlink_reclaims_data_and_external_attributes() {
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
 			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),
@@ -1592,6 +1604,7 @@ fn truncate_sparse_indirect_boundaries() {
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
 			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),
@@ -1701,6 +1714,7 @@ fn sparse_growth_and_hole_writes_preserve_zeroes() {
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
 			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),
@@ -1830,6 +1844,7 @@ mod lazy_inode_tests {
 			Ufs {
 				profile:            Profile::Ufs2,
 				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
 				ps5_pending:        Default::default(),
 				session:            Default::default(),
@@ -2059,6 +2074,7 @@ fn cylinder_group_summary_follows_allocator() {
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
 			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),
@@ -2175,6 +2191,7 @@ fn detached_indirect_allocation_rolls_back_on_enospc() {
 			let mut ufs = Ufs {
 				profile:            Profile::Ufs2,
 				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
 				ps5_pending:        Default::default(),
 				session:            Default::default(),
@@ -2270,6 +2287,7 @@ fn enospc_preserves_eof_and_reports_completed_prefix() {
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
 			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),
@@ -2323,6 +2341,7 @@ fn indirect_entry_update_preserves_table_neighbors() {
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
 			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),

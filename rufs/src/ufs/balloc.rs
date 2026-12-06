@@ -13,6 +13,38 @@ pub(super) enum AllocationClass {
 	SonyTableFallback(u64),
 }
 
+// Known observed strides only; traverse all remaining cycles as well.
+fn ps5_group_order(ncg: u64, start: u64) -> Vec<u64> {
+	let stride = match ncg {
+		74 => 4,
+		144 => 10,
+		_ => 1,
+	};
+	let mut seen = vec![false; ncg as usize];
+	let mut order = Vec::with_capacity(ncg as usize);
+	for seed in (0..ncg).map(|i| (start + stride + i) % ncg) {
+		let mut group = seed;
+		while !seen[group as usize] {
+			seen[group as usize] = true;
+			order.push(group);
+			group = (group + stride) % ncg;
+		}
+	}
+	order
+}
+
+#[cfg(test)]
+#[test]
+fn ps5_stride_order_covers_all_groups() {
+	for (ncg, stride) in [(74, 4), (144, 10), (1147, 1)] {
+		let mut order = ps5_group_order(ncg, 3);
+		assert_eq!(order[0], (3 + stride) % ncg);
+		assert_eq!(order[1], (3 + 2 * stride) % ncg);
+		order.sort_unstable();
+		assert_eq!(order, (0..ncg).collect::<Vec<_>>());
+	}
+}
+
 impl AllocationClass {
 	// The observed Sony region coordinates are fixed within each CG.
 	fn group(self) -> Option<u64> {
@@ -1054,6 +1086,93 @@ impl<R: Backend> Ufs<R> {
 		Err(err!(ENOSPC))
 	}
 
+	/// PS5 traversal experiment: continue within the current region, then
+	/// prefer the same region index in the next CG at the observed stride.
+	pub(super) fn sony_package_candidate(
+		&mut self, previous: Option<u64>, wanted: usize, ps5: bool,
+	) -> IoResult<Option<AllocationClass>> {
+		if !ps5 {
+			return self.sony_payload_candidate(previous, wanted);
+		}
+		const REGION: usize = 2048;
+		let sb = &self.superblock;
+		let frag = sb.frag as u64;
+		let fpg = sb.fpg as u64;
+		let ncg = sb.ncg as u64;
+		let bsize = sb.bsize as u64;
+		if frag != 8 || bsize != 65536 || fpg != 26 * REGION as u64 * frag ||
+			ncg == 0 || wanted == 0 || wanted > 32
+		{
+			return Err(err!(EINVAL));
+		}
+		let (start, next, region) = previous.map_or((0, REGION, 1), |p| {
+			let local = (p % fpg / frag) as usize;
+			(p / fpg, local + 1, (local / REGION).max(1))
+		});
+		if start >= ncg {
+			return Err(err!(EIO));
+		}
+		if previous.is_some() && next >= REGION && !next.is_multiple_of(REGION) {
+			let cgo = self.cg_addr(start);
+			let cg: CylGroup = self.file.decode_at(cgo)?;
+			let ndblk = u64::from(cg.ndblk);
+			if cg.magic != CG_MAGIC || ndblk > fpg ||
+				u64::from(cg.freeoff) + ndblk.div_ceil(8) > bsize
+			{
+				return Err(err!(EIO));
+			}
+			let end = ((next / REGION + 1) * REGION).min((ndblk / frag) as usize);
+			if next < end {
+				let mut bytes = [0u8; 32];
+				let len = wanted.min(end - next);
+				self.file.read_at(cgo + u64::from(cg.freeoff) + next as u64, &mut bytes[..len])?;
+				let count = bytes[..len].iter().take_while(|&&byte| byte == 0xff).count();
+				if count != 0 {
+					return Ok(Some(AllocationClass::SonyRun {
+						cg: start, first: next as u64, count: count as u64,
+					}));
+				}
+			}
+		}
+		let order = if previous.is_some() {
+			ps5_group_order(ncg, start)
+		} else {
+			(0..ncg).collect()
+		};
+		// Cache maps for this boundary search only. No bitmap cache survives
+		// a write or bypasses authoritative allocation validation.
+		let mut maps = std::collections::BTreeMap::<u64, Vec<u8>>::new();
+		for region in (region..26).chain(1..region) {
+			for &group in &order {
+				if let std::collections::btree_map::Entry::Vacant(entry) = maps.entry(group) {
+					let cgo = self.cg_addr(group);
+					let cg: CylGroup = self.file.decode_at(cgo)?;
+					let ndblk = u64::from(cg.ndblk);
+					if cg.magic != CG_MAGIC || ndblk > fpg ||
+						u64::from(cg.freeoff) + ndblk.div_ceil(8) > bsize
+					{
+						return Err(err!(EIO));
+					}
+					let mut bitmap = Vec::new();
+					if cg.cs.nbfree >= REGION as i32 {
+						bitmap.resize((ndblk / frag) as usize, 0);
+						self.file.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
+					}
+					entry.insert(bitmap);
+				}
+				let bitmap = &maps[&group];
+				let first = region * REGION;
+				if bitmap.get(first..first + REGION).is_some_and(|b| b.iter().all(|&v| v == 0xff)) {
+					log::debug!("Sony PS5 payload selected CG{group} region {region}");
+					return Ok(Some(AllocationClass::SonyRun {
+						cg: group, first: first as u64, count: wanted as u64,
+					}));
+				}
+			}
+		}
+		Ok(None)
+	}
+
 	/// A region is a placement preference, never a preallocated extent.
 	/// Only the blocks immediately returned to the writer are claimed.
 	/// The previous logical block is the payload cursor, independent of
@@ -1343,6 +1462,7 @@ fn zeroed_indirect_block_has_no_length_prefix() {
 	let mut ufs = Ufs {
 		profile:            Profile::Ufs2,
 		allocator:          Allocator::Default,
+		sony_ps5_packages:  Default::default(),
 		ps5_table_fragment: None,
 		ps5_pending:        Default::default(),
 		session:            Default::default(),
@@ -1413,6 +1533,7 @@ mod reclamation_tests {
 			Ufs {
 				profile:            Profile::Ufs2,
 				allocator:          Allocator::Default,
+				sony_ps5_packages:  Default::default(),
 				ps5_table_fragment: None,
 				ps5_pending:        Default::default(),
 				session:            Default::default(),
@@ -1607,6 +1728,7 @@ fn cluster_metadata_tracks_full_block_transitions() {
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
 			allocator:          Allocator::Default,
+			sony_ps5_packages:  Default::default(),
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),
