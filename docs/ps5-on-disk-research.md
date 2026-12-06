@@ -785,6 +785,26 @@ This is an implemented experimental path with committed regression coverage, **n
 
 Future evidence acquisition should capture both the raw and volume-decrypted 64 KiB prefix (or a sector classification and explicitly selected non-sensitive records), clearly label encryption domains and hash the respective bytes separately. Store any encryption-header evidence privately; no keys or decrypted master-key headers in published reports. The Z1 proof is complete for sector classification; repeat on other formats/geometries before broadening the writer's recognized layout. The three numeric words (header 7, record 0 and 3) are observed format invariants; their semantic labels are deliberately unspecified.
 
+#### 7.1.5 Decoded master-key header and format-lineage identity (2026-12-06)
+
+The operator locally decrypted the raw primary headers of Z0 and S100 with the master key and XTS tweak 0, redacted the seed, and verified that their secondary raw headers at 0x8000 are exact ciphertext duplicates. Both decoded headers have the following layout:
+
+| Relative offset | Length | Meaning / confidence |
+|---|---:|---|
+| 0x000–0x00f | 16 B | ASCII ExtHDD::MetaData |
+| 0x010–0x013 | 4 B | LE version 1 |
+| 0x014–0x01f | 12 B | Zero in both samples |
+| 0x020–0x03f | 32 B | Volume-key derivation seed; do not publish |
+| 0x040–0x04f | 16 B | Unknown, differs between Z0 and S100 |
+| 0x050–0x1df | 400 B | Zero in both samples |
+| 0x1e0–0x1ff | 32 B | SHA-256 of plaintext bytes [0, 0x1e0), verified by operator on both images |
+
+The tail digest is unkeyed SHA-256, not an HMAC. It detects changes to the header body, but is not evidence of keyed authentication. The 16-byte field at 0x40 is a candidate independent volume identifier or derived verification value; no semantic name or writer behavior is established. The operator tested SHA-256, MD5 and selected HMAC-SHA256 derivations using the seed, header prefix/body/zero-tail and volume key as messages, and master, swapped master and volume key as HMAC keys. The only reported matches were the SHA-256 header-body digest for 0x1e0 in both images. This is a limited candidate search, not proof that 0x40 is random or independent of the seed. Do not publish keys, seeds, or complete decoded headers.
+
+The mapped region [0x12000, 0x20000) (56 KiB after the primary superblock) previously appeared high entropy and stable within each encryption lineage. The operator read the corresponding **raw** 112 sectors from both Z0 and S100 and obtained SHA-256 4f81904a9b06c58572a0e5769b3b4ffb99e7bd4be88ee8c2b64a804f483d9dc6, identical to 57,344 zero bytes. Thus this region is raw zero padding in both samples, not an independent opaque volume identifier. Its transformed bytes are an artifact of reading raw zeros through different volume keys. Do not synthesize or replay them.
+
+Next: compare header fingerprints across same-format lifecycle snapshots, and independently formatted snapshots of the same physical device (record device provenance; a label alone is insufficient). Determine whether 0x40 remains stable within a lineage and changes on reformat; search for literal copies in decoded volume metadata. A stable header field does not establish its participation in console registration. Use the read-only probe in scripts/probe-ps5-volume-header.py, with ps-extended-storage on PYTHONPATH. Reports intentionally contain fingerprints rather than the field bytes or key material. The initial prefix scan is bounded, not a whole-volume search.
+
 ### 7.2 Media event stamps: session-relative tick counter
 
 The root-reachable /media_event_listener/stamps file has the following observed 12-byte layout:
@@ -1009,6 +1029,47 @@ Z14 -> Z15 deletes Magicka package and its app/PFS/PlayGo metadata; nbfree incre
 
 Exact identity preservation is now the leading operational hypothesis, not independently demonstrated necessity. Successful Z7 used exact identity and the same-title/source baseline; Z14 uses different titles, cross-source backups and mixed-title installation. To isolate identity, repeat the known successful Witcher Z0-based restore with the same archive and new portable allocation but without exact preservation, or create native LBP/Magicka backups from the target volume and compare exact vs portable restores with identical baselines. Do not force cross-volume identities past the existing identity/geometry checks. Retain the portable implementation as experimental; do not treat its successful allocation as proof of native title compatibility. No further writer modifications based on this capture.
 
+#### 7.5.8 Q series: same-volume identity, recognition and launch (2026-12-06)
+
+Z0 and S100/Q3 are independently formatted empty 144-CG bases of the same geometry, with 12 allocated inodes, 9 root-reachable paths and the same free capacity. Native source Z20 shares the S100 lineage. Their primary and alternate superblocks differ in filesystem IDs and timestamps in the earlier raw comparison; the initial /media_event_listener, /system_data and /user directory placements differ, with corresponding bitmap/accounting changes. S100 fs_id is (1796423437, 1); Z0 fs_id is (1796542364, 1). The outer master-key header differs independently of fs_id (section 7.1.5).
+
+| State | Operation and operator observation |
+|---|---|
+| Q0 | Z0, LBP and Magicka, package-only exact inode identity with cross-volume override |
+| Q1 | Q0 with fs_id changed to S100; package maps unchanged |
+| Q2 | Neither recognized; Magicka package removed |
+| Q3 | Native S100 empty base |
+| Q4 | S100 full exact inode-identity restore, ordinary Sony allocator |
+| Q5 | LBP recognized; Magicka removed |
+| Q6 | LBP migration failed, CE-107552-0 |
+| Q7 | Repeated S100 restore with readback; internal database rebuilt with experimental drive disconnected |
+| Q8 | Both titles recognized |
+| Q9 | Both migrated; Magicka launched; LBP launch failed |
+
+Q1/Q4/Q7 package data block maps were identical. Q4 and Q7 had identical captured application metadata, CG and Sony table hashes, with a few directory and primary superblock timestamp changes; readback and database rebuild were not independently controlled. Native Z20 versus Q7: all 47,719 Magicka and 40,330 LBP patch data pointers matched, but only the first 51,200 of 186,113 LBP base pointers matched (27.51%; first divergence at LBN 51,200 = 3.125 GiB). Native and restored indirect roots differed. These observations motivated exact-placement replay rather than proving a placement requirement.
+
+#### 7.5.9 QZ series: exact package placement and cross-volume failure
+
+The experimental implementation on research/lbp-restore reserves native physical data and indirect-table addresses via the existing UFS accounting path, with a strict bitmap collision check and no relocation fallback. The package's inode number and generation are preserved. The initial dense full-block PS4 implementation preallocates/initializes the data before copying; resume is unsupported. psstorage validates the placement manifest against the source archive; cross-volume mode rebinds only the request's filesystem ID when geometry matches, requiring package-only identity preservation. It does not change the destination fs_id or outer header. Ordinary metadata is restored normally. See scripts/export-ps4-placement.py and the ps-extended-storage exact-placement documentation.
+
+Native Z20 LBP package data runs (64 KiB logical blocks, 8 KiB fragments):
+
+| Package | Starting LBN | End LBN exclusive | CG | First absolute fragment |
+|---|---:|---:|---:|---:|
+| Base | 0 | 51200 | 28 | 11943936 |
+| Base | 51200 | 69632 | 29 | 12632064 |
+| Base | 69632 | 120832 | 30 | 12795904 |
+| Base | 120832 | 137216 | 31 | 13500416 |
+| Base | 137216 | 184320 | 32 | 13680640 |
+| Base | 184320 | 186113 | 33 | 14336000 |
+| Patch | 0 | 40330 | 34 | Native captured pointer map |
+
+QZ1 (S100, LBP alone, full identity and exact placement): operator confirmed recognition, successful migration, launch and existing save data/gameplay. The game displayed a nonfatal profile warning; it did not prevent use of the save or gameplay. Prior capture comparison reported all 226,443 data pointers, all 30 indirect tables and both full package inode records identical to Z20, zero structural findings, 288/288 Sony masks matching and zero unowned allocated bytes. This demonstrates one sufficient configuration, not necessity of each identity or placement component.
+
+QZ2 (Z0, LBP alone, package-only identity + cross-volume override + exact placement): no games on first connect; safe eject. On second connect console reported corrupted USB extended storage. QZ3 (third reconnect): no games recognized. Prior capture comparison reported both full package inode records and all 30 indirect tables unchanged from QZ1, clean filesystem, 44 allocated inodes, 288/288 masks, no structural findings and no unowned bytes in QZ2/QZ3. QZ2->QZ3: both PlayGo d0/d1 PDBs shortened from 2381 to 2336 bytes, relocated from CG36 to CG0; f0.pdb generation changed 36->37; stamps, inode 3 marker (226516->226522) and tail changed; total free bytes unchanged. These are observations of metadata processing despite failed recognition; they do not establish why the console reported corruption.
+
+QZ1 and QZ2 vary together in outer encryption lineage, fs_id, initial directory identity and ordinary restored inode identity. A literal scan of captured application metadata and the first 16 MiB of both archived LBP packages reported no direct fs_id or native inode identity matches; this does not exclude derived/encrypted identifiers, other package regions or internal-console database references. Q1 previously failed despite rebinding fs_id, but also lacked exact package placement. QZ4 (Z0 exact placement plus patched fs_id) is proposed, not performed at this checkpoint. Do not infer title registration semantics from the empty bases. Native console registration/migration is outside the captured UFS structures.
+
 ## 8. Intermittent Magicka duplicate-title defect
 
 Operator reports a duplicate-title prompt on reattachment after an apparent successful move to the console. The SF8 and SF17 endpoints retain the original BGFT task; the second prompt is reported during attachment leading to SF18, not during SF17's transfer. SF18 included resolution selecting deletion of the external copy, not the console copy, and a four-title round trip. Exact ordering inside that checkpoint is not recoverable from the final snapshot alone.
@@ -1031,7 +1092,9 @@ Most promising hypothesis: stale transfer bookkeeping or internal/external appli
 
 ## 9. Safe implementation boundary
 
-Current implementation on the research branch:
+Historical implementation boundary below predates the QZ exact-placement validation; see sections 7.5.8–7.5.9 for the newer experimental writer and console results.
+
+Current implementation at that earlier checkpoint:
 
 - PS5-profile recognition and structural audit; protect hidden inode 3 and its dynamically located extent. Ordinary UFS2 unchanged.
 - Read-only accounting diagnostics for physical free regions versus advertised eligibility. Do not use mask exclusions as physical ENOSPC.
