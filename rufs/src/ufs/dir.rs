@@ -12,6 +12,11 @@ struct Header {
 	name:    [u8; UFS_MAXNAMELEN + 1],
 }
 
+enum FileCreation {
+	Normal(Option<(u32, u32)>),
+	Ps4Package,
+}
+
 impl Header {
 	fn new(inr: InodeNum, kind: InodeType, dname: &[u8]) -> Self {
 		assert!(dname.len() <= UFS_MAXNAMELEN);
@@ -910,7 +915,24 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EINVAL));
 		}
 		self.mutation("mknod", |fs| {
-			fs.mknod_inner(dinr, name, kind, perm, owner, identity)
+			fs.mknod_inner(dinr, name, kind, perm, owner, FileCreation::Normal(identity))
+		})
+	}
+
+	/// Create a new PS4 package with a destination-selected inode identity.
+	/// Set the native allocation class before inode and dirent creation.
+	pub fn mknod_ps4_package(
+		&mut self,
+		dinr: InodeNum,
+		name: &OsStr,
+		perm: u16,
+		owner: (u32, u32),
+	) -> IoResult<InodeAttr> {
+		if self.profile != Profile::Ps5 || self.allocator != Allocator::Sony {
+			return Err(err!(EOPNOTSUPP));
+		}
+		self.mutation("mknod-ps4-package", |fs| {
+			fs.mknod_inner(dinr, name, InodeType::RegularFile, perm, owner, FileCreation::Ps4Package)
 		})
 	}
 
@@ -921,12 +943,19 @@ impl<R: Backend> Ufs<R> {
 		kind: InodeType,
 		perm: u16,
 		owner: (u32, u32),
-		identity: Option<(u32, u32)>,
+		creation: FileCreation,
 	) -> IoResult<InodeAttr> {
 		self.assert_rw()?;
 		self.dir_require_absent(dinr, name)?;
 		let (uid, gid) = owner;
 		let mut ino = Inode::new(kind, perm, uid, gid, self.superblock.bsize as u32);
+		let identity = match creation {
+			FileCreation::Normal(identity) => identity,
+			FileCreation::Ps4Package => {
+				ino.flags = 0x6000_0000;
+				None
+			}
+		};
 		let inr = self.inode_alloc_identity(&mut ino, identity)?;
 		if let Err(e) = self.inherit_creation_acl(dinr, inr) {
 			return self.rollback_new_inode(inr, 1, e);
