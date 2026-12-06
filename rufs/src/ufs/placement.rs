@@ -43,7 +43,7 @@ impl Placement {
 		}
 		let mut runs = Vec::with_capacity(nr);
 		let mut data = Vec::with_capacity(total as usize);
-		for row in raw[48..48 + 16 * nr].chunks_exact(16) {
+		for row in raw[48..48 + 16 * nr].as_chunks::<16>().0 {
 			let first = u64_at(row, 0);
 			let count = u64_at(row, 8);
 			if first == 0 || !first.is_multiple_of(frag) || count == 0 ||
@@ -59,7 +59,7 @@ impl Placement {
 			return Err(err!(EINVAL));
 		}
 		let mut tables = BTreeMap::new();
-		for row in raw[48 + 16 * nr..].chunks_exact(24) {
+		for row in raw[48 + 16 * nr..].as_chunks::<24>().0 {
 			let level = usize::try_from(u64_at(row, 0)).map_err(|_| err!(EINVAL))?;
 			let start = usize::try_from(u64_at(row, 8)).map_err(|_| err!(EINVAL))?;
 			let ptr = u64_at(row, 16);
