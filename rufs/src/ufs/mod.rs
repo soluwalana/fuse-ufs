@@ -488,10 +488,25 @@ impl<R: Backend> Ufs<R> {
 	/// Threshold commits alone may run concurrently with preparation.
 	/// All other commit reasons remain synchronous drain points.
 	fn submit_threshold(&mut self) -> IoResult<()> {
-		// Sony checkpoints must include both marker copies. Do not let the
-		// asynchronous worker publish a standard-only epoch as completed.
 		if self.profile == Profile::Ps5 {
-			return self.commit_pending_for("sony-threshold");
+			if !self.file.inner().can_submit_async() {
+				return self.commit_pending_for("sony-threshold");
+			}
+			// Freeze the derived accounting from the same logical overlay as
+			// the standard metadata. The worker owns all four ordered phases.
+			let result = (|| {
+				self.file.inner_mut().wait_inflight("sony-threshold")?;
+				self.ps5_stage_accounting()?;
+				if !self.file.inner_mut().submit_staged()? {
+					return Err(err!(EIO));
+				}
+				self.ps5_pending.clear();
+				Ok(())
+			})();
+			if result.is_err() {
+				self.fail_write_session();
+			}
+			return result;
 		}
 		match self.file.inner_mut().submit_staged() {
 			Ok(true) => Ok(()),
@@ -527,7 +542,12 @@ impl<R: Backend> Ufs<R> {
 
 	// A failed fence makes subsequent pointer publication unsafe.
 	fn ordering_barrier(&self) -> IoResult<()> {
-		let result = self.file.inner().ordering_barrier();
+		let result = (|| {
+			if self.file.inner().needs_sync()? {
+				self.file.inner().ordering_barrier()?;
+			}
+			Ok(())
+		})();
 		if result.is_err() {
 			self.fail_write_session();
 		}
