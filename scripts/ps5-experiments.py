@@ -277,7 +277,7 @@ def package(args, states):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action', choices=('capture', 'package', 'run', 'list'))
-    p.add_argument('states', nargs='*', help='free-form state labels, e.g. P101 or 'restore test'; default discovers existing images/summaries')
+    p.add_argument('states', nargs='*', help="free-form state labels, e.g. P101 or 'restore test'; default discovers existing images/summaries")
     p.add_argument('--device', type=Path, help='physical PS5 disk; capture one explicit state without a full image')
     p.add_argument('--common-baseline', help='existing baseline label; historical series retain their comparison conventions')
     p.add_argument('--image-dir', type=Path, default=Path('/mnt/devdrive'))
