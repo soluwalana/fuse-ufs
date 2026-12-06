@@ -302,6 +302,21 @@ fn unlink_block(
 	Ok(None)
 }
 
+// Sony initializes unused directory slots in allocated fragments as empty
+// directory records, not all-zero bytes. Never extend the inode's logical
+// size or touch another inode's fragments to create these records.
+pub(super) fn initialize_directory_padding(profile: Profile, kind: InodeType, padding: &mut [u8]) {
+	if profile == Profile::Ps5 &&
+		kind == InodeType::Directory &&
+		padding.len().is_multiple_of(DIRBLKSIZE)
+	{
+		for chunk in padding.chunks_exact_mut(DIRBLKSIZE) {
+			chunk.fill(0);
+			chunk[4..6].copy_from_slice(&(DIRBLKSIZE as u16).to_le_bytes());
+		}
+	}
+}
+
 fn newdir(dinr: InodeNum, inr: InodeNum, config: Config) -> IoResult<[u8; DIRBLKSIZE]> {
 	let mut block = [0u8; DIRBLKSIZE];
 	let mut file = Decoder::new(Cursor::new(&mut block as &mut [u8]), config);
@@ -1001,6 +1016,25 @@ mod t {
 
 	fn reclen_at(block: &[u8], pos: usize) -> u16 {
 		u16::from_le_bytes([block[pos + 4], block[pos + 5]])
+	}
+
+	#[test]
+	fn sony_directory_padding_initializes_only_unused_slots() {
+		let mut fragment = [0u8; 8192];
+		fragment[..DIRBLKSIZE].fill(0x5a);
+		initialize_directory_padding(
+			Profile::Ps5,
+			InodeType::Directory,
+			&mut fragment[DIRBLKSIZE..],
+		);
+		assert_eq!(fragment[..DIRBLKSIZE], [0x5a; DIRBLKSIZE]);
+		for chunk in fragment[DIRBLKSIZE..].chunks_exact(DIRBLKSIZE) {
+			assert_eq!(&chunk[..8], &[0, 0, 0, 0, 0, 2, 0, 0]);
+			assert!(chunk[8..].iter().all(|&b| b == 0));
+		}
+		let mut regular = [0u8; DIRBLKSIZE];
+		initialize_directory_padding(Profile::Ps5, InodeType::RegularFile, &mut regular);
+		assert_eq!(regular, [0; DIRBLKSIZE]);
 	}
 
 	#[test]
