@@ -692,7 +692,7 @@ mod tests {
 		// Region zero is excluded, and region one is not entirely free.
 		let region2 = (2 * REGION_BLOCKS) as u64;
 		assert_eq!(
-			fs.sony_payload_candidate(None, 32).unwrap(),
+			fs.sony_payload_candidate(None, 32, 0).unwrap(),
 			Some(AllocationClass::SonyRun {
 				cg:    0,
 				first: region2,
@@ -705,7 +705,7 @@ mod tests {
 		bitmap[region2 as usize + 20] = 0;
 		fs.file.write_at(map, &bitmap).unwrap();
 		assert_eq!(
-			fs.sony_payload_candidate(Some((region2 + 6) * 8), 32)
+			fs.sony_payload_candidate(Some((region2 + 6) * 8), 32, 0)
 				.unwrap(),
 			Some(AllocationClass::SonyRun {
 				cg:    0,
@@ -715,7 +715,7 @@ mod tests {
 		);
 		let region3 = (3 * REGION_BLOCKS) as u64;
 		assert_eq!(
-			fs.sony_payload_candidate(Some((region3 - 1) * 8), 32)
+			fs.sony_payload_candidate(Some((region3 - 1) * 8), 32, 0)
 				.unwrap(),
 			Some(AllocationClass::SonyRun {
 				cg:    0,
@@ -726,7 +726,7 @@ mod tests {
 		// Exhaust aligned candidates without claiming partial regions.
 		bitmap[region3 as usize] = 0;
 		fs.file.write_at(map, &bitmap).unwrap();
-		assert_eq!(fs.sony_payload_candidate(None, 32).unwrap(), None);
+		assert_eq!(fs.sony_payload_candidate(None, 32, 0).unwrap(), None);
 	}
 
 	#[test]
