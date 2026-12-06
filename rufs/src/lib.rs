@@ -14,5 +14,5 @@ pub const ENOATTR: i32 = libc::ENODATA;
 pub use crate::{
 	blockreader::{Backend, BlockReader},
 	data::{InodeAttr, InodeNum, InodeType},
-	ufs::{Info, Profile, Ufs},
+	ufs::{Allocator, Info, Profile, Ufs},
 };

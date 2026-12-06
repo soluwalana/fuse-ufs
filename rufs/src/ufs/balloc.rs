@@ -6,16 +6,30 @@ pub(super) enum AllocationClass {
 	Any,
 	Ps4Payload,
 	Ps4Indirect,
+	// Exact bitmap-verified candidate, scoped to a single CG.
+	SonyRun { cg: u64, first: u64, count: u64 },
+	SonyTableGroup(u64),
+	SonyTableAny,
+	SonyTableFallback(u64),
 }
 
 impl AllocationClass {
 	// The observed Sony region coordinates are fixed within each CG.
+	fn group(self) -> Option<u64> {
+		match self {
+			Self::SonyRun { cg, .. } | Self::SonyTableGroup(cg) | Self::SonyTableFallback(cg) => Some(cg),
+			_ => None,
+		}
+	}
+
 	fn bounds(self, nblocks: u64) -> (u64, u64) {
 		let split = nblocks.min(2048);
 		match self {
 			Self::Any => (0, nblocks),
 			Self::Ps4Payload => (split, nblocks),
-			Self::Ps4Indirect => (0, split),
+			Self::Ps4Indirect | Self::SonyTableGroup(_) | Self::SonyTableAny => (0, split),
+			Self::SonyTableFallback(_) => (0, nblocks),
+			Self::SonyRun { first, count, .. } => (first.min(nblocks), first.saturating_add(count).min(nblocks)),
 		}
 	}
 }
@@ -28,6 +42,12 @@ fn sony_placement_bounds_preserve_short_groups() {
 	assert_eq!(AllocationClass::Ps4Payload.bounds(100), (100, 100));
 	assert_eq!(AllocationClass::Ps4Indirect.bounds(100), (0, 100));
 	assert_eq!(AllocationClass::Any.bounds(100), (0, 100));
+	let run = AllocationClass::SonyRun { cg: 3, first: 2051, count: 7 };
+	assert_eq!(run.group(), Some(3));
+	assert_eq!(run.bounds(53248), (2051, 2058));
+	assert_eq!(run.bounds(2054), (2051, 2054));
+	assert_eq!(AllocationClass::SonyTableGroup(2).bounds(53248), (0, 2048));
+	assert_eq!(AllocationClass::SonyTableFallback(2).bounds(53248), (0, 53248));
 }
 
 // Scan complete blocks, starting at the allocation hint and wrapping once.
@@ -790,13 +810,23 @@ impl<R: Backend> Ufs<R> {
 		let ncg = sb.ncg as u64;
 		let bsize = sb.bsize as u64;
 		let size = sb.size as u64;
-		let start = if sb.cgrotor >= 0 && (sb.cgrotor as u64) < ncg {
+		let start = if let Some(group) = class.group() {
+			if group >= ncg {
+				return Err(err!(EIO));
+			}
+			group
+		} else if class == AllocationClass::SonyTableAny {
+			0
+		} else if sb.cgrotor >= 0 && (sb.cgrotor as u64) < ncg {
 			sb.cgrotor as u64
 		} else {
 			0
 		};
 
 		for i in (start..ncg).chain(0..start) {
+			if class.group().is_some_and(|group| group != i) {
+				break;
+			}
 			let cgo = self.cg_addr(i);
 			let mut cg: CylGroup = self.file.decode_at(cgo)?;
 			if cg.magic != CG_MAGIC || cg.ndblk as u64 > fpg {
@@ -823,7 +853,11 @@ impl<R: Backend> Ufs<R> {
 			if let Some(local) = find_free_block_windowed(
 				(end - first) * frag,
 				frag,
-				u64::from(cg.rotor).saturating_sub(base),
+				if matches!(class, AllocationClass::SonyRun { .. }) {
+					0
+				} else {
+					u64::from(cg.rotor).saturating_sub(base)
+				},
 				window.max(1),
 				|off, out| self.file.read_at(bitmap_off + base / 8 + off, out),
 			)? {
@@ -878,12 +912,23 @@ impl<R: Backend> Ufs<R> {
 		if wanted == 0 || wanted > 32 || !matches!(frag, 1 | 2 | 4 | 8) {
 			return Err(err!(EINVAL));
 		}
-		let start = if sb.cgrotor >= 0 && (sb.cgrotor as u64) < ncg {
+		let start = if let Some(group) = class.group() {
+			if group >= ncg {
+				return Err(err!(EIO));
+			}
+			group
+		} else if class == AllocationClass::SonyTableAny {
+			0
+		} else if sb.cgrotor >= 0 && (sb.cgrotor as u64) < ncg {
 			sb.cgrotor as u64
 		} else {
 			0
 		};
+
 		for i in (start..ncg).chain(0..start) {
+			if class.group().is_some_and(|group| group != i) {
+				break;
+			}
 			let cgo = self.cg_addr(i);
 			let mut cg: CylGroup = self.file.decode_at(cgo)?;
 			let ndblk = u64::from(cg.ndblk);
@@ -899,14 +944,18 @@ impl<R: Backend> Ufs<R> {
 			// Cluster bits describe full blocks directly; otherwise use the
 			// authoritative fragment map with frag bits per candidate.
 			let (map, width) = match layout {
-				Some((_, _, _, map)) => (map, 1),
-				None => (u64::from(cg.freeoff), frag),
+				Some((_, _, _, map)) if !matches!(class, AllocationClass::SonyRun { .. }) => (map, 1),
+				_ => (u64::from(cg.freeoff), frag),
 			};
 			let (base, end) = class.bounds(nblocks);
 			if base == end {
 				continue;
 			}
-			let rotor = (u64::from(cg.rotor) / frag).saturating_sub(base);
+			let rotor = if matches!(class, AllocationClass::SonyRun { .. }) {
+				0
+			} else {
+				(u64::from(cg.rotor) / frag).saturating_sub(base)
+			};
 			let Some((first, count)) =
 				find_free_run_windowed(end - base, width, rotor, wanted, 512, |off, bytes| {
 					self.file.read_at(cgo + map + base * width / 8 + off, bytes)
@@ -990,6 +1039,78 @@ impl<R: Backend> Ufs<R> {
 			return Ok((result, count));
 		}
 		Err(err!(ENOSPC))
+	}
+
+	/// A region is a placement preference, never a preallocated extent.
+	/// Only the blocks immediately returned to the writer are claimed.
+	/// The previous logical block is the payload cursor, independent of
+	/// the shared UFS rotor and of indirect-table writes.
+	pub(super) fn sony_payload_candidate(
+		&mut self, previous: Option<u64>, wanted: usize,
+	) -> IoResult<Option<AllocationClass>> {
+		const REGION: usize = 2048;
+		let sb = &self.superblock;
+		let frag = sb.frag as u64;
+		let fpg = sb.fpg as u64;
+		let ncg = sb.ncg as u64;
+		let bsize = sb.bsize as u64;
+		if frag != 8 || bsize != 65536 || fpg != 26 * REGION as u64 * frag ||
+			ncg == 0 || wanted == 0 || wanted > 32
+		{
+			return Err(err!(EINVAL));
+		}
+		let (start, next) = previous.map_or((0, REGION), |p| {
+			(p / fpg, (p % fpg / frag) as usize + 1)
+		});
+		if start >= ncg {
+			return Err(err!(EIO));
+		}
+		for group in (start..ncg).chain(0..start) {
+			let cgo = self.cg_addr(group);
+			let cg: CylGroup = self.file.decode_at(cgo)?;
+			let ndblk = u64::from(cg.ndblk);
+			if cg.magic != CG_MAGIC || ndblk > fpg ||
+				u64::from(cg.freeoff) + ndblk.div_ceil(8) > bsize
+			{
+				return Err(err!(EIO));
+			}
+			if cg.cs.nbfree <= 0 {
+				continue;
+			}
+			let blocks = (ndblk / frag) as usize;
+			let bitmap_off = cgo + u64::from(cg.freeoff);
+			let after = if group == start { next.max(REGION) } else { REGION };
+			if group == start && previous.is_some() && after == next &&
+				!next.is_multiple_of(REGION) && next < blocks
+			{
+				let end = ((next / REGION + 1) * REGION).min(blocks);
+				let mut window = [0u8; 32];
+				let len = wanted.min(end - next);
+				self.file.read_at(bitmap_off + next as u64, &mut window[..len])?;
+				let count = window[..len].iter().take_while(|&&byte| byte == 0xff).count();
+				if count != 0 {
+					return Ok(Some(AllocationClass::SonyRun {
+						cg: group, first: next as u64, count: count as u64,
+					}));
+				}
+			}
+			// At a boundary prefer an entirely free aligned region. If
+			// continuation was blocked, look forward then wrap within CG.
+			let mut bitmap = vec![0; blocks];
+			self.file.read_at(bitmap_off, &mut bitmap)?;
+			let first = after.div_ceil(REGION).max(1);
+			let regions = blocks / REGION;
+			for region in (first.min(regions)..regions).chain(1..first.min(regions)) {
+				let offset = region * REGION;
+				if bitmap[offset..offset + REGION].iter().all(|&byte| byte == 0xff) {
+					log::debug!("Sony payload selected CG{group} region {region}");
+					return Ok(Some(AllocationClass::SonyRun {
+						cg: group, first: offset as u64, count: wanted as u64,
+					}));
+				}
+			}
+		}
+		Ok(None)
 	}
 
 	/// Allocate an exact fragment-rounded extent from a full free block.
@@ -1184,6 +1305,7 @@ fn zeroed_indirect_block_has_no_length_prefix() {
 	// mount-time checks, which require unrelated cylinder-group metadata.
 	let mut ufs = Ufs {
 		profile:            Profile::Ufs2,
+		allocator:          Allocator::Default,
 		ps5_table_fragment: None,
 		ps5_pending:        Default::default(),
 		session:            Default::default(),
@@ -1253,6 +1375,7 @@ mod reclamation_tests {
 		(
 			Ufs {
 				profile:            Profile::Ufs2,
+				allocator:          Allocator::Default,
 				ps5_table_fragment: None,
 				ps5_pending:        Default::default(),
 				session:            Default::default(),
@@ -1446,6 +1569,7 @@ fn cluster_metadata_tracks_full_block_transitions() {
 		d.encode_at(sum + 12, &1u32).unwrap();
 		let mut ufs = Ufs {
 			profile:            Profile::Ufs2,
+			allocator:          Allocator::Default,
 			ps5_table_fragment: None,
 			ps5_pending:        Default::default(),
 			session:            Default::default(),
