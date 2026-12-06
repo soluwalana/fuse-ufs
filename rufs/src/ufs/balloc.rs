@@ -17,7 +17,9 @@ impl AllocationClass {
 	// The observed Sony region coordinates are fixed within each CG.
 	fn group(self) -> Option<u64> {
 		match self {
-			Self::SonyRun { cg, .. } | Self::SonyTableGroup(cg) | Self::SonyTableFallback(cg) => Some(cg),
+			Self::SonyRun { cg, .. } | Self::SonyTableGroup(cg) | Self::SonyTableFallback(cg) => {
+				Some(cg)
+			}
 			_ => None,
 		}
 	}
@@ -29,7 +31,9 @@ impl AllocationClass {
 			Self::Ps4Payload => (split, nblocks),
 			Self::Ps4Indirect | Self::SonyTableGroup(_) | Self::SonyTableAny => (0, split),
 			Self::SonyTableFallback(_) => (0, nblocks),
-			Self::SonyRun { first, count, .. } => (first.min(nblocks), first.saturating_add(count).min(nblocks)),
+			Self::SonyRun { first, count, .. } => {
+				(first.min(nblocks), first.saturating_add(count).min(nblocks))
+			}
 		}
 	}
 }
@@ -42,12 +46,19 @@ fn sony_placement_bounds_preserve_short_groups() {
 	assert_eq!(AllocationClass::Ps4Payload.bounds(100), (100, 100));
 	assert_eq!(AllocationClass::Ps4Indirect.bounds(100), (0, 100));
 	assert_eq!(AllocationClass::Any.bounds(100), (0, 100));
-	let run = AllocationClass::SonyRun { cg: 3, first: 2051, count: 7 };
+	let run = AllocationClass::SonyRun {
+		cg:    3,
+		first: 2051,
+		count: 7,
+	};
 	assert_eq!(run.group(), Some(3));
 	assert_eq!(run.bounds(53248), (2051, 2058));
 	assert_eq!(run.bounds(2054), (2051, 2054));
 	assert_eq!(AllocationClass::SonyTableGroup(2).bounds(53248), (0, 2048));
-	assert_eq!(AllocationClass::SonyTableFallback(2).bounds(53248), (0, 53248));
+	assert_eq!(
+		AllocationClass::SonyTableFallback(2).bounds(53248),
+		(0, 53248)
+	);
 }
 
 // Scan complete blocks, starting at the allocation hint and wrapping once.
@@ -944,7 +955,9 @@ impl<R: Backend> Ufs<R> {
 			// Cluster bits describe full blocks directly; otherwise use the
 			// authoritative fragment map with frag bits per candidate.
 			let (map, width) = match layout {
-				Some((_, _, _, map)) if !matches!(class, AllocationClass::SonyRun { .. }) => (map, 1),
+				Some((_, _, _, map)) if !matches!(class, AllocationClass::SonyRun { .. }) => {
+					(map, 1)
+				}
 				_ => (u64::from(cg.freeoff), frag),
 			};
 			let (base, end) = class.bounds(nblocks);
@@ -1046,7 +1059,9 @@ impl<R: Backend> Ufs<R> {
 	/// The previous logical block is the payload cursor, independent of
 	/// the shared UFS rotor and of indirect-table writes.
 	pub(super) fn sony_payload_candidate(
-		&mut self, previous: Option<u64>, wanted: usize,
+		&mut self,
+		previous: Option<u64>,
+		wanted: usize,
 	) -> IoResult<Option<AllocationClass>> {
 		const REGION: usize = 2048;
 		let sb = &self.superblock;
@@ -1054,14 +1069,17 @@ impl<R: Backend> Ufs<R> {
 		let fpg = sb.fpg as u64;
 		let ncg = sb.ncg as u64;
 		let bsize = sb.bsize as u64;
-		if frag != 8 || bsize != 65536 || fpg != 26 * REGION as u64 * frag ||
-			ncg == 0 || wanted == 0 || wanted > 32
+		if frag != 8 ||
+			bsize != 65536 ||
+			fpg != 26 * REGION as u64 * frag ||
+			ncg == 0 ||
+			wanted == 0 ||
+			wanted > 32
 		{
 			return Err(err!(EINVAL));
 		}
-		let (start, next) = previous.map_or((0, REGION), |p| {
-			(p / fpg, (p % fpg / frag) as usize + 1)
-		});
+		let (start, next) =
+			previous.map_or((0, REGION), |p| (p / fpg, (p % fpg / frag) as usize + 1));
 		if start >= ncg {
 			return Err(err!(EIO));
 		}
@@ -1069,7 +1087,8 @@ impl<R: Backend> Ufs<R> {
 			let cgo = self.cg_addr(group);
 			let cg: CylGroup = self.file.decode_at(cgo)?;
 			let ndblk = u64::from(cg.ndblk);
-			if cg.magic != CG_MAGIC || ndblk > fpg ||
+			if cg.magic != CG_MAGIC ||
+				ndblk > fpg ||
 				u64::from(cg.freeoff) + ndblk.div_ceil(8) > bsize
 			{
 				return Err(err!(EIO));
@@ -1079,18 +1098,31 @@ impl<R: Backend> Ufs<R> {
 			}
 			let blocks = (ndblk / frag) as usize;
 			let bitmap_off = cgo + u64::from(cg.freeoff);
-			let after = if group == start { next.max(REGION) } else { REGION };
-			if group == start && previous.is_some() && after == next &&
-				!next.is_multiple_of(REGION) && next < blocks
+			let after = if group == start {
+				next.max(REGION)
+			} else {
+				REGION
+			};
+			if group == start &&
+				previous.is_some() &&
+				after == next &&
+				!next.is_multiple_of(REGION) &&
+				next < blocks
 			{
 				let end = ((next / REGION + 1) * REGION).min(blocks);
 				let mut window = [0u8; 32];
 				let len = wanted.min(end - next);
-				self.file.read_at(bitmap_off + next as u64, &mut window[..len])?;
-				let count = window[..len].iter().take_while(|&&byte| byte == 0xff).count();
+				self.file
+					.read_at(bitmap_off + next as u64, &mut window[..len])?;
+				let count = window[..len]
+					.iter()
+					.take_while(|&&byte| byte == 0xff)
+					.count();
 				if count != 0 {
 					return Ok(Some(AllocationClass::SonyRun {
-						cg: group, first: next as u64, count: count as u64,
+						cg:    group,
+						first: next as u64,
+						count: count as u64,
 					}));
 				}
 			}
@@ -1102,10 +1134,15 @@ impl<R: Backend> Ufs<R> {
 			let regions = blocks / REGION;
 			for region in (first.min(regions)..regions).chain(1..first.min(regions)) {
 				let offset = region * REGION;
-				if bitmap[offset..offset + REGION].iter().all(|&byte| byte == 0xff) {
+				if bitmap[offset..offset + REGION]
+					.iter()
+					.all(|&byte| byte == 0xff)
+				{
 					log::debug!("Sony payload selected CG{group} region {region}");
 					return Ok(Some(AllocationClass::SonyRun {
-						cg: group, first: offset as u64, count: wanted as u64,
+						cg:    group,
+						first: offset as u64,
+						count: wanted as u64,
 					}));
 				}
 			}
