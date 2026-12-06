@@ -143,7 +143,7 @@ const STAT_BLKSIZE: u64 = 512;
 const INODE_GEN_OFFSET: usize = 80;
 
 impl<R: Backend> Ufs<R> {
-	fn inode_setup(&mut self, inr: InodeNum, ino: &mut Inode) -> IoResult<()> {
+	fn inode_setup(&mut self, inr: InodeNum, ino: &mut Inode, generation: Option<u32>) -> IoResult<()> {
 		log::trace!("inode_setup({inr});");
 		let inp = self.superblock.ino_to_fso(inr);
 		let old_nlink: u16 = self.file.decode_at(inp + 2)?;
@@ -159,7 +159,7 @@ impl<R: Backend> Ufs<R> {
 		assert_eq!(ino.nlink, 0);
 
 		// Generation zero is reserved; wrap safely without repeating the old value.
-		ino.gen = old_gen.wrapping_add(1).max(1);
+		ino.gen = generation.unwrap_or_else(|| old_gen.wrapping_add(1).max(1));
 		ino.nlink = 1;
 		self.write_inode(inr, ino)?;
 		self.file.seek(0)?;
@@ -229,7 +229,19 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub(super) fn inode_alloc(&mut self, ino: &mut Inode) -> IoResult<InodeNum> {
+		self.inode_alloc_identity(ino, None)
+	}
+
+	// Exact allocation is deliberately opt-in, never a fallback hint.
+	pub(super) fn inode_alloc_identity(
+		&mut self, ino: &mut Inode, requested: Option<(u32, u32)>,
+	) -> IoResult<InodeNum> {
 		self.assert_rw()?;
+		if let Some((number, generation)) = requested {
+			if self.profile != Profile::Ps5 || number <= 3 || generation == 0 {
+				return Err(err!(EINVAL));
+			}
+		}
 		let ipg = u64::from(self.superblock.ipg);
 		let inopb = u64::from(self.superblock.inopb);
 		let bs = self.superblock.bsize as u64;
@@ -241,7 +253,16 @@ impl<R: Backend> Ufs<R> {
 		{
 			return Err(err!(EIO));
 		}
-		for cgi in 0..u64::from(self.superblock.ncg) {
+		let groups = if let Some((number, _)) = requested {
+			let cgi = u64::from(number) / ipg;
+			if cgi >= u64::from(self.superblock.ncg) {
+				return Err(err!(EINVAL));
+			}
+			cgi..cgi + 1
+		} else {
+			0..u64::from(self.superblock.ncg)
+		};
+		for cgi in groups {
 			let cga = self.cg_addr(cgi);
 			let mut cg: CylGroup = self.file.decode_at(cga)?;
 			let header_end = self.file.pos()? - cga;
@@ -259,6 +280,9 @@ impl<R: Backend> Ufs<R> {
 				return Err(err!(EIO));
 			}
 			if cg.cs.nifree <= 0 {
+				if requested.is_some() {
+					return Err(err!(ENOSPC));
+				}
 				continue;
 			}
 
@@ -266,10 +290,22 @@ impl<R: Backend> Ufs<R> {
 			let mut bitmap = vec![0u8; (ipg / 8) as usize];
 			self.file.read_at(off, &mut bitmap)?;
 			for (i, &byte) in bitmap.iter().enumerate() {
-				if byte == 0xff {
-					continue;
-				}
-				let j = byte.trailing_ones();
+				let j = if let Some((number, _)) = requested {
+					let local = u64::from(number) % ipg;
+					if i as u64 != local / 8 {
+						continue;
+					}
+					let bit = (local % 8) as u32;
+					if byte & (1u8 << bit) != 0 {
+						return Err(err!(EEXIST));
+					}
+					bit
+				} else {
+					if byte == 0xff {
+						continue;
+					}
+					byte.trailing_ones()
+				};
 				let local = i as u64 * 8 + u64::from(j);
 				let number = u32::try_from(cgi * ipg + local).map_err(|_| err!(EIO))?;
 				if number < InodeNum::ROOT.get() {
@@ -285,7 +321,7 @@ impl<R: Backend> Ufs<R> {
 				let (ndir, total_ndir) = self.directory_count_delta(&cg, i32::from(directory))?;
 				self.inode_init_through(cgi, &mut cg, &bitmap, local)?;
 				log::trace!("inode_alloc(): {inr}");
-				self.inode_setup(inr, ino)?;
+				self.inode_setup(inr, ino, requested.map(|(_, generation)| generation))?;
 				self.ordering_barrier()?;
 				self.file.encode_at(off + i as u64, &(byte | (1 << j)))?;
 				cg.cs.nifree -= 1;
@@ -1939,6 +1975,22 @@ mod lazy_inode_tests {
 			assert!(data.iter().all(|&b| b == 0xa5));
 		}
 	}
+	#[test]
+	fn exact_sony_inode_allocation_rejects_conflicts_and_preserves_generation() {
+		let (mut ufs, _, _, _) = fixture(Config::little());
+		ufs.profile = Profile::Ps5;
+		let bs = ufs.superblock.bsize as u32;
+		let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs);
+		let inr = ufs.inode_alloc_identity(&mut ino, Some((129, 123456))).unwrap();
+		assert_eq!(inr.get(), 129);
+		assert_eq!(ufs.read_inode(inr).unwrap().gen, 123456);
+		assert!(!ufs.ps5_inode_available(129).unwrap());
+		let mut other = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs);
+		assert_eq!(ufs.inode_alloc_identity(&mut other, Some((129, 99))).unwrap_err().raw_os_error(), Some(libc::EEXIST));
+		assert!(ufs.inode_alloc_identity(&mut other, Some((3, 99))).is_err());
+		assert!(ufs.inode_alloc_identity(&mut other, Some((130, 0))).is_err());
+	}
+
 	#[test]
 	fn inode_reuse_preserves_generation_and_clears_record() {
 		for config in [Config::little(), Config::big()] {
