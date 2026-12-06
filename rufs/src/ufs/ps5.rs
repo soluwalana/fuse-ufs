@@ -300,56 +300,6 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
-	/// Read only the recognized Sony reserved sector, outside the UFS superblock.
-	fn ps5_reserved_sector(&mut self) -> IoResult<[u8; 512]> {
-		if self.profile != Profile::Ps5 ||
-			!matches!(self.file.config(), Config::Little(_))
-		{
-			return Err(err!(EOPNOTSUPP));
-		}
-		let mut label = [0; 29];
-		self.file.read_at(0x5000, &mut label)?;
-		if &label != b"PS4 External Storage Metadata" {
-			return Err(err!(EOPNOTSUPP));
-		}
-		let mut sector = [0; 512];
-		self.file.read_at(0x6000, &mut sector)?;
-		Ok(sector)
-	}
-
-	pub fn ps5_reserved_field(&mut self) -> IoResult<Vec<u8>> {
-		Ok(self.ps5_reserved_sector()?[0x20..0x40].to_vec())
-	}
-
-	/// Context is read-only, with the replayable field masked.
-	pub fn ps5_reserved_context(&mut self) -> IoResult<Vec<u8>> {
-		let mut sector = self.ps5_reserved_sector()?;
-		sector[0x20..0x40].fill(0);
-		Ok(sector.to_vec())
-	}
-
-	/// Explicit opaque-field replay; never modify surrounding bytes.
-	pub fn ps5_set_reserved_field(&mut self, value: &[u8]) -> IoResult<()> {
-		self.assert_rw()?;
-		if value.len() != 32 {
-			return Err(err!(EINVAL));
-		}
-		self.sync_all()?;
-		self.mutation("sony-reserved-field", |ufs| {
-			let mut sector = ufs.ps5_reserved_sector()?;
-			if sector[0x20..0x40] == *value {
-				return Ok(());
-			}
-			sector[0x20..0x40].copy_from_slice(value);
-			ufs.file.write_at(0x6000, &sector)?;
-			ufs.ordering_barrier()?;
-			if ufs.ps5_reserved_sector()? != sector {
-				return Err(err!(EIO));
-			}
-			Ok(())
-		})
-	}
-
 	// Identity v1: fs_id[2], ipg, fpg, fsize, iblkno, inode, generation.
 	// All eight words are little-endian; geometry guards physical inode offsets.
 	fn ps5_identity_prefix(&self) -> IoResult<Vec<u8>> {
