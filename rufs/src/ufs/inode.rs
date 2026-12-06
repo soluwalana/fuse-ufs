@@ -165,6 +165,19 @@ impl<R: Backend> Ufs<R> {
 			blockbuf[off..(off + num as usize)]
 				.copy_from_slice(&buffer[boff..(boff + num as usize)]);
 
+			// A newly allocated or extended Sony directory ends in valid
+			// empty directory records through the allocated fragment boundary.
+			// Preserve existing native padding on ordinary in-place edits.
+			if ino.kind() == InodeType::Directory && end > old_size {
+				let logical = (ino.size - block.blkidx * self.superblock.bsize as u64)
+					.min(block.size) as usize;
+				super::dir::initialize_directory_padding(
+					self.profile,
+					ino.kind(),
+					&mut blockbuf[logical..block.size as usize],
+				);
+			}
+
 			if let Err(e) = self.inode_write_block(
 				inr,
 				&mut ino,
