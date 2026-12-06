@@ -991,6 +991,24 @@ Z10 -> Z11 removes the two retained empty Witcher app/patch directories. Magicka
 
 Next controlled test: recapture a native source backup with identity preservation, restore one PS4 title at a time to a compatible fresh baseline, and preserve all previously adopted writer invariants. Cross-volume original inode identity may not be compatible with target geometry; do not force incompatible identities. If that succeeds, later test native-style distributed inode allocation without requiring exact source identity, rather than assuming the observed failure proves exact identity alone is required.
 
+#### 7.5.7 Z14–Z17 portable distributed package inode experiment
+
+Z14 is a fresh Z0-based restore of Astro Bot followed by LBP and Magicka, without exact inode identity, using the new portable package creation policy (driver 8c9a01f, psstorage c99a06e). Operator reports only Astro recognized at first attachment (Z15), LBP recognized at second attachment (Z16), and attempted LBP move failed (Z17). No numerical error code was supplied for Z17.
+
+The supplied Z14–Z17 archive was inspected directly. All directory fragments and captured application metadata were reconstructed with length and SHA-256 verification. Z14 has 35 native-padding directory fragments plus root; Z15/16/17 have 30/32/32 plus root. No zero-padded directories, structural findings, claimed-free fragments or unknown/unowned bytes in any state. Ownership candidate coverage is complete.
+
+| Package | Z14 inode | generation | home CG | first data CG | both indirect root CGs |
+|---|---:|---:|---:|---:|---|
+| LBP base | 79872 | 1539 | 3 | 3 | 3 |
+| Magicka | 186368 | 3587 | 7 | 7 | 7 |
+| LBP patch | 239616 | 4611 | 9 | 9 | 9 |
+
+All three start at home-relative fragment 16384; indirect roots at home-relative fragments 864 and 872. Flags 0x60000000 and modrev 6 retained. The portable allocator therefore successfully produced distributed homes and local first payload and indirect roots; this is insufficient for native acceptance of these titles.
+
+Z14 -> Z15 deletes Magicka package and its app/PFS/PlayGo metadata; nbfree increases by 47725 and nffree by 23. LBP d0 shortens 2381 -> 2336 and f0 disappears. Z15 -> Z16 recreates Magicka PlayGo d0/d1 at 2141/2096 bytes without restoring the package, shortens LBP d1 to 2336 and recreates f0. Z16 -> Z17 changes LBP d0 at equal length and removes f0. LBP and Astro payload inodes and sizes persist. Z14 has 144/144 matches for each candidate Sony mask; Z15–Z17 have 143/144 each, solely CG7 after native Magicka removal. Stored CG7 masks remain identical to Z14 while bitmap-derived masks change. This is native deferred reconciliation, not an initial portable writer accounting discrepancy.
+
+Exact identity preservation is now the leading operational hypothesis, not independently demonstrated necessity. Successful Z7 used exact identity and the same-title/source baseline; Z14 uses different titles, cross-source backups and mixed-title installation. To isolate identity, repeat the known successful Witcher Z0-based restore with the same archive and new portable allocation but without exact preservation, or create native LBP/Magicka backups from the target volume and compare exact vs portable restores with identical baselines. Do not force cross-volume identities past the existing identity/geometry checks. Retain the portable implementation as experimental; do not treat its successful allocation as proof of native title compatibility. No further writer modifications based on this capture.
+
 ## 8. Intermittent Magicka duplicate-title defect
 
 Operator reports a duplicate-title prompt on reattachment after an apparent successful move to the console. The SF8 and SF17 endpoints retain the original BGFT task; the second prompt is reported during attachment leading to SF18, not during SF17's transfer. SF18 included resolution selecting deletion of the external copy, not the console copy, and a four-title round trip. Exact ordering inside that checkpoint is not recoverable from the final snapshot alone.
