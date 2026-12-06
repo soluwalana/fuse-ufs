@@ -1,6 +1,25 @@
 use super::*;
 use crate::err;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AllocationClass {
+	Any,
+	Ps4Payload,
+	Ps4Indirect,
+}
+
+impl AllocationClass {
+	// The observed Sony region coordinates are fixed within each CG.
+	fn bounds(self, nblocks: u64) -> (u64, u64) {
+		let split = nblocks.min(2048);
+		match self {
+			Self::Any => (0, nblocks),
+			Self::Ps4Payload => (split, nblocks),
+			Self::Ps4Indirect => (0, split),
+		}
+	}
+}
+
 // Scan complete blocks, starting at the allocation hint and wrapping once.
 // Incomplete blocks at the end of a cylinder group are never candidates.
 #[cfg(test)]
@@ -746,6 +765,10 @@ impl<R: Backend> Ufs<R> {
 	// Only used while reserving a detached batch. The caller must persist
 	// the accumulated superblock counts before any pointers are published.
 	pub(super) fn blk_alloc_full_inner(&mut self, persist: bool) -> IoResult<NonZeroU64> {
+		self.blk_alloc_full_class(persist, AllocationClass::Any)
+	}
+
+	pub(super) fn blk_alloc_full_class(&mut self, persist: bool, class: AllocationClass) -> IoResult<NonZeroU64> {
 		self.assert_rw()?;
 		let sb = &self.superblock;
 		let frag = sb.frag as u64;
@@ -778,13 +801,19 @@ impl<R: Backend> Ufs<R> {
 			// the rotor. Do not read the entire CG bitmap for each block.
 			let bitmap_off = cgo + u64::from(cg.freeoff);
 			let window = self.file.inner().blksize().min(bitmap_len as usize);
-			if let Some(bno) = find_free_block_windowed(
-				ndblk,
+			let (first, end) = class.bounds(ndblk / frag);
+			if first == end {
+				continue;
+			}
+			let base = first * frag;
+			if let Some(local) = find_free_block_windowed(
+				(end - first) * frag,
 				frag,
-				u64::from(cg.rotor),
+				u64::from(cg.rotor).saturating_sub(base),
 				window.max(1),
-				|off, out| self.file.read_at(bitmap_off + off, out),
+				|off, out| self.file.read_at(bitmap_off + base / 8 + off, out),
 			)? {
+				let bno = base + local;
 				let global = i * fpg + bno;
 				let blkno = NonZeroU64::new(global).ok_or_else(|| err!(EIO))?;
 				if global >= size || frag > size - global {
@@ -818,6 +847,10 @@ impl<R: Backend> Ufs<R> {
 	/// best partial run and let the caller continue. No pointer is published
 	/// and the caller must persist the accumulated superblock counts.
 	pub(super) fn blk_alloc_run(&mut self, wanted: usize) -> IoResult<(NonZeroU64, usize)> {
+		self.blk_alloc_run_class(wanted, AllocationClass::Any)
+	}
+
+	pub(super) fn blk_alloc_run_class(&mut self, wanted: usize, class: AllocationClass) -> IoResult<(NonZeroU64, usize)> {
 		self.assert_rw()?;
 		let sb = &self.superblock;
 		let frag = sb.frag as u64;
@@ -851,16 +884,25 @@ impl<R: Backend> Ufs<R> {
 				Some((_, _, _, map)) => (map, 1),
 				None => (u64::from(cg.freeoff), frag),
 			};
-			let rotor = u64::from(cg.rotor) / frag;
+			let (base, end) = class.bounds(nblocks);
+			if base == end {
+				continue;
+			}
+			let rotor = (u64::from(cg.rotor) / frag).saturating_sub(base);
 			let Some((first, count)) =
-				find_free_run_windowed(nblocks, width, rotor, wanted, 512, |off, bytes| {
-					self.file.read_at(cgo + map + off, bytes)
+				find_free_run_windowed(end - base, width, rotor, wanted, 512, |off, bytes| {
+					self.file.read_at(cgo + map + base * width / 8 + off, bytes)
 				})?
 			else {
+				if class != AllocationClass::Any {
+					// Other allocation classes may still have free blocks.
+					continue;
+				}
 				// A positive full-block count with no matching bitmap bit
 				// indicates inconsistent metadata, not ordinary ENOSPC.
 				return Err(err!(EIO));
 			};
+			let first = base + first;
 			let local = first * frag;
 			let global = i * fpg + local;
 			let result = NonZeroU64::new(global).ok_or_else(|| err!(EIO))?;
@@ -935,13 +977,17 @@ impl<R: Backend> Ufs<R> {
 	/// Allocate an exact fragment-rounded extent from a full free block.
 	/// Used by external attributes, whose final block may be a fragment.
 	pub(super) fn blk_alloc_extent(&mut self, size: u64) -> IoResult<NonZeroU64> {
+		self.blk_alloc_extent_class(size, AllocationClass::Any)
+	}
+
+	fn blk_alloc_extent_class(&mut self, size: u64, class: AllocationClass) -> IoResult<NonZeroU64> {
 		self.assert_rw()?;
 		let bs = self.superblock.bsize as u64;
 		let fs = self.superblock.fsize as u64;
 		if size == 0 || size > bs || !size.is_multiple_of(fs) {
 			return Err(err!(EINVAL));
 		}
-		let bno = self.blk_alloc_full()?;
+		let bno = self.blk_alloc_full_class(true, class)?;
 		if size < bs {
 			self.blk_free(bno.get() + size / fs, bs - size)?;
 		}
@@ -1026,6 +1072,10 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub(super) fn blk_alloc(&mut self, size: u64) -> IoResult<(NonZeroU64, u64)> {
+		self.blk_alloc_class(size, AllocationClass::Any)
+	}
+
+	pub(super) fn blk_alloc_class(&mut self, size: u64, class: AllocationClass) -> IoResult<(NonZeroU64, u64)> {
 		self.assert_rw()?;
 		let fs = self.superblock.fsize as u64;
 		let bs = self.superblock.bsize as u64;
@@ -1036,6 +1086,10 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EINVAL));
 		}
 
+		if class != AllocationClass::Any {
+			// Never borrow an unrestricted partial extent for a PS4 payload.
+			return Ok((self.blk_alloc_extent_class(size, class)?, size));
+		}
 		if size < bs {
 			let count = size / fs;
 			for cgi in 0..ncg {

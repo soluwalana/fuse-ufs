@@ -251,6 +251,59 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
+	/// Synthetic archive metadata, not a native extended attribute. No
+	/// allocation pointers, generation, link count, or extent size are copied.
+	/// LE v1 layout: flags/kernflags/ckhash/blksize u32, birth/ctime i64 + nsec u32.
+	pub fn ps5_inode_metadata(&mut self, inr: InodeNum) -> IoResult<Vec<u8>> {
+		if self.profile != Profile::Ps5 || self.checksummed(super::checkhash::CK_INODE) {
+			return Err(err!(EOPNOTSUPP));
+		}
+		let ino = self.read_inode(inr)?;
+		let mut bytes = Vec::with_capacity(40);
+		for value in [ino.flags, ino.kernflags, ino.ckhash, ino.blksize] {
+			bytes.extend(value.to_le_bytes());
+		}
+		bytes.extend(ino.birthtime.to_le_bytes());
+		bytes.extend(ino.birthnsec.to_le_bytes());
+		bytes.extend(ino.ctime.to_le_bytes());
+		bytes.extend(ino.ctimensec.to_le_bytes());
+		Ok(bytes)
+	}
+
+	/// Set before allocation to select PS4 placement, and after the final
+	/// POSIX metadata writes to preserve native timestamps. A populated
+	/// inode may not switch allocation classes without being rewritten.
+	pub fn ps5_set_inode_metadata(&mut self, inr: InodeNum, raw: &[u8]) -> IoResult<()> {
+		if self.profile != Profile::Ps5 || self.checksummed(super::checkhash::CK_INODE) {
+			return Err(err!(EOPNOTSUPP));
+		}
+		if raw.len() != 40 || word(raw, 24) >= 1_000_000_000 || word(raw, 36) >= 1_000_000_000 {
+			return Err(err!(EINVAL));
+		}
+		self.mutation("sony-inode-metadata", |fs| {
+			fs.assert_rw()?;
+			let mut ino = fs.read_inode(inr)?;
+			if !matches!(ino.kind(), InodeType::RegularFile | InodeType::Directory) {
+				return Err(err!(EOPNOTSUPP));
+			}
+			let flags = word(raw, 0);
+			if ino.kind() == InodeType::RegularFile && ino.blocks != 0 &&
+				(ino.flags & 0x6000_0000 == 0x6000_0000) != (flags & 0x6000_0000 == 0x6000_0000)
+			{
+				return Err(err!(EINVAL));
+			}
+			ino.flags = flags;
+			ino.kernflags = word(raw, 4);
+			ino.ckhash = word(raw, 8);
+			ino.blksize = word(raw, 12);
+			ino.birthtime = i64::from_le_bytes(raw[16..24].try_into().unwrap());
+			ino.birthnsec = word(raw, 24);
+			ino.ctime = i64::from_le_bytes(raw[28..36].try_into().unwrap());
+			ino.ctimensec = word(raw, 36);
+			fs.write_inode(inr, &ino)
+		})
+	}
+
 	pub(super) fn ps5_check_ordinary_inode(&self, inr: InodeNum) -> IoResult<()> {
 		if self.profile == Profile::Ps5 && inr.get() == TABLE_INODE {
 			return Err(err!(EPERM));
