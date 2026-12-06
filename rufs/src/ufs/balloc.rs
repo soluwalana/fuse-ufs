@@ -778,7 +778,11 @@ impl<R: Backend> Ufs<R> {
 		self.blk_alloc_full_class(persist, AllocationClass::Any)
 	}
 
-	pub(super) fn blk_alloc_full_class(&mut self, persist: bool, class: AllocationClass) -> IoResult<NonZeroU64> {
+	pub(super) fn blk_alloc_full_class(
+		&mut self,
+		persist: bool,
+		class: AllocationClass,
+	) -> IoResult<NonZeroU64> {
 		self.assert_rw()?;
 		let sb = &self.superblock;
 		let frag = sb.frag as u64;
@@ -860,7 +864,11 @@ impl<R: Backend> Ufs<R> {
 		self.blk_alloc_run_class(wanted, AllocationClass::Any)
 	}
 
-	pub(super) fn blk_alloc_run_class(&mut self, wanted: usize, class: AllocationClass) -> IoResult<(NonZeroU64, usize)> {
+	pub(super) fn blk_alloc_run_class(
+		&mut self,
+		wanted: usize,
+		class: AllocationClass,
+	) -> IoResult<(NonZeroU64, usize)> {
 		self.assert_rw()?;
 		let sb = &self.superblock;
 		let frag = sb.frag as u64;
@@ -990,7 +998,11 @@ impl<R: Backend> Ufs<R> {
 		self.blk_alloc_extent_class(size, AllocationClass::Any)
 	}
 
-	fn blk_alloc_extent_class(&mut self, size: u64, class: AllocationClass) -> IoResult<NonZeroU64> {
+	fn blk_alloc_extent_class(
+		&mut self,
+		size: u64,
+		class: AllocationClass,
+	) -> IoResult<NonZeroU64> {
 		self.assert_rw()?;
 		let bs = self.superblock.bsize as u64;
 		let fs = self.superblock.fsize as u64;
@@ -1085,7 +1097,11 @@ impl<R: Backend> Ufs<R> {
 		self.blk_alloc_class(size, AllocationClass::Any)
 	}
 
-	pub(super) fn blk_alloc_class(&mut self, size: u64, class: AllocationClass) -> IoResult<(NonZeroU64, u64)> {
+	pub(super) fn blk_alloc_class(
+		&mut self,
+		size: u64,
+		class: AllocationClass,
+	) -> IoResult<(NonZeroU64, u64)> {
 		self.assert_rw()?;
 		let fs = self.superblock.fsize as u64;
 		let bs = self.superblock.bsize as u64;

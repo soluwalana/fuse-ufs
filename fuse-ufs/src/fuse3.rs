@@ -404,7 +404,10 @@ impl Filesystem for Fs {
 
 		let f = || {
 			let inr = transino(inr)?;
-			if let Some(child) = name.as_encoded_bytes().strip_prefix(b"user.psstorage.dirent-v1.") {
+			if let Some(child) = name
+				.as_encoded_bytes()
+				.strip_prefix(b"user.psstorage.dirent-v1.")
+			{
 				let data = vec![self.ufs.ps5_dirent_type(inr, child)?];
 				return Ok(if size == 0 { R::Len(1) } else { R::Data(data) });
 			}
@@ -456,14 +459,19 @@ impl Filesystem for Fs {
 			if position != 0 {
 				return Err(err!(EINVAL));
 			}
-			if let Some(child) = name.as_encoded_bytes().strip_prefix(b"user.psstorage.dirent-v1.") {
+			if let Some(child) = name
+				.as_encoded_bytes()
+				.strip_prefix(b"user.psstorage.dirent-v1.")
+			{
 				if req.uid() != 0 {
 					return Err(err!(EACCES));
 				}
 				if flags != 0 || value.len() != 1 {
 					return Err(err!(EINVAL));
 				}
-				return self.ufs.ps5_set_dirent_type(transino(ino)?, child, value[0]);
+				return self
+					.ufs
+					.ps5_set_dirent_type(transino(ino)?, child, value[0]);
 			}
 			if name.as_encoded_bytes() == b"user.psstorage.inode-v1" {
 				if req.uid() != 0 {
