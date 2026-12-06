@@ -785,9 +785,44 @@ This is an implemented experimental path with committed regression coverage, **n
 
 Future evidence acquisition should capture both the raw and volume-decrypted 64 KiB prefix (or a sector classification and explicitly selected non-sensitive records), clearly label encryption domains and hash the respective bytes separately. Store any encryption-header evidence privately; no keys or decrypted master-key headers in published reports. The Z1 proof is complete for sector classification; repeat on other formats/geometries before broadening the writer's recognized layout. The three numeric words (header 7, record 0 and 3) are observed format invariants; their semantic labels are deliberately unspecified.
 
-### 7.2 Media event stamps
+### 7.2 Media event stamps: session-relative tick counter
 
-Observed /media_event_listener/stamps is 12 bytes, first four bytes 01 00 fe ca (LE 0xcafe0001). Remaining eight bytes change across native events, including attach/eject. Timestamp/counter interpretation is a candidate only. For example SF19 contains 0100fecaaa13fa1d041b0000 and SF20 contains 0100feca3fe925c0121b0000. These differ while the allocation table remains identical. Do not synthesize values based on wall time.
+The root-reachable /media_event_listener/stamps file has the following observed 12-byte layout:
+
+| Relative offset | Encoding | Interpretation |
+|---|---|---|
+| 0x00 | LE u32 | 0xcafe0001 (bytes 01 00 fe ca); observed format invariant |
+| 0x04 | LE u64 | Session-relative tick counter, approximately 1.5963 billion ticks per second |
+
+A 2026-12-06 sweep reopened the S0–S9, SC, SF, SF-v4, SG-v4, S105–S114, P, SP, X and Z archives (88 capture instances). The early S0–S9 summaries contain inode metadata but not the stamp payload. The remaining 78 instances (76 named states, 65 distinct stamp values) contained 12-byte payloads reconstructed from their archived chunks and verified against the recorded SHA-256 hashes. Every payload has the same four-byte signature. SB and the 4 TB baseline were not included in this sweep. All identical stamp payloads have identical recorded stamp-inode modification times, even when observed in different captures.
+
+Interpret the trailing eight bytes as a single little-endian unsigned integer. Linear fits against the stamp inode's integer-second mtime give:
+
+| Candidate uninterrupted counter session | Number of observations | Fitted ticks/sec (GHz) | Range of (mtime - ticks / 1.5963e9), seconds |
+|---|---:|---:|---:|
+| SF1–SF20 and SG1–SG17, excluding restored SF16 and including S105's retained baseline stamp | 37 | 1.596290696 | 0.9514 |
+| S106–S109 | 4 | 1.596356264 | 0.7449 |
+| S111–S114 | 4 | 1.595799492 | 0.5897 |
+| SC1, SC2, SC4 | 3 | 1.596533863 | 0.6318 |
+| SC5–SC8 | 4 | 1.597291039 | 0.6455 |
+| Z0, Z1, Z5, Z6 | 4 | 1.596290395 | 0.8376 |
+| X3, X4, X6, X7 | 4 | 1.596539558 | 0.8319 |
+
+The widest session spans 24,913 seconds between SF1 and SG17. With integer-second timestamp quantization, its pairwise compatible frequency interval is approximately 1.596284–1.596310 GHz. A fixed 1.5963 GHz rate fits each listed session with less than one second of intercept spread. This establishes a strong elapsed-time interpretation, not the exact hardware clock source. A nominal 1.6 GHz counter is plausible, but the data cannot distinguish a hardware TSC from a derived software clock at the same frequency.
+
+Counter resets are visible in native transitions; approximate elapsed seconds below are ticks divided by 1.5963e9, not measured console uptime:
+
+| Transition | Stamp mtime advance | Counter before (s) | Counter after (s) |
+|---|---:|---:|---:|
+| SC4 -> SC5 | 100 s | 2021.435 | 71.127 |
+| S109 -> S111 | 2928 s | 21047.700 | 2827.644 |
+| X2 -> X3 | 50 s | 1337.520 | 14.366 |
+
+The counter origin therefore resets or changes across sessions. The actual reset trigger and precise relationship to console boot are not proven by offline captures alone.
+
+Z0/Z2/Z3 retain the same stamp and inode mtime, despite Z3's Linux payload restoration. S105/P101/SP101/X1/X5 also retain one identical baseline stamp and mtime. Native Z5 and Z6 advance the counter; the original SF19/SF20 observations likewise show changes with an unchanged allocation table. These establish that the stamp is not a payload-capacity checksum or a counter incremented once per inode-3 mutation.
+
+Writer policy: preserve the existing destination stamp and let the console update it. Do not synthesize it using wall time, the host's timestamp counter, or the fitted frequency. Its validation and lifecycle semantics remain unknown, and the observed native rewrite is not evidence that every attachment will repair it. No writer change follows from this decoding alone.
 
 ### 7.3 Inode lifecycle (historical)
 
@@ -903,7 +938,7 @@ Research questions still open:
 - Native incremental allocation bookkeeping and CG0/final-CG counter residuals; validate H0 on additional geometries. Header word 0, W0 and upper mask bits are observed invariants of the sampled format; their semantic names and the inode 3 tail remain unknown, but are not active synthesis targets.
 - Trigger and ordering of eager/deferred bookkeeping, partial eligibility, marker deltas and fallback policy.
 - Whether the internal PS5 filesystem shares the same reservation mechanisms.
-- Native validation of plaintext capacity-record synchronization and recognition of any genuinely different format; media stamp semantics. The sampled prefix constants 7/0/3 are no longer active decoding targets.
+- Native validation of plaintext capacity-record synchronization and recognition of any genuinely different format. The sampled prefix constants 7/0/3 are no longer active decoding targets. Media stamp layout and approximate elapsed-tick rate are established; exact clock source, reset triggers and console validation semantics remain open, not writer synthesis targets.
 - PDB remaining field IDs, unequal-length semantics, PBM/app.crc internal layouts, task lifecycle and console database reconciliation.
 - Crash-consistent update ordering and native PS5 acceptance of driver-written changes.
 
