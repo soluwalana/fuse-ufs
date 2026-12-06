@@ -14,6 +14,7 @@ mod dir;
 mod ialloc;
 mod inode;
 mod ps5;
+mod placement;
 #[cfg(test)]
 mod recovery_tests;
 mod symlink;

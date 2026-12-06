@@ -432,6 +432,12 @@ impl Filesystem for Fs {
 				let data = vec![self.ufs.ps5_dirent_type(inr, child)?];
 				return Ok(if size == 0 { R::Len(1) } else { R::Data(data) });
 			}
+			if name.as_encoded_bytes() == b"user.psstorage.exact-placement-v1" {
+				if !self.ufs.ps5_exact_placement_supported() {
+					return Err(err!(EOPNOTSUPP));
+				}
+				return Ok(if size == 0 { R::Len(1) } else { R::Data(vec![1]) });
+			}
 			if name.as_encoded_bytes() == b"user.psstorage.create-ps4-package-v1" {
 				if !self.ufs.ps4_package_creation_supported() {
 					return Err(err!(EOPNOTSUPP));
@@ -558,6 +564,12 @@ impl Filesystem for Fs {
 				}
 				self.create_identity = Some((ino, child.to_vec(), CreationHint::Exact(number, generation)));
 				return Ok(());
+			}
+			if name.as_encoded_bytes() == b"user.psstorage.exact-placement-v1" {
+				if req.uid() != 0 || flags != 0 {
+					return Err(err!(EACCES));
+				}
+				return self.ufs.ps5_exact_placement(transino(ino)?, value);
 			}
 			if name.as_encoded_bytes() == b"user.psstorage.create-ps4-package-v1" {
 				if req.uid() != 0 || flags != 0 {
