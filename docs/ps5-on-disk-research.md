@@ -938,9 +938,19 @@ Rechecked captured inode fields (ipg = 26624, fpg = 425984 fragments). Inode num
 
 Both initial data offsets differ by 25985024 fragments (61 CGs). Native direct and indirect-root locality motivated a narrow allocator change: when the Sony allocator handles a PS4 package, its initial aligned payload search begins at the inode home CG; the first indirect-table search prefers region zero of the home CG. Subsequent payload placement follows the previous logical data block; existing indirect-root locality and ENOSPC fallback remain. PS5 allocation policy is unchanged. The complete native allocation algorithm and exact reproduction of every pointer remain unproven.
 
-#### 7.5.3 Z7/Z8 experiment and current outcome
+#### 7.5.3 Adopted writer invariants
 
-The operator discarded the physical test SSD, restored the Z0 image using sparse dd, mounted writable with the Sony allocator and restored the existing CUSA00527 backup with --preserve-inode-identity. Z7 combines the two driver fixes above with the newer psstorage plaintext capacity synchronization on clean unmount. No deliberate support-directory fix was added for this experiment. The operator reported correct capacity and initial title recognition when attaching Z7, safely ejected to capture Z8, then reported that the native move started at approximately 150 MB/s. This is a substantial functional improvement over the earlier failed moves. Completion, launch and post-move validation have not yet been reported in this record. Z7/Z8 raw captures have not yet been inspected here. The experiment does not isolate which of the three changes is necessary; preserve the working configuration and capture the successful lifecycle before further changes. Performance tuning is deferred.
+For the current SonyUFS writer, retain all three compatibility policies as operational invariants:
+
+- Initialize unused allocated directory slots as 512-byte empty records on creation, growth and shrink; preserve existing native directory contents and the root exception.
+- Prefer the inode home CG for initial PS4 payload and indirect-table allocation, retaining the existing bitmap-validated continuation and fallback policies.
+- Synchronize the plaintext capacity record with the final clean filesystem accounting on managed writable unmount.
+
+These are adopted compatibility requirements for subsequent restore experiments, not a proof that Sony independently enforces each rule. Do not relax them or spend further experiments isolating their necessity unless new evidence contradicts the working configuration. The allocation preference is not a requirement that every data or indirect block reside in the home CG.
+
+#### 7.5.4 Z7/Z8 experiment and current outcome
+
+The operator discarded the physical test SSD, restored the Z0 image using sparse dd, mounted writable with the Sony allocator and restored the existing CUSA00527 backup with --preserve-inode-identity. Z7 combines the two driver fixes above with the newer psstorage plaintext capacity synchronization on clean unmount. No deliberate support-directory fix was added for this experiment. The operator reported correct capacity and initial title recognition when attaching Z7, safely ejected to capture Z8, then reported that the native move started at approximately 150 MB/s. This is a substantial functional improvement over the earlier failed moves. Completion, launch and post-move validation have not yet been reported in this record. Z7/Z8 raw captures have not yet been inspected here. The experiment does not isolate which of the three changes is necessary; all three are adopted writer invariants for now. Preserve the working configuration and capture the successful lifecycle before further changes. Performance tuning and isolation experiments are deferred.
 
 ## 8. Intermittent Magicka duplicate-title defect
 
