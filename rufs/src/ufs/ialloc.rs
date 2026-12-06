@@ -168,6 +168,31 @@ use crate::{err, InodeNum};
 const STAT_BLKSIZE: u64 = 512;
 const INODE_GEN_OFFSET: usize = 80;
 
+// Complete 64 KiB blocks only; region zero is reserved for metadata.
+fn ps4_home_score(bitmap: &[u8]) -> (usize, usize) {
+	const REGION: usize = 2048;
+	let split = bitmap.len().min(REGION);
+	let tables = bitmap[..split].iter().filter(|&&b| b == 0xff).count();
+	let regions = bitmap[split..]
+		.as_chunks::<REGION>()
+		.0
+		.iter()
+		.filter(|region| region.iter().all(|&b| b == 0xff))
+		.count();
+	(regions, tables)
+}
+
+#[cfg(test)]
+#[test]
+fn portable_ps4_home_score_requires_full_aligned_regions() {
+	let mut bitmap = vec![0xff; 3 * 2048 + 16];
+	bitmap[2048] = 0;
+	assert_eq!(ps4_home_score(&bitmap), (1, 2048));
+	bitmap[..2048].fill(0);
+	assert_eq!(ps4_home_score(&bitmap), (1, 0));
+	assert_eq!(ps4_home_score(&bitmap[..100]), (0, 0));
+}
+
 impl<R: Backend> Ufs<R> {
 	fn inode_setup(
 		&mut self,
@@ -259,6 +284,55 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
+	// Portable PS4 package home selection. Prefer a nonzero CG with
+	// wholly free aligned payload regions and space for indirect tables.
+	// Read the actual fragment bitmap, not the deferred Sony masks.
+	// A first-fit inode in CG0 is not native-like package placement.
+	fn ps4_inode_group_order(&mut self) -> IoResult<Vec<u64>> {
+		const REGION: usize = 2048;
+		let ncg = u64::from(self.superblock.ncg);
+		let fpg = self.superblock.fpg as u64;
+		let bs = self.superblock.bsize as u64;
+		if self.superblock.frag != 8 || bs != 65536 || fpg != 26 * REGION as u64 * 8 {
+			return Err(err!(EINVAL));
+		}
+		let mut choices = Vec::new();
+		let mut fallback = Vec::new();
+		for group in (1..ncg).chain(0..1.min(ncg)) {
+			let cgo = self.cg_addr(group);
+			let cg: CylGroup = self.file.decode_at(cgo)?;
+			let ndblk = u64::from(cg.ndblk);
+			if cg.magic != CG_MAGIC ||
+				u64::from(cg.cgx) != group ||
+				ndblk > fpg ||
+				u64::from(cg.freeoff) + ndblk.div_ceil(8) > bs
+			{
+				return Err(err!(EIO));
+			}
+			if cg.cs.nifree <= 0 {
+				continue;
+			}
+			fallback.push(group);
+			if cg.cs.nbfree <= 0 {
+				continue;
+			}
+			let mut bitmap = vec![0u8; (ndblk / 8) as usize];
+			self.file.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
+			let (regions, tables) = ps4_home_score(&bitmap);
+			if regions != 0 && tables != 0 {
+				choices.push((group == 0, std::cmp::Reverse(regions), group));
+			}
+		}
+		choices.sort_unstable();
+		let mut order: Vec<_> = choices.into_iter().map(|(_, _, group)| group).collect();
+		for group in fallback {
+			if !order.contains(&group) {
+				order.push(group);
+			}
+		}
+		Ok(order)
+	}
+
 	pub(super) fn inode_alloc(&mut self, ino: &mut Inode) -> IoResult<InodeNum> {
 		self.inode_alloc_identity(ino, None)
 	}
@@ -291,9 +365,13 @@ impl<R: Backend> Ufs<R> {
 			if cgi >= u64::from(self.superblock.ncg) {
 				return Err(err!(EINVAL));
 			}
-			cgi..cgi + 1
+			vec![cgi]
+		} else if self.allocator == Allocator::Sony &&
+			self.package_class(ino, false) == AllocationClass::Ps4Payload
+		{
+			self.ps4_inode_group_order()?
 		} else {
-			0..u64::from(self.superblock.ncg)
+			(0..u64::from(self.superblock.ncg)).collect()
 		};
 		for cgi in groups {
 			let cga = self.cg_addr(cgi);
@@ -353,6 +431,11 @@ impl<R: Backend> Ufs<R> {
 				let directory = ino.kind() == InodeType::Directory;
 				let (ndir, total_ndir) = self.directory_count_delta(&cg, i32::from(directory))?;
 				self.inode_init_through(cgi, &mut cg, &bitmap, local)?;
+				if requested.is_none() && self.allocator == Allocator::Sony &&
+					self.package_class(ino, false) == AllocationClass::Ps4Payload
+				{
+					log::debug!("Sony PS4 portable inode {inr} selected home CG{cgi}");
+				}
 				log::trace!("inode_alloc(): {inr}");
 				self.inode_setup(inr, ino, requested.map(|(_, generation)| generation))?;
 				self.ordering_barrier()?;
