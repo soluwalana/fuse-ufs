@@ -1084,7 +1084,7 @@ The same restoration approach was subsequently exercised on a smaller physical U
 | Block / fragment size | 64 KiB / 8 KiB | 64 KiB / 8 KiB |
 | Outer volume lineage and UFS fs_id | Original | Preserved |
 
-The new final CG contains 231,488 fragments. The original header lineage, archived PS4 inode identities and package data/table addresses were preserved. The selected package extents were already within the retained CG range; no package extent translation was needed for this test.
+The new final CG contains 231,488 fragments. The original header lineage and archived PS4 inode identities were preserved. The operator subsequently clarified that actual package extent relocation was exercised with modulo placement, including an extent in source CG134. With 74 destination CGs the modulo policy maps CG134 to CG60 (134 % 74 = 60), preserving the local fragment offset. This destination CG follows from the implemented policy; the exact extent type, addresses, length and total remap count have not been independently recovered from the final restore log. The earlier Z20 map in section 7.5.9 must not be assumed to be the complete placement plan of the later archived restore.
 
 The initial shrink preflight refused to discard CG136 because it still contained six allocated inodes. A read-only inventory of the actual stripped template identified a directory-only PS5 support hierarchy:
 
@@ -1099,12 +1099,13 @@ The initial shrink preflight refused to discard CG136 because it still contained
 
 The staging workflow verified that these were eligible empty support directories, removed them using the filesystem's normal accounting path, and recreated them after the exact PS4 restore. Their original inode identities could not exist on a 74-CG destination. The original archive and template were not modified. The companion psstorage implementation updates the shortened filesystem geometry, CG accounting, summary, Sony inode-3 record array and raw capacity record on the staging image, with metadata readback and ownership checks before deployment.
 
-**Interpretation.** The successful launch demonstrates that original raw capacity, total CG count and the identities of these six support directories are not immutable prerequisites for native acceptance of this LBP installation. Taken together with QZ1 and QZ2/QZ3, the results support an original-lineage dependency. They do not identify the binding's representation or establish that any one of the outer header, fs_id, package inode/generation, physical placement, other metadata or console-side state is individually necessary.
+**Interpretation.** The successful launch, including the operator-reported CG134 relocation, is evidence that original raw capacity, total CG count, the identities of these six support directories, and at least the relocated package extent's original absolute address are not immutable prerequisites for native acceptance of this LBP installation. Taken together with QZ1 and QZ2/QZ3, the results support an original-lineage dependency. They do not identify the binding's representation or establish that any one of the outer header, fs_id, package inode/generation, physical placement, other metadata or console-side state is individually necessary.
 
 | Candidate condition | Same-lineage exact restore (QZ1) | Independent-lineage exact package restore (QZ2/QZ3) | Smaller original-lineage restore |
 |---|---|---|---|
 | Original outer header lineage and fs_id | Yes | No | Yes |
-| Original package inode identity and placement | Yes | Yes | Yes |
+| Original package inode identity | Yes | Yes | Yes |
+| All original package extent addresses | Yes | Yes | No (CG134 relocation reported) |
 | Original raw capacity and CG count | Yes | Yes | No |
 | Original identities of all support directories | Preserved in the full exact restore | Not guaranteed | No |
 | Native recognition | Yes | No | Yes |
@@ -1112,7 +1113,7 @@ The staging workflow verified that these were eligible empty support directories
 
 A checksum or authenticated volume association inside the separately encrypted package is a plausible hypothesis, not a decoded field or a demonstrated authentication mechanism. The earlier bounded literal scan did not find direct fs_id or native inode identity matches. Such a negative result does not establish that the association is absent, encrypted, hashed, or stored in the package rather than accompanying metadata or the console's internal database. The package contents remain opaque and unmodified by the restoration workflow.
 
-The companion implementation now selects collision-free package CG placements automatically on smaller destinations, preferring original usable addresses. Actual package address changes, including indirect-table relocation and collision-driven CG advancement, have **not** been validated on a native console. A successful shrink with unchanged package addresses cannot be used as evidence for that stronger claim. Independent structural captures of the final downsized state and replication across other titles/devices would strengthen the evidence.
+The companion implementation now selects collision-free package CG placements automatically on smaller destinations, preferring original usable addresses. Native recognition, transfer and launch were achieved with actual modulo relocation according to the operator's CG134 observation. This is distinct from the later collision-driven CG advancement policy, which still requires separate native validation. The observation also does not isolate data-run versus indirect-table relocation or establish that arbitrary changes of placement are accepted. Independent structural captures of the final downsized state, the original archived placement manifest, and replication across other titles/devices would strengthen the evidence.
 
 See [psstorage volume templates and smaller-drive restoration](https://github.com/soluwalana/ps-extended-storage/blob/research/lbp-restore/docs/volume-template.md). This result does not establish general resizing support, independence from the original encryption lineage, cross-console portability, or a method for modifying package authentication.
 
