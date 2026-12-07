@@ -17,6 +17,7 @@ fuse3 = ["dep:fuser", "rufs/fuser"]
 fuse2 = ["dep:fuse2rs", "rufs/fuse2rs"]
 Linux = ["fuse3"]
 FreeBSD = ["fuse3"]
+Darwin = ["fuse3"]
 OpenBSD = ["fuse2"]
 
 [dependencies]

@@ -51,7 +51,7 @@ clean:
 	find . -name '*.rej' -delete -print
 	rm -f .patch
 
-fuse-ufs-bin: Cargo.lock ${SRC}
+fuse-ufs-bin: Cargo.lock Cargo.toml fuse-ufs/Cargo.toml rufs/Cargo.toml ${SRC}
 	cargo build --release ${FUSE_UFS_FLAGS}
 	cp -f target/release/fuse-ufs fuse-ufs-bin
 

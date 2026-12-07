@@ -62,6 +62,12 @@ fn main() -> Result<()> {
 		.init();
 
 	let (opts, rw) = cli.options()?;
+	// fuser 0.16 has an upstream macFUSE rename decoding defect. Keep
+	// Darwin read-only until the protocol and writable teardown are validated.
+	#[cfg(target_os = "macos")]
+	if rw {
+		anyhow::bail!("macOS mounts are read-only pending macFUSE write validation");
+	}
 	#[cfg(feature = "fuse2")]
 	if cli.shutdown_status.is_some() {
 		anyhow::bail!("shutdown acknowledgement requires FUSE3");
@@ -138,7 +144,7 @@ fn main() -> Result<()> {
 		if #[cfg(all(feature = "fuse3", feature = "fuse2"))] {
 			compile_error!("more than one FUSE backend selected")
 		} else if #[cfg(feature = "fuse3")] {
-			if cli.foreground {
+			if cli.foreground || cfg!(target_os = "macos") {
 				fuser::mount2(fs, mp, &opts)?;
 			} else {
 				daemon(false, false)?;
