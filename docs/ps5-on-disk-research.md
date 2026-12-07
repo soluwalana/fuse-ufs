@@ -1070,6 +1070,52 @@ QZ2 (Z0, LBP alone, package-only identity + cross-volume override + exact placem
 
 QZ1 and QZ2 vary together in outer encryption lineage, fs_id, initial directory identity and ordinary restored inode identity. A literal scan of captured application metadata and the first 16 MiB of both archived LBP packages reported no direct fs_id or native inode identity matches; this does not exclude derived/encrypted identifiers, other package regions or internal-console database references. Q1 previously failed despite rebinding fs_id, but also lacked exact package placement. QZ4 (Z0 exact placement plus patched fs_id) is proposed, not performed at this checkpoint. Do not infer title registration semantics from the empty bases. Native console registration/migration is outside the captured UFS structures.
 
+
+#### 7.5.10 Original-lineage capacity reduction: native PS4 transfer and launch (2026-12-06)
+
+The same restoration approach was subsequently exercised on a smaller physical USB device, using the original-lineage stripped template associated with the LBP archive. This is a positive native-console result, rather than only a Linux mount or structural audit. The operator reported recognition, completion of migration to internal storage, and successful launch. Existing-save/gameplay validation was reported for the earlier QZ1 run; it was not separately reported for this smaller-device run.
+
+| Parameter | Original template | Smaller destination |
+|---|---:|---:|
+| Raw device capacity (bytes) | 500,107,862,016 | 256,641,603,584 |
+| Cylinder groups | 144 | 74 |
+| Fragments per CG | 425,984 | 425,984 |
+| Inodes per CG | 26,624 | 26,624 |
+| Block / fragment size | 64 KiB / 8 KiB | 64 KiB / 8 KiB |
+| Outer volume lineage and UFS fs_id | Original | Preserved |
+
+The new final CG contains 231,488 fragments. The original header lineage, archived PS4 inode identities and package data/table addresses were preserved. The selected package extents were already within the retained CG range; no package extent translation was needed for this test.
+
+The initial shrink preflight refused to discard CG136 because it still contained six allocated inodes. A read-only inventory of the actual stripped template identified a directory-only PS5 support hierarchy:
+
+| Path | Original inode | Original generation |
+|---|---:|---:|
+| ps5 | 3620864 | 69635 |
+| ps5/system_data | 3620865 | 69636 |
+| ps5/system_data/priv | 3620866 | 69637 |
+| ps5/system_data/priv/appmeta | 3620867 | 69638 |
+| ps5/user | 3620885 | 69656 |
+| ps5/user/app | 3620886 | 69657 |
+
+The staging workflow verified that these were eligible empty support directories, removed them using the filesystem's normal accounting path, and recreated them after the exact PS4 restore. Their original inode identities could not exist on a 74-CG destination. The original archive and template were not modified. The companion psstorage implementation updates the shortened filesystem geometry, CG accounting, summary, Sony inode-3 record array and raw capacity record on the staging image, with metadata readback and ownership checks before deployment.
+
+**Interpretation.** The successful launch demonstrates that original raw capacity, total CG count and the identities of these six support directories are not immutable prerequisites for native acceptance of this LBP installation. Taken together with QZ1 and QZ2/QZ3, the results support an original-lineage dependency. They do not identify the binding's representation or establish that any one of the outer header, fs_id, package inode/generation, physical placement, other metadata or console-side state is individually necessary.
+
+| Candidate condition | Same-lineage exact restore (QZ1) | Independent-lineage exact package restore (QZ2/QZ3) | Smaller original-lineage restore |
+|---|---|---|---|
+| Original outer header lineage and fs_id | Yes | No | Yes |
+| Original package inode identity and placement | Yes | Yes | Yes |
+| Original raw capacity and CG count | Yes | Yes | No |
+| Original identities of all support directories | Preserved in the full exact restore | Not guaranteed | No |
+| Native recognition | Yes | No | Yes |
+| Native transfer and launch | Yes | Not reached | Yes |
+
+A checksum or authenticated volume association inside the separately encrypted package is a plausible hypothesis, not a decoded field or a demonstrated authentication mechanism. The earlier bounded literal scan did not find direct fs_id or native inode identity matches. Such a negative result does not establish that the association is absent, encrypted, hashed, or stored in the package rather than accompanying metadata or the console's internal database. The package contents remain opaque and unmodified by the restoration workflow.
+
+The companion implementation now selects collision-free package CG placements automatically on smaller destinations, preferring original usable addresses. Actual package address changes, including indirect-table relocation and collision-driven CG advancement, have **not** been validated on a native console. A successful shrink with unchanged package addresses cannot be used as evidence for that stronger claim. Independent structural captures of the final downsized state and replication across other titles/devices would strengthen the evidence.
+
+See [psstorage volume templates and smaller-drive restoration](https://github.com/soluwalana/ps-extended-storage/blob/research/lbp-restore/docs/volume-template.md). This result does not establish general resizing support, independence from the original encryption lineage, cross-console portability, or a method for modifying package authentication.
+
 ## 8. Intermittent Magicka duplicate-title defect
 
 Operator reports a duplicate-title prompt on reattachment after an apparent successful move to the console. The SF8 and SF17 endpoints retain the original BGFT task; the second prompt is reported during attachment leading to SF18, not during SF17's transfer. SF18 included resolution selecting deletion of the external copy, not the console copy, and a four-title round trip. Exact ordering inside that checkpoint is not recoverable from the final snapshot alone.
@@ -1092,7 +1138,7 @@ Most promising hypothesis: stale transfer bookkeeping or internal/external appli
 
 ## 9. Safe implementation boundary
 
-Historical implementation boundary below predates the QZ exact-placement validation; see sections 7.5.8–7.5.9 for the newer experimental writer and console results.
+Historical implementation boundary below predates the QZ exact-placement and smaller-volume validation; see sections 7.5.8–7.5.10 for newer writer and console results.
 
 Current implementation at that earlier checkpoint:
 
