@@ -130,15 +130,18 @@ Original-lineage LittleBigPlanet 3 (CUSA00473) exact restoration has passed
 native recognition, transfer to internal storage, launch and existing-save
 gameplay. A subsequent original-lineage reconstruction reduced capacity from
 500.11 GB to 256.64 GB (144 to 74 CGs), recreated six out-of-range empty PS5
-support directories, and passed recognition, transfer and launch. The package
-data and indirect-table addresses did not move in that smaller-volume test.
+support directories, and passed recognition, transfer and launch. The operator
+confirmed actual modulo placement of a package extent from CG134 (CG60 under
+the 74-group modulo policy). The exact extent type and complete pointer-map
+comparison have not been independently recovered.
 
 The companion [psstorage workflow](https://github.com/soluwalana/ps-extended-storage/blob/research/lbp-restore/docs/volume-template.md)
 now performs guarded template capture, shrink and collision-aware package CG
 selection automatically for smaller targets. The driver still enforces the
 explicit requested placement and its allocation checks; it does not decide
-where to relocate conflicting extents. Actual package extent remapping and
-broader title/firmware compatibility require native validation.
+where to relocate conflicting extents. Modulo relocation has an operator-reported
+successful native test; collision-driven CG advancement and broader title/firmware
+compatibility still require independent native validation.
 
 See [on-disk research §7.5.10](ps5-on-disk-research.md#7510-original-lineage-capacity-reduction-native-ps4-transfer-and-launch-2026-12-06)
 for the evidence and limits of the lineage hypothesis.
