@@ -13,6 +13,7 @@ mod checkhash;
 mod dir;
 mod ialloc;
 mod inode;
+mod placement;
 mod ps5;
 #[cfg(test)]
 mod recovery_tests;

@@ -78,8 +78,10 @@ threshold commits are synchronous to avoid publishing a standard-only
 async epoch; standard UFS2 behavior is unchanged. No alternate
 superblock is rewritten merely to mirror the primary.
 
-Native console validation is still required, especially CG0/final CG,
-marker rollover, excluded region reuse, and clean/dirty interruption.
+Native console round trips have succeeded for selected original-lineage
+restores (see below); general accounting-policy validation is still required,
+especially CG0/final CG, marker rollover, excluded region reuse, and
+clean/dirty interruption.
 Do not use an unmodified FreeBSD repair utility on a Sony image.
 
 ## Buffered mount/unmount audit
@@ -92,3 +94,54 @@ in batches of up to 4096 records. All previous checks remain enabled; Sony
 mask discrepancies remain advisory. No cross-session metadata cache is used.
 The `allocation_audit` info log reports elapsed milliseconds and logical
 buffered read calls/bytes (not physical disk I/O; excludes Sony table setup).
+
+
+## Native package placement replay
+
+The offline exporter `scripts/export-ps4-placement.py` reconstructs native
+PS4 package data runs and indirect table locations from existing deduplicated
+capture evidence, checking the captured inode and pointer-table hashes.
+It does not read or change the source device.
+
+Extract a trusted deduplicated archive as its original members (not the
+rehydrated output of `ps5_dedup.py unpack`):
+
+```sh
+mkdir -p /mnt/devdrive/placement-evidence
+tar --zstd -xf /mnt/devdrive/sony-z-series.tar.zst -C /mnt/devdrive/placement-evidence
+python3 scripts/export-ps4-placement.py /mnt/devdrive/placement-evidence Z20 CUSA00473 \
+    -o /mnt/devdrive/lbp-z20-placement.json
+```
+
+Use an archive that actually contains the native source state. The resulting
+manifest is consumed by the experimental `psstorage restore --exact-placement PLAN`
+flag with `--preserve-inode-identity --readback`, on a disposable original-volume
+baseline mounted with the Sony allocator. All planned data and table blocks
+must be free. The initial protocol supports dense, full-block PS4 packages
+with direct, single- and double-indirect addressing only. Resume is not supported. The driver checks the destination-bound identity;
+the companion tool has a separate experimental cross-volume request-rebinding
+option that has not achieved native acceptance. Capture the restored layout
+independently before testing it on the console. Do not publish private
+capture archives or title-specific generated manifests.
+
+### Native validation and smaller-drive restoration
+
+Original-lineage LittleBigPlanet 3 (CUSA00473) exact restoration has passed
+native recognition, transfer to internal storage, launch and existing-save
+gameplay. A subsequent original-lineage reconstruction reduced capacity from
+500.11 GB to 256.64 GB (144 to 74 CGs), recreated six out-of-range empty PS5
+support directories, and passed recognition, transfer and launch. The operator
+confirmed actual modulo placement of a package extent from CG134 (CG60 under
+the 74-group modulo policy). The exact extent type and complete pointer-map
+comparison have not been independently recovered.
+
+The companion [psstorage workflow](https://github.com/soluwalana/ps-extended-storage/blob/research/lbp-restore/docs/volume-template.md)
+now performs guarded template capture, shrink and collision-aware package CG
+selection automatically for smaller targets. The driver still enforces the
+explicit requested placement and its allocation checks; it does not decide
+where to relocate conflicting extents. Modulo relocation has an operator-reported
+successful native test; collision-driven CG advancement and broader title/firmware
+compatibility still require independent native validation.
+
+See [on-disk research §7.5.10](ps5-on-disk-research.md#7510-original-lineage-capacity-reduction-native-ps4-transfer-and-launch-2026-12-06)
+for the evidence and limits of the lineage hypothesis.
