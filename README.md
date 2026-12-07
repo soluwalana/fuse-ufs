@@ -2,7 +2,7 @@
 
 A [FUSE](https://github.com/libfuse/) driver for FreeBSD's **UFSv2** filesystem,
 written in Rust. Mount FreeBSD UFSv2 volumes on Linux, FreeBSD, and OpenBSD —
-read-only by default, with experimental write support — including bi-endian
+read-only by default, with write support — including bi-endian
 access (e.g. mounting a big-endian filesystem on a little-endian host).
 
 [![CI](https://github.com/realchonk/fuse-ufs/actions/workflows/ci.yml/badge.svg)](https://github.com/realchonk/fuse-ufs/actions/workflows/ci.yml)
@@ -13,7 +13,8 @@ access (e.g. mounting a big-endian filesystem on a little-endian host).
 
 ## Features
 
-- **Read & write** support for FreeBSD UFSv2 (write support is experimental)
+- **Read & write** support for FreeBSD UFSv2
+- **Read & write** support for Sony UFS2 (via --profile ps5 --allocator sony flags)
 - **Bi-endian** access — mount big-endian filesystems on little-endian hosts and vice versa
 - **Extended attributes** (ACLs not yet supported)
 - Cross-platform FUSE backends: `fuse3` (Linux, FreeBSD) and `fuse2` (OpenBSD)
